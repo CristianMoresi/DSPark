@@ -2521,9 +2521,10 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_alignment)
 }
 
 // The kernels that write a stretch of samples over the correction store step
-// their phase lanes by exact sums: every sample must equal, bit for bit, the
-// one the per-sample recursion gives, for every length and every place of the
-// first slot in its 32-byte group, on both kernel sets. The closed-form ramps
+// their phase lanes as integers, in units of the phase grid: every sample
+// must equal, bit for bit, the one the per-sample recursion gives in doubles,
+// for every length, every place of the first slot in its 32-byte group and
+// increments up to half a cycle, on both kernel sets. The closed-form ramps
 // of the stretches without corrections too.
 DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
 {
@@ -2542,10 +2543,15 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
         {
             const auto count = static_cast<size_t>(n);
             // A phase and an increment on the phase grid, as the oscillator
-            // passes them: the increment up to an eighth of a cycle.
-            const double ph = std::floor((0.5 + 0.5 * uniform()) * 0.999 * kGrid) / kGrid;
-            const double inc = (n % 3 == 0) ? 0.125 : std::floor((0.5 + 0.5 * uniform()) * 0.125 * kGrid) / kGrid;
+            // keeps them, in units of it.
+            const auto phaseUnits = static_cast<std::uint64_t>((0.5 + 0.5 * uniform()) * 0.999 * kGrid);
+            const auto stepUnits = (n % 3 == 0) ? static_cast<std::uint64_t>(0.5 * kGrid)
+                                                : static_cast<std::uint64_t>((0.5 + 0.5 * uniform()) * 0.5 * kGrid);
+            const double ph = static_cast<double>(phaseUnits) / kGrid, inc = static_cast<double>(stepUnits) / kGrid;
+            // A falling edge anywhere (not on the grid), and what the pulse
+            // kernel takes for it: one plus the edge rounded up to the grid.
             const double edge = 0.03 + 0.94 * (0.5 + 0.5 * uniform());
+            const double edgeOne = 1.0 + std::ceil(edge * kGrid) / kGrid;
             const double v0 = std::floor(uniform() * 0.4 * kGrid) / kGrid;
             const double dv = std::floor((0.5 + 0.5 * uniform()) * 0.01 * kGrid) / kGrid;
             const auto each = [&](auto zero) {
@@ -2565,7 +2571,7 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                     for (auto& v : store) v = static_cast<S>(uniform());
                     const S* const slots = store.data() + 8 + shift;
 
-                    detail::sawOverBlepStore(out.data(), slots, n, 2.0 * ph - 1.0, 2.0 * inc, off);
+                    detail::sawOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, off);
                     double p = ph;
                     for (size_t i = 0; i < count; ++i)
                     {
@@ -2575,7 +2581,7 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                     }
                     differ(out, want);
 
-                    detail::pulseOverBlepStore(out.data(), slots, n, ph, inc, off, edge);
+                    detail::pulseOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, off, edgeOne);
                     p = ph;
                     for (size_t i = 0; i < count; ++i)
                     {

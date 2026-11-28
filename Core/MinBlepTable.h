@@ -21,6 +21,7 @@
 #include "SimdOps.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,9 +29,24 @@
 #include <type_traits>
 #include <vector>
 
+// Keeps a path taken once in a while out of the function that is called for
+// every discontinuity. Locally defined and guarded, the same way Core/Biquad.h
+// spells it.
+#ifndef DSPARK_NOINLINE
+  #if defined(_MSC_VER)
+    #define DSPARK_NOINLINE __declspec(noinline)
+  #elif defined(__GNUC__) || defined(__clang__)
+    #define DSPARK_NOINLINE __attribute__((noinline))
+  #else
+    #define DSPARK_NOINLINE
+  #endif
+#endif
+
 // The block kernels (detail/BlepKernels.inl), once per instruction set: the
-// build's baseline (SSE2, NEON or scalar) and, in x86-64 builds, AVX2 without
-// FMA, selected at run time in baseline builds.
+// build's baseline (SSE2, NEON or scalar) and, in x86-64 builds, AVX2 with
+// FMA, selected at run time in baseline builds. The two copies round the sum
+// of a correction's four products differently (see simd::setRuntimeDispatch());
+// everything else in them is exact.
 #if defined(DSPARK_SIMD_SSE2)
     #define DSPARK_BLEP_SSE2 1
 #elif defined(DSPARK_SIMD_NEON)
@@ -46,10 +62,13 @@ namespace blep_narrow {
 #undef DSPARK_BLEP_SSE2
 #undef DSPARK_BLEP_NEON
 
-#if defined(DSPARK_SIMD_EXACT_AVX2)
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+// The AVX2+FMA copy, compiled for that target and called only after the check.
 #define DSPARK_BLEP_SSE2 1
 #define DSPARK_BLEP_AVX2 1
-DSPARK_SIMD_EXACT_AVX2_BEGIN
+#define DSPARK_BLEP_FMA 1
+#define DSPARK_BLEP_WIDE_DISPATCHED 1
+DSPARK_SIMD_AVX2_BEGIN
 namespace dspark {
 namespace detail {
 namespace blep_avx2 {
@@ -57,9 +76,28 @@ namespace blep_avx2 {
 } // namespace blep_avx2
 } // namespace detail
 } // namespace dspark
-DSPARK_SIMD_EXACT_AVX2_END
+DSPARK_SIMD_AVX2_END
 #undef DSPARK_BLEP_SSE2
 #undef DSPARK_BLEP_AVX2
+#undef DSPARK_BLEP_FMA
+#elif defined(DSPARK_SIMD_SSE2) && defined(__AVX2__)
+// A build for AVX2: its copy is the one in use.
+#define DSPARK_BLEP_SSE2 1
+#define DSPARK_BLEP_AVX2 1
+#if defined(DSPARK_SIMD_FMA)
+#define DSPARK_BLEP_FMA 1
+#endif
+#define DSPARK_BLEP_WIDE 1
+namespace dspark {
+namespace detail {
+namespace blep_avx2 {
+#include "detail/BlepKernels.inl"
+} // namespace blep_avx2
+} // namespace detail
+} // namespace dspark
+#undef DSPARK_BLEP_SSE2
+#undef DSPARK_BLEP_AVX2
+#undef DSPARK_BLEP_FMA
 #endif
 
 namespace dspark {
@@ -68,9 +106,9 @@ namespace detail {
 // Each wrapper calls its kernel in the copy in use: the AVX2 one in AVX2
 // builds, the one the run-time check selects in x86-64 baseline builds, the
 // baseline one elsewhere.
-#if defined(DSPARK_SIMD_EXACT_AVX2) && !defined(DSPARK_SIMD_EXACT_AVX2_DISPATCHED)
+#if defined(DSPARK_BLEP_WIDE)
     #define DSPARK_BLEP_CALL(kernel, ...) blep_avx2::kernel(__VA_ARGS__)
-#elif defined(DSPARK_SIMD_EXACT_AVX2)
+#elif defined(DSPARK_BLEP_WIDE_DISPATCHED)
     #define DSPARK_BLEP_CALL(kernel, ...)                                        \
         if (simd::isRuntimeDispatchActive()) blep_avx2::kernel(__VA_ARGS__);     \
         else blep_narrow::kernel(__VA_ARGS__)
@@ -82,29 +120,31 @@ namespace detail {
 /// rewritten in (see BlepKernels.inl).
 template <typename T> inline constexpr int kBlepGroup = static_cast<int>(32 / sizeof(T));
 
-/// r[k] += ((w[0] * a[k] + w[1] * a[k + stride]) + w[2] * a[k + 2 * stride])
-///       + w[3] * a[k + 3 * stride] over `groups` groups from r on.
+/// r[k] += w0 * a[k] + w1 * a[k + stride] + w2 * a[k + 2 * stride]
+///       + w3 * a[k + 3 * stride] over `groups` groups from r on.
 template <typename T>
-inline void addBlepCubic(const T* a, std::ptrdiff_t stride, const T* w, T* r, int groups) noexcept
+inline void addBlepCubic(const T* a, std::ptrdiff_t stride, T w0, T w1, T w2, T w3, T* r, int groups) noexcept
 {
-    DSPARK_BLEP_CALL(blepAddCubic, a, stride, w, r, groups);
+    DSPARK_BLEP_CALL(blepAddCubic, a, stride, w0, w1, w2, w3, r, groups);
 }
 
-/// out[k] = (T(ramp k) + store[k]) - off for k < n, the ramp v0 + k * dv kept
-/// in [-1, 1); v0 and dv on the oscillator's grid, dv at most a quarter.
+/// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
+/// u0 + k * du in units of the oscillator's phase grid (2^-52 of a cycle),
+/// wrapped.
 template <typename T>
-inline void sawOverBlepStore(T* out, const T* store, int n, double v0, double dv, T off) noexcept
+inline void sawOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du, T off) noexcept
 {
-    DSPARK_BLEP_CALL(blepSawOver, out, store, n, v0, dv, off);
+    DSPARK_BLEP_CALL(blepSawOver, out, store, n, u0, du, off);
 }
 
 /// out[k] = (level + store[k]) - off for k < n, the level 1 while the phase
-/// ph + k * inc, kept in [0, 1), is below `edge` and -1 from it on; ph and
-/// inc on the oscillator's grid, inc at most an eighth.
+/// u0 + k * du (the same units, wrapped) is below the falling edge and -1
+/// from it on; `edgeOne` is one plus the edge rounded up to the phase grid.
 template <typename T>
-inline void pulseOverBlepStore(T* out, const T* store, int n, double ph, double inc, T off, double edge) noexcept
+inline void pulseOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du, T off,
+                               double edgeOne) noexcept
 {
-    DSPARK_BLEP_CALL(blepPulseOver, out, store, n, ph, inc, off, edge);
+    DSPARK_BLEP_CALL(blepPulseOver, out, store, n, u0, du, off, edgeOne);
 }
 
 /// out[j] = T(v0 + j * dv) - off for j < n, on a grid where every sum is exact.
@@ -122,6 +162,8 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
 }
 
 #undef DSPARK_BLEP_CALL
+#undef DSPARK_BLEP_WIDE
+#undef DSPARK_BLEP_WIDE_DISPATCHED
 
 } // namespace detail
 
@@ -221,9 +263,10 @@ public:
     {
         if (!(t >= T(0)) || !(t < static_cast<T>(kTaps)))
             return T(0);
-        const Position at(static_cast<double>(t), 1.0);
-        const T* row = rows_.data() + at.row + at.whole;
-        return ((at.w[0] * row[0] + at.w[1] * row[kStride]) + at.w[2] * row[2 * kStride]) + at.w[3] * row[3 * kStride];
+        const auto whole = static_cast<int>(t);
+        const Position at(static_cast<double>(t) - static_cast<double>(whole), 1.0);
+        const T* row = rows_.data() + at.row + whole;
+        return ((at.w0 * row[0] + at.w1 * row[kStride]) + at.w2 * row[2 * kStride]) + at.w3 * row[3 * kStride];
     }
 
     /**
@@ -343,30 +386,31 @@ private:
     static constexpr int kRows = kPhases + 3;
 
     /**
-     * Where a time since the event falls in the table: its whole samples,
-     * the first of the four rows around its sub-sample position (as an
-     * offset to that row's tap 0) and the interpolation weights, times
+     * Where a time since the event of less than a sample falls in the
+     * table: the first of the four rows around its sub-sample position (as
+     * an offset to that row's tap 0) and the interpolation weights, times
      * `scale`. The weights are the 3rd-order Lagrange ones for the points
-     * -1, 0, 1 and 2.
+     * -1, 0, 1 and 2, each a product of two factors that are ready together:
+     * the kernel waits for them.
      */
     struct Position
     {
-        Position(double time, double scale) noexcept
+        Position(double part, double scale) noexcept
         {
-            whole = static_cast<int>(time);
-            const double pos = (time - static_cast<double>(whole)) * kPhases;
+            const double pos = part * kPhases;
             const int q = std::min(static_cast<int>(pos), kPhases - 1);
             const double x = pos - static_cast<double>(q);
             const double below = x + 1.0, above = x - 1.0, beyond = x - 2.0;
-            w[0] = static_cast<T>(scale * (x * above * beyond * (-1.0 / 6.0)));
-            w[1] = static_cast<T>(scale * (below * above * beyond * 0.5));
-            w[2] = static_cast<T>(scale * (below * x * beyond * -0.5));
-            w[3] = static_cast<T>(scale * (below * x * above * (1.0 / 6.0)));
+            const double sixth = scale * (1.0 / 6.0), half = scale * 0.5;
+            const double inner = x * above, outer = below * beyond;
+            w0 = static_cast<T>(inner * (beyond * -sixth));
+            w1 = static_cast<T>(outer * (above * half));
+            w2 = static_cast<T>(outer * (x * -half));
+            w3 = static_cast<T>(inner * (below * sixth));
             row = static_cast<size_t>(q) * kStride + kPad;   // row q - 1 is the table's row q
         }
-        int whole;
         size_t row;
-        T w[4];
+        T w0, w1, w2, w3;
     };
 
     MinBlepTable() noexcept { build(); }
@@ -525,27 +569,42 @@ private:
      *  32-byte groups (see addStepAt()). */
     static void addRowsAt(const std::vector<T>& rows, T* first, T scale, double frac) noexcept
     {
-        if (!(frac >= 0.0) || !(frac < static_cast<double>(kTaps)))
-            return;
-        const Position at(frac, static_cast<double>(scale));
-        if (at.whole != 0) [[unlikely]]
+        if (!(frac >= 0.0)) return;
+        if (!(frac < 1.0)) [[unlikely]]
         {
-            // An event older than a sample (a store primed with the tails
-            // of past events): the whole kernel, then its taps from there on.
-            alignas(32) T kernel[kTaps] = {};
-            detail::addBlepCubic(rows.data() + at.row, static_cast<std::ptrdiff_t>(kStride), at.w, kernel,
-                                 kTaps / detail::kBlepGroup<T>);
-            for (int j = at.whole; j < kTaps; ++j)
-                first[j - at.whole] += kernel[j];
+            addOlderRowsAt(rows, first, scale, frac);
             return;
         }
         // The groups from the boundary at or below `first`: the slots before
         // it meet the zeros kept before the rows' first tap.
+        const Position at(frac, static_cast<double>(scale));
         constexpr int kGroup = detail::kBlepGroup<T>;
         const int lead = static_cast<int>((reinterpret_cast<std::uintptr_t>(first) / sizeof(T))
                                           & static_cast<std::uintptr_t>(kGroup - 1));
-        detail::addBlepCubic(rows.data() + at.row - lead, static_cast<std::ptrdiff_t>(kStride), at.w, first - lead,
-                             (lead + kTaps + kGroup - 1) / kGroup);
+        detail::addBlepCubic(rows.data() + at.row - lead, static_cast<std::ptrdiff_t>(kStride), at.w0, at.w1, at.w2,
+                             at.w3, first - lead, (lead + kTaps + kGroup - 1) / kGroup);
+    }
+
+    /** The whole kernel of an event `part` of a sample old, times `scale`,
+     *  into kernel[0 .. kTaps) (32-byte aligned, zeroed here). */
+    static void kernelOf(const std::vector<T>& rows, T* kernel, T scale, double part) noexcept
+    {
+        std::fill_n(kernel, kTaps, T(0));
+        const Position at(part, static_cast<double>(scale));
+        detail::addBlepCubic(rows.data() + at.row, static_cast<std::ptrdiff_t>(kStride), at.w0, at.w1, at.w2, at.w3,
+                             kernel, kTaps / detail::kBlepGroup<T>);
+    }
+
+    /** addRowsAt() for an event a sample old or more (a store primed with
+     *  the tails of past events): the kernel's taps from there on. */
+    DSPARK_NOINLINE static void addOlderRowsAt(const std::vector<T>& rows, T* first, T scale, double frac) noexcept
+    {
+        if (!(frac < static_cast<double>(kTaps))) return;
+        const auto whole = static_cast<int>(frac);
+        alignas(32) T kernel[kTaps];
+        kernelOf(rows, kernel, scale, frac - static_cast<double>(whole));
+        for (int j = whole; j < kTaps; ++j)
+            first[j - whole] += kernel[j];
     }
 
     /** Adds `scale * rows(j + frac)` into the ring for every tap j. */
@@ -553,12 +612,11 @@ private:
     {
         if (!(frac >= 0.0) || !(frac < static_cast<double>(kTaps)))
             return;
-        const Position at(frac, static_cast<double>(scale));
-        alignas(32) T kernel[kTaps] = {};
-        detail::addBlepCubic(rows.data() + at.row, static_cast<std::ptrdiff_t>(kStride), at.w, kernel,
-                             kTaps / detail::kBlepGroup<T>);
-        for (int j = at.whole; j < kTaps; ++j)
-            ring[(head + j - at.whole) & (kTaps - 1)] += kernel[j];
+        const auto whole = static_cast<int>(frac);
+        alignas(32) T kernel[kTaps];
+        kernelOf(rows, kernel, scale, frac - static_cast<double>(whole));
+        for (int j = whole; j < kTaps; ++j)
+            ring[(head + j - whole) & (kTaps - 1)] += kernel[j];
     }
 
     std::vector<T> rows_;       ///< kRows rows of kPad zeros and kTaps step residuals.

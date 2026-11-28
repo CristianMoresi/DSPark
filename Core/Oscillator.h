@@ -458,16 +458,19 @@ public:
      */
     void processBlock(T* buffer, size_t numSamples) noexcept
     {
-        const bool minBlep = antiAliasing_ == AntiAliasing::MinBLEP;
-        const Phase longest = (minBlep || waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
-        if (syncOn_ || waveform_ == Waveform::Sine || phaseInc_ > longest)
+        if (syncOn_ || waveform_ == Waveform::Sine)
         {
             renderSamples(buffer, numSamples);
             return;
         }
-        if (minBlep)
+        if (antiAliasing_ == AntiAliasing::MinBLEP)
         {
             renderMinBlepBlock(buffer, numSamples);
+            return;
+        }
+        if (phaseInc_ > (waveform_ == Waveform::Saw ? kBlockSawInc : kBlockPulseInc))
+        {
+            renderSamples(buffer, numSamples);
             return;
         }
         size_t i = 0;
@@ -513,8 +516,9 @@ public:
     [[nodiscard]] T getPulseWidth() const noexcept { return pulseWidth_; }
 
 private:
-    /// Largest increments processBlock() renders in closed form: beyond them
-    /// a stretch between discontinuities is too short to gain from it.
+    /// Largest increments whose PolyBLEP stretches processBlock() renders in
+    /// closed form: beyond them a stretch between corrections is too short
+    /// to gain from it.
     static constexpr Phase kBlockSawInc = 1.0 / 8.0;
     static constexpr Phase kBlockPulseInc = 1.0 / 16.0;
 
@@ -557,8 +561,7 @@ private:
      */
     [[nodiscard]] static Phase toGrid(Phase x) noexcept
     {
-        constexpr Phase kGrid = 4503599627370496.0;   // 2^52
-        return static_cast<Phase>(static_cast<std::int64_t>(x * kGrid + 0.5)) * (1.0 / kGrid);
+        return static_cast<Phase>(static_cast<std::int64_t>(x * kGridUnits + 0.5)) * (1.0 / kGridUnits);
     }
 
     /**
@@ -584,22 +587,31 @@ private:
         return k;
     }
 
+    /// The phase grid: units to the cycle, and one unit (see toGrid()).
+    static constexpr Phase kGridUnits = 4503599627370496.0;   // 2^52
+    static constexpr std::uint64_t kCycleUnits = std::uint64_t(1) << 52;
+
     /**
-     * @brief quietAdvances() with the division replaced by the reciprocal of
-     *        the increment the caller keeps (samplesPerCycle()): the same
-     *        count, since the estimate is settled by the same exact sums.
+     * @brief quietAdvances() on phases in units of the phase grid: how many
+     *        of the next samples (at most @p cap) advance without reaching
+     *        @p limit, the count of j >= 0 with u + (j + 1) * du < limit.
+     *
+     * Integer sums, exact as the doubles are; @p perUnit is 1 / du (the
+     * reciprocal of the increment the caller keeps), for the estimate that
+     * those sums then settle.
      */
-    [[nodiscard]] static size_t quietAdvances(Phase ph, Phase inc, Phase perCycle, Phase limit, size_t cap) noexcept
+    [[nodiscard]] static size_t quietUnits(std::uint64_t u, std::uint64_t du, Phase perUnit, std::uint64_t limit,
+                                           size_t cap) noexcept
     {
+        const auto reaches = [u, du, limit](size_t k) noexcept { return !(u + static_cast<std::uint64_t>(k) * du < limit); };
         if (cap == 0) return 0;
-        if (!(inc > 0.0)) return ph < limit ? cap : 0;
-        if (ph + static_cast<Phase>(cap) * inc < limit) return cap;
-        if (!(ph + inc < limit)) return 0;
-        const Phase estimate = (limit - ph) * perCycle;
+        if (!reaches(cap)) return cap;   // the usual case of a short stretch: all of it fits
+        if (reaches(1)) return 0;
+        const Phase estimate = static_cast<Phase>(limit - u) * perUnit;
         size_t k = estimate >= static_cast<Phase>(cap) ? cap : static_cast<size_t>(estimate);
         if (k < 1) k = 1;
-        while (k > 1 && !(ph + static_cast<Phase>(k) * inc < limit)) --k;
-        while (k < cap && ph + static_cast<Phase>(k + 1) * inc < limit) ++k;
+        while (k > 1 && reaches(k)) --k;
+        while (k < cap && !reaches(k + 1)) ++k;
         return k;
     }
 
@@ -615,31 +627,42 @@ private:
      * writes all its samples, each the waveform plus its slot of the store.
      * A correction only reaches the slots after its own sample, so queueing
      * them ahead changes no value, and the output is getNextSample()'s bit
-     * for bit. Needs an increment of at most kBlockSawInc.
+     * for bit.
+     *
+     * The phase is carried through the block as an integer, in units of the
+     * phase grid: the same values as the doubles of the per-sample path (the
+     * grid makes both exact), with sums of one cycle of latency where the
+     * doubles chain four operations per step.
      */
     void renderMinBlepBlock(T* out, size_t n) noexcept
     {
         const Phase inc = phaseInc_;
-        const Phase perCycle = (inc > 0.0) ? samplesPerCycle() : 0.0;
+        const auto du = static_cast<std::uint64_t>(inc * kGridUnits);
+        const Phase perUnit = (inc > 0.0) ? samplesPerCycle() * (1.0 / kGridUnits) : 0.0;
         const Waveform wave = waveform_;
+        // The falling edge in units, rounded up: a phase on the grid is below
+        // the edge exactly when its units are below these.
         const Phase edge = fallingEdge();
+        auto edgeUnits = static_cast<std::uint64_t>(edge * kGridUnits);
+        if (static_cast<Phase>(edgeUnits) < edge * kGridUnits) ++edgeUnits;
+        const Phase edgeOne = 1.0 + static_cast<Phase>(edgeUnits) * (1.0 / kGridUnits);
         // The phase a discontinuity is next met at: the wrap for the saw,
         // the falling edge and then the wrap for the pulse.
-        const auto limitFrom = [wave, edge](Phase ph) noexcept {
-            return (wave != Waveform::Saw && ph < edge) ? edge : 1.0;
+        const bool pulse = wave != Waveform::Saw;
+        const auto limitFrom = [pulse, edgeUnits](std::uint64_t at) noexcept {
+            return (pulse && at < edgeUnits) ? edgeUnits : kCycleUnits;
         };
+        auto u = static_cast<std::uint64_t>(phase_ * kGridUnits);
         size_t i = 0;
         while (i < n)
         {
-            Phase ph = phase_;
             if (corrEnd_ == 0)
             {
-                const size_t q = quietAdvances(ph, inc, perCycle, limitFrom(ph), std::min(n - i, kQuietCap));
+                const size_t q = quietUnits(u, du, perUnit, limitFrom(u), std::min(n - i, kQuietCap));
                 if (q != 0)
                 {
-                    writeSettled(out + i, q, ph, inc);
-                    ph += static_cast<Phase>(q) * inc;
-                    phase_ = ph;
+                    writeSettled(out + i, q, static_cast<Phase>(u) * (1.0 / kGridUnits), inc);
+                    u += static_cast<std::uint64_t>(q) * du;
                     i += q;
                     if (i == n) break;
                 }
@@ -649,22 +672,22 @@ private:
             // it has to be brought back to its start, and no further than
             // the pending corrections unless a discontinuity extends them.
             const int head = corrHead_;
-            int m = static_cast<int>(std::min<size_t>(n - i, static_cast<size_t>(kCorrLen - head)));
-            if (corrEnd_ != 0) m = std::min(m, corrEnd_ - head);
             const int reach = static_cast<int>(std::min<size_t>(n - i, static_cast<size_t>(kCorrLen - head)));
-            Phase at = ph;
+            int m = (corrEnd_ != 0) ? std::min(reach, corrEnd_ - head) : reach;
+            std::uint64_t at = u;
             int j = 0;
             while (j < m)
             {
-                const int e = j + static_cast<int>(quietAdvances(at, inc, perCycle, limitFrom(at), static_cast<size_t>(m - j)));
+                const int e = j + static_cast<int>(quietUnits(at, du, perUnit, limitFrom(at), static_cast<size_t>(m - j)));
                 if (e >= m) break;
                 // The sample e holds a discontinuity in its interval: its
                 // corrections start at the next sample's slot.
-                const Phase old = at + static_cast<Phase>(e - j) * inc;
-                const Phase next = old + inc;
-                scheduleCrossings(old, next, head + e + 1);
+                const std::uint64_t old = at + static_cast<std::uint64_t>(e - j) * du;
+                const std::uint64_t next = old + du;
+                scheduleCrossings(static_cast<Phase>(old) * (1.0 / kGridUnits),
+                                  static_cast<Phase>(next) * (1.0 / kGridUnits), head + e + 1);
                 m = reach;
-                at = (next >= 1.0) ? next - 1.0 : next;
+                at = (next >= kCycleUnits) ? next - kCycleUnits : next;
                 j = e + 1;
             }
 
@@ -672,23 +695,22 @@ private:
             switch (wave)
             {
                 case Waveform::Saw:
-                    detail::sawOverBlepStore(out + i, store, m, 2.0 * ph - 1.0, 2.0 * inc, sawDelay_);
+                    detail::sawOverBlepStore(out + i, store, m, u, du, sawDelay_);
                     break;
                 case Waveform::Square:
-                    detail::pulseOverBlepStore(out + i, store, m, ph, inc, pulseDc_, edge);
+                    detail::pulseOverBlepStore(out + i, store, m, u, du, pulseDc_, edgeOne);
                     break;
                 case Waveform::Triangle:
                 {
                     double tri = triState_;
                     const T norm = triNorm_;
-                    Phase p = ph;
+                    std::uint64_t p = u;
                     for (int k = 0; k < m; ++k)
                     {
-                        const T raw = (p < 0.5 ? T(1) : T(-1)) + store[k];
+                        const T raw = (p < edgeUnits ? T(1) : T(-1)) + store[k];
                         tri = integrateTriangle(tri, inc, static_cast<double>(raw));
                         out[i + static_cast<size_t>(k)] = static_cast<T>(tri) * norm;
-                        p += inc;
-                        if (p >= 1.0) p -= 1.0;
+                        p = (p + du) & (kCycleUnits - 1);
                     }
                     triState_ = tri;
                     break;
@@ -696,10 +718,11 @@ private:
                 case Waveform::Sine:
                     break;   // processBlock() renders the sine sample by sample
             }
-            phase_ = at + static_cast<Phase>(m - j) * inc;
+            u = at + static_cast<std::uint64_t>(m - j) * du;
             advanceCorrections(m);
             i += static_cast<size_t>(m);
         }
+        phase_ = static_cast<Phase>(u) * (1.0 / kGridUnits);
     }
 
     /**

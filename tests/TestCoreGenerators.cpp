@@ -2461,10 +2461,71 @@ DSPARK_TEST(Oscillator_processBlock_matches_getNextSample_bit_for_bit)
     simd::setRuntimeDispatch(dispatch);
 }
 
-// The vector kernels behind MinBlepTable::addStep() and processBlock() perform
-// their scalar loops' operations lane by lane: the same bits for every length
-// (whole vectors, their remainders, nothing at all) on both kernel sets.
-DSPARK_TEST(MinBlepTable_block_kernels_match_their_scalar_loops)
+// MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups from the
+// boundary below its first slot: whatever that slot's place in a group, the
+// kTaps slots must receive jump * residual(j + frac) and the slots around
+// them must keep their values. An event older than a sample (frac >= 1)
+// takes the taps from there on. Both kernel sets.
+DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_alignment)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    double worst = 0.0;
+    const auto each = [&](auto zero) {
+        using S = decltype(zero);
+        (void) zero;
+        using Tab = MinBlepTable<S>;
+        const auto& tab = Tab::instance();
+        constexpr int kTaps = Tab::kTaps, kMargin = Tab::kStoreMargin;
+        const S jump = S(-2);
+        for (const double frac : { 0.0, 1.0 / 128.0, 0.3, 0.71828, 0.999999, 1.0, 5.25, 127.5 })
+            for (int shift = 0; shift < 2 * kMargin; ++shift)
+            {
+                // A store with a mark in every slot, so that a slot written
+                // outside the kernel's span shows.
+                std::vector<S> store(static_cast<size_t>(kTaps + 4 * kMargin));
+                for (size_t k = 0; k < store.size(); ++k) store[k] = static_cast<S>(0.25 + 0.001 * static_cast<double>(k));
+                const std::vector<S> before = store;
+                S* const first = store.data() + kMargin + shift;
+                tab.addStepAt(first, jump, frac);
+                for (size_t k = 0; k < store.size(); ++k)
+                {
+                    const auto j = static_cast<long>(k) - (kMargin + shift);
+                    // The reference is the double table at the exact time: a
+                    // float time would round the position itself.
+                    const double t = static_cast<double>(j) + frac;
+                    const double added = (j >= 0 && j < kTaps && t < kTaps)
+                        ? static_cast<double>(jump) * MinBlepTable<double>::instance().residual(t) : 0.0;
+                    const double error = std::abs(static_cast<double>(store[k]) - (static_cast<double>(before[k]) + added));
+                    worst = std::max(worst, error);
+                    if (added == 0.0 && store[k] != before[k]) ++bad;
+                }
+                // The ring form adds the same values.
+                std::vector<S> ring(static_cast<size_t>(kTaps), S(0)), linear(static_cast<size_t>(kTaps + 4 * kMargin), S(0));
+                tab.addStep(ring.data(), 0, jump, static_cast<S>(frac));
+                tab.addStepAt(linear.data() + kMargin + shift, jump, static_cast<double>(static_cast<S>(frac)));
+                for (int k = 0; k < kTaps; ++k)
+                    if (sampleBits(ring[static_cast<size_t>(k)]) != sampleBits(linear[static_cast<size_t>(kMargin + shift + k)])) ++bad;
+            }
+    };
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        each(0.0f);
+        each(0.0);
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+    // Rounding of a sum of four float products next to 0.4 (measured 6e-8).
+    EXPECT_LT(worst, 4e-7);
+}
+
+// The kernels that write a stretch of samples over the correction store step
+// their phase lanes by exact sums: every sample must equal, bit for bit, the
+// one the per-sample recursion gives, for every length and every place of the
+// first slot in its 32-byte group, on both kernel sets. The closed-form ramps
+// of the stretches without corrections too.
+DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
 {
     const bool dispatch = simd::isRuntimeDispatchActive();
     uint32_t seed = 0x1234567u;
@@ -2480,44 +2541,50 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_their_scalar_loops)
         for (int n = 0; n <= 41; ++n)
         {
             const auto count = static_cast<size_t>(n);
-            std::vector<float> rowA(count), rowB(count);
-            for (auto& v : rowA) v = static_cast<float>(uniform());
-            for (auto& v : rowB) v = static_cast<float>(uniform());
-            const auto scale = uniform() * 2.0, w = 0.5 + 0.5 * uniform();
-            // A ramp on the phase grid, as the oscillator passes it.
+            // A phase and an increment on the phase grid, as the oscillator
+            // passes them: the increment up to an eighth of a cycle.
+            const double ph = std::floor((0.5 + 0.5 * uniform()) * 0.999 * kGrid) / kGrid;
+            const double inc = (n % 3 == 0) ? 0.125 : std::floor((0.5 + 0.5 * uniform()) * 0.125 * kGrid) / kGrid;
+            const double edge = 0.03 + 0.94 * (0.5 + 0.5 * uniform());
             const double v0 = std::floor(uniform() * 0.4 * kGrid) / kGrid;
             const double dv = std::floor((0.5 + 0.5 * uniform()) * 0.01 * kGrid) / kGrid;
             const auto each = [&](auto zero) {
                 using S = decltype(zero);
                 (void) zero;
-                std::vector<S> start(count);
-                for (auto& v : start) v = static_cast<S>(uniform());
                 const auto differ = [&](const std::vector<S>& x, const std::vector<S>& y) {
                     for (size_t i = 0; i < count; ++i)
                         if (sampleBits(x[i]) != sampleBits(y[i])) ++bad;
                 };
-
-                std::vector<S> ring = start, expected = start;
-                detail::addBlepRows(rowA.data(), rowB.data(), ring.data(), static_cast<S>(scale), static_cast<S>(w), n);
-                for (size_t i = 0; i < count; ++i)
-                {
-                    // One operation per statement (no fused multiply-add).
-                    const S ra = static_cast<S>(rowA[i]);
-                    const S slope = static_cast<S>(w) * (static_cast<S>(rowB[i]) - ra);
-                    const S value = ra + slope;
-                    const S scaled = static_cast<S>(scale) * value;
-                    expected[i] += scaled;
-                }
-                differ(ring, expected);
-
                 const auto off = static_cast<S>(0.01 * uniform());
                 std::vector<S> out(count), want(count);
-                ring = start;
-                detail::rampOverBlepRing(out.data(), ring.data(), n, v0, dv, off);
-                for (size_t i = 0; i < count; ++i)
-                    want[i] = (static_cast<S>(v0 + static_cast<double>(i) * dv) + start[i]) - off;
-                differ(out, want);
-                differ(ring, std::vector<S>(count, S(0)));
+                for (int shift = 0; shift < 9; ++shift)
+                {
+                    // The store's slots from `shift` on, with a group to
+                    // spare on either side for the kernels to read.
+                    std::vector<S> store(count + 32);
+                    for (auto& v : store) v = static_cast<S>(uniform());
+                    const S* const slots = store.data() + 8 + shift;
+
+                    detail::sawOverBlepStore(out.data(), slots, n, 2.0 * ph - 1.0, 2.0 * inc, off);
+                    double p = ph;
+                    for (size_t i = 0; i < count; ++i)
+                    {
+                        want[i] = (static_cast<S>(2.0 * p - 1.0) + slots[i]) - off;
+                        p += inc;
+                        if (p >= 1.0) p -= 1.0;
+                    }
+                    differ(out, want);
+
+                    detail::pulseOverBlepStore(out.data(), slots, n, ph, inc, off, edge);
+                    p = ph;
+                    for (size_t i = 0; i < count; ++i)
+                    {
+                        want[i] = ((p < edge ? S(1) : S(-1)) + slots[i]) - off;
+                        p += inc;
+                        if (p >= 1.0) p -= 1.0;
+                    }
+                    differ(out, want);
+                }
 
                 detail::rampBlock(out.data(), n, v0, dv);
                 for (size_t i = 0; i < count; ++i)
@@ -2528,13 +2595,6 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_their_scalar_loops)
                 for (size_t i = 0; i < count; ++i)
                     want[i] = static_cast<S>(v0 + static_cast<double>(i) * dv) - off;
                 differ(out, want);
-
-                ring = start;
-                detail::levelOverBlepRing(out.data(), ring.data(), n, S(-1), off);
-                for (size_t i = 0; i < count; ++i)
-                    want[i] = (S(-1) + start[i]) - off;
-                differ(out, want);
-                differ(ring, std::vector<S>(count, S(0)));
             };
             each(0.0f);
             each(0.0);

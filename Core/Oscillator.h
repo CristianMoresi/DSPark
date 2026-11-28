@@ -458,10 +458,16 @@ public:
      */
     void processBlock(T* buffer, size_t numSamples) noexcept
     {
-        const Phase longest = waveform_ == Waveform::Saw ? kBlockSawInc : kBlockPulseInc;
+        const bool minBlep = antiAliasing_ == AntiAliasing::MinBLEP;
+        const Phase longest = (minBlep || waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
         if (syncOn_ || waveform_ == Waveform::Sine || phaseInc_ > longest)
         {
             renderSamples(buffer, numSamples);
+            return;
+        }
+        if (minBlep)
+        {
+            renderMinBlepBlock(buffer, numSamples);
             return;
         }
         size_t i = 0;
@@ -578,15 +584,166 @@ private:
         return k;
     }
 
-    /// Longest stretch renderQuiet() writes in one call.
+    /**
+     * @brief quietAdvances() with the division replaced by the reciprocal of
+     *        the increment the caller keeps (samplesPerCycle()): the same
+     *        count, since the estimate is settled by the same exact sums.
+     */
+    [[nodiscard]] static size_t quietAdvances(Phase ph, Phase inc, Phase perCycle, Phase limit, size_t cap) noexcept
+    {
+        if (cap == 0) return 0;
+        if (!(inc > 0.0)) return ph < limit ? cap : 0;
+        if (ph + static_cast<Phase>(cap) * inc < limit) return cap;
+        if (!(ph + inc < limit)) return 0;
+        const Phase estimate = (limit - ph) * perCycle;
+        size_t k = estimate >= static_cast<Phase>(cap) ? cap : static_cast<size_t>(estimate);
+        if (k < 1) k = 1;
+        while (k > 1 && !(ph + static_cast<Phase>(k) * inc < limit)) --k;
+        while (k < cap && ph + static_cast<Phase>(k + 1) * inc < limit) ++k;
+        return k;
+    }
+
+    /**
+     * @brief processBlock() for the table-minBLEP Saw, Square and Triangle.
+     *
+     * Two kinds of stretch alternate. With no correction pending the samples
+     * up to the next discontinuity are a closed form of the phase (a ramp, a
+     * level, the integrator over a level). Otherwise the stretch reads the
+     * correction store: first every discontinuity inside it is found from
+     * the phase and its correction queued, in time order, exactly as
+     * getNextSample() queues it when it reaches that sample; then one pass
+     * writes all its samples, each the waveform plus its slot of the store.
+     * A correction only reaches the slots after its own sample, so queueing
+     * them ahead changes no value, and the output is getNextSample()'s bit
+     * for bit. Needs an increment of at most kBlockSawInc.
+     */
+    void renderMinBlepBlock(T* out, size_t n) noexcept
+    {
+        const Phase inc = phaseInc_;
+        const Phase perCycle = (inc > 0.0) ? samplesPerCycle() : 0.0;
+        const Waveform wave = waveform_;
+        const Phase edge = fallingEdge();
+        // The phase a discontinuity is next met at: the wrap for the saw,
+        // the falling edge and then the wrap for the pulse.
+        const auto limitFrom = [wave, edge](Phase ph) noexcept {
+            return (wave != Waveform::Saw && ph < edge) ? edge : 1.0;
+        };
+        size_t i = 0;
+        while (i < n)
+        {
+            Phase ph = phase_;
+            if (corrEnd_ == 0)
+            {
+                const size_t q = quietAdvances(ph, inc, perCycle, limitFrom(ph), std::min(n - i, kQuietCap));
+                if (q != 0)
+                {
+                    writeSettled(out + i, q, ph, inc);
+                    ph += static_cast<Phase>(q) * inc;
+                    phase_ = ph;
+                    i += q;
+                    if (i == n) break;
+                }
+            }
+
+            // A stretch over the store: as far as the store reaches before
+            // it has to be brought back to its start, and no further than
+            // the pending corrections unless a discontinuity extends them.
+            const int head = corrHead_;
+            int m = static_cast<int>(std::min<size_t>(n - i, static_cast<size_t>(kCorrLen - head)));
+            if (corrEnd_ != 0) m = std::min(m, corrEnd_ - head);
+            const int reach = static_cast<int>(std::min<size_t>(n - i, static_cast<size_t>(kCorrLen - head)));
+            Phase at = ph;
+            int j = 0;
+            while (j < m)
+            {
+                const int e = j + static_cast<int>(quietAdvances(at, inc, perCycle, limitFrom(at), static_cast<size_t>(m - j)));
+                if (e >= m) break;
+                // The sample e holds a discontinuity in its interval: its
+                // corrections start at the next sample's slot.
+                const Phase old = at + static_cast<Phase>(e - j) * inc;
+                const Phase next = old + inc;
+                scheduleCrossings(old, next, head + e + 1);
+                m = reach;
+                at = (next >= 1.0) ? next - 1.0 : next;
+                j = e + 1;
+            }
+
+            const T* const store = corrBase() + head;
+            switch (wave)
+            {
+                case Waveform::Saw:
+                    detail::sawOverBlepStore(out + i, store, m, 2.0 * ph - 1.0, 2.0 * inc, sawDelay_);
+                    break;
+                case Waveform::Square:
+                    detail::pulseOverBlepStore(out + i, store, m, ph, inc, pulseDc_, edge);
+                    break;
+                case Waveform::Triangle:
+                {
+                    double tri = triState_;
+                    const T norm = triNorm_;
+                    Phase p = ph;
+                    for (int k = 0; k < m; ++k)
+                    {
+                        const T raw = (p < 0.5 ? T(1) : T(-1)) + store[k];
+                        tri = integrateTriangle(tri, inc, static_cast<double>(raw));
+                        out[i + static_cast<size_t>(k)] = static_cast<T>(tri) * norm;
+                        p += inc;
+                        if (p >= 1.0) p -= 1.0;
+                    }
+                    triState_ = tri;
+                    break;
+                }
+                case Waveform::Sine:
+                    break;   // processBlock() renders the sine sample by sample
+            }
+            phase_ = at + static_cast<Phase>(m - j) * inc;
+            advanceCorrections(m);
+            i += static_cast<size_t>(m);
+        }
+    }
+
+    /**
+     * @brief The @p q samples from phase @p ph on with no correction pending
+     *        and no discontinuity in their intervals, as getNextSample()
+     *        returns them (the caller advances the phase).
+     */
+    void writeSettled(T* out, size_t q, Phase ph, Phase inc) noexcept
+    {
+        switch (waveform_)
+        {
+            case Waveform::Saw:
+                detail::rampMinusOffset(out, static_cast<int>(q), 2.0 * ph - 1.0, 2.0 * inc, sawDelay_);
+                break;
+            case Waveform::Square:
+                std::fill_n(out, q, (ph < fallingEdge() ? T(1) : T(-1)) - pulseDc_);
+                break;
+            case Waveform::Triangle:
+            {
+                double tri = triState_;
+                const T norm = triNorm_;
+                const T level = ph < 0.5 ? T(1) : T(-1);
+                for (size_t k = 0; k < q; ++k)
+                {
+                    tri = integrateTriangle(tri, inc, static_cast<double>(level));
+                    out[k] = static_cast<T>(tri) * norm;
+                }
+                triState_ = tri;
+                break;
+            }
+            case Waveform::Sine:
+                break;
+        }
+    }
+
+    /// Longest stretch written in closed form in one go.
     static constexpr size_t kQuietCap = 4096;
     /// Guard band around the PolyBLEP corrections' ends, in cycles: wider
     /// than any rounding of the phases they test, far below an increment.
     static constexpr Phase kPolyGuard = 1e-9;
 
     /**
-     * @brief Writes the samples ahead whose intervals hold no discontinuity
-     *        (and, for PolyBLEP, no correction), in closed form.
+     * @brief Writes the PolyBLEP samples ahead whose intervals hold no
+     *        correction, in closed form.
      *
      * Each of them is what getNextSample() returns for it, bit for bit, and
      * the state is left as that many calls leave it. Stops before the first
@@ -600,25 +757,8 @@ private:
         n = std::min(n, kQuietCap);
         const Phase ph = phase_;
         const Phase inc = phaseInc_;
-        const bool minBlep = antiAliasing_ == AntiAliasing::MinBLEP;
         size_t q = 0;
 
-        // Renders the next `count` samples in two parts: while corrections
-        // are pending, `withStore(offset, slots, length)` over their slots,
-        // in pieces that end where the store is rebased or emptied; then
-        // `without(offset, length)` for the rest, which have none to add.
-        const auto overStore = [this](size_t count, auto&& withStore, auto&& without) noexcept {
-            size_t done = 0;
-            while (done < count && corrEnd_ != 0)
-            {
-                const int span = std::min(corrEnd_, kCorrLen) - corrHead_;
-                const auto len = static_cast<int>(std::min<size_t>(count - done, static_cast<size_t>(span)));
-                withStore(done, corr_.data() + corrHead_, len);
-                done += static_cast<size_t>(len);
-                advanceCorrections(len);
-            }
-            if (done < count) without(done, count - done);
-        };
         // The stretch of a PolyBLEP square whose corrections are all zero:
         // phases at least one increment (and the guard) from both edges.
         const auto polyZone = [&](Phase edge, Phase& level) noexcept -> size_t {
@@ -636,87 +776,31 @@ private:
                 return 0;   // processBlock() renders the sine sample by sample
 
             case Waveform::Saw:
-                if (minBlep)
-                {
-                    q = quietAdvances(ph, inc, 1.0, n);
-                    const T offset = sawDelay_;
-                    overStore(q,
-                        [&](size_t at, T* ring, int len) noexcept {
-                            const Phase start = ph + static_cast<Phase>(at) * inc;
-                            detail::rampOverBlepRing(out + at, ring, len, 2.0 * start - 1.0, 2.0 * inc, offset);
-                        },
-                        [&](size_t at, size_t len) noexcept {
-                            const Phase start = ph + static_cast<Phase>(at) * inc;
-                            detail::rampMinusOffset(out + at, static_cast<int>(len), 2.0 * start - 1.0, 2.0 * inc, offset);
-                        });
-                }
-                else
-                {
-                    // Past the rising correction (phase < increment); the
-                    // falling one begins where the advance would wrap.
-                    if (!(inc < 1e-10) && ph < inc) return 0;
-                    q = quietAdvances(ph, inc, 1.0, n);
-                    detail::rampBlock(out, static_cast<int>(q), 2.0 * ph - 1.0, 2.0 * inc);
-                }
+                // Past the rising correction (phase < increment); the
+                // falling one begins where the advance would wrap.
+                if (!(inc < 1e-10) && ph < inc) return 0;
+                q = quietAdvances(ph, inc, 1.0, n);
+                detail::rampBlock(out, static_cast<int>(q), 2.0 * ph - 1.0, 2.0 * inc);
                 break;
 
             case Waveform::Square:
-                if (minBlep)
-                {
-                    const Phase edge = fallingEdge();
-                    const bool high = ph < edge;
-                    const T level = high ? T(1) : T(-1);
-                    q = quietAdvances(ph, inc, high ? edge : 1.0, n);
-                    overStore(q,
-                        [&](size_t at, T* ring, int len) noexcept {
-                            detail::levelOverBlepRing(out + at, ring, len, level, pulseDc_);
-                        },
-                        [&](size_t at, size_t len) noexcept { std::fill_n(out + at, len, level - pulseDc_); });
-                }
-                else
-                {
-                    Phase level = 0.0;
-                    q = polyZone(fallingEdge(), level);
-                    std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
-                }
+            {
+                Phase level = 0.0;
+                q = polyZone(fallingEdge(), level);
+                std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
                 break;
+            }
 
             case Waveform::Triangle:
             {
                 double tri = triState_;
                 const T norm = triNorm_;
-                if (minBlep)
+                Phase level = 0.0;
+                q = polyZone(0.5, level);
+                for (size_t j = 0; j < q; ++j)
                 {
-                    const bool high = ph < 0.5;
-                    const T level = high ? T(1) : T(-1);
-                    q = quietAdvances(ph, inc, high ? 0.5 : 1.0, n);
-                    overStore(q,
-                        [&](size_t at, T* ring, int len) noexcept {
-                            for (int k = 0; k < len; ++k)
-                            {
-                                const T raw = level + ring[k];
-                                ring[k] = T(0);
-                                tri = integrateTriangle(tri, inc, static_cast<double>(raw));
-                                out[at + static_cast<size_t>(k)] = static_cast<T>(tri) * norm;
-                            }
-                        },
-                        [&](size_t at, size_t len) noexcept {
-                            for (size_t k = 0; k < len; ++k)
-                            {
-                                tri = integrateTriangle(tri, inc, static_cast<double>(level));
-                                out[at + k] = static_cast<T>(tri) * norm;
-                            }
-                        });
-                }
-                else
-                {
-                    Phase level = 0.0;
-                    q = polyZone(0.5, level);
-                    for (size_t j = 0; j < q; ++j)
-                    {
-                        tri = integrateTriangle(tri, inc, level);
-                        out[j] = static_cast<T>(tri) * norm;
-                    }
+                    tri = integrateTriangle(tri, inc, level);
+                    out[j] = static_cast<T>(tri) * norm;
                 }
                 triState_ = tri;
                 break;
@@ -895,8 +979,9 @@ private:
 
     /**
      * @brief Queues the corrections of the discontinuities inside the
-     *        interval just advanced over (from @p old to the phase), and
-     *        wraps the phase.
+     *        interval from @p old to @p next (the phase one sample on,
+     *        before any wrap), from store slot @p slot on: the next
+     *        sample's.
      *
      * The time from an edge to the next sample is the phase past it over
      * the increment. The saw falls by 2 at its wrap. The square (or the
@@ -904,27 +989,35 @@ private:
      * edge; a narrow or wide pulse can put both inside one interval -- the
      * falling edge before the wrap (width near 1) or after it (width near 0)
      * -- so the candidates are taken in time order. The symmetric square
-     * (increment <= 0.5) never reaches a second one.
+     * (increment <= 0.5) never reaches a second one. getNextSample() and
+     * processBlock() both queue through here, with the same values.
      */
-    DSPARK_NOINLINE void crossEdges(Phase old) noexcept
+    void scheduleCrossings(Phase old, Phase next, int slot) noexcept
     {
         const Phase perCycle = samplesPerCycle();
         if (waveform_ == Waveform::Saw)
         {
-            scheduleMinBlep(T(-2), (phase_ - 1.0) * perCycle);
+            scheduleMinBlepAt(slot, T(-2), (next - 1.0) * perCycle);
         }
         else
         {
             const Phase edge = fallingEdge();
-            if (old < edge && phase_ >= edge)
-                scheduleMinBlep(T(-2), (phase_ - edge) * perCycle);
-            if (phase_ >= 1.0)
+            if (old < edge && next >= edge)
+                scheduleMinBlepAt(slot, T(-2), (next - edge) * perCycle);
+            if (next >= 1.0)
             {
-                scheduleMinBlep(T(2), (phase_ - 1.0) * perCycle);
-                if (phase_ >= 1.0 + edge)
-                    scheduleMinBlep(T(-2), (phase_ - (1.0 + edge)) * perCycle);
+                scheduleMinBlepAt(slot, T(2), (next - 1.0) * perCycle);
+                if (next >= 1.0 + edge)
+                    scheduleMinBlepAt(slot, T(-2), (next - (1.0 + edge)) * perCycle);
             }
         }
+    }
+
+    /** @brief The discontinuities of the interval just advanced over (from
+     *         @p old to the phase): their corrections, and the phase's wrap. */
+    DSPARK_NOINLINE void crossEdges(Phase old) noexcept
+    {
+        scheduleCrossings(old, phase_, corrHead_);
         if (phase_ >= 1.0) phase_ -= 1.0;
     }
 
@@ -1031,8 +1124,8 @@ private:
                 const Phase age = 1.0 - alphaSync;
                 const auto slopeJump = static_cast<T>(
                     twoPi<Phase> * slaveInc_ * (1.0 - std::cos(twoPi<Phase> * atJump)));
-                table.addDelayedStep(corr_.data() + corrHead_, 0, jump, static_cast<T>(age));
-                table.addDelayedRamp(corr_.data() + corrHead_, 0, slopeJump, static_cast<T>(age));
+                table.addDelayedStepAt(corrBase() + corrHead_, jump, age);
+                table.addDelayedRampAt(corrBase() + corrHead_, slopeJump, age);
                 corrEnd_ = corrHead_ + kCorrLen;
                 resetAge_[1] = resetAge_[0];
                 prePhase_[1] = prePhase_[0];
@@ -1060,24 +1153,33 @@ private:
      */
     void scheduleMinBlep(T jump, Phase frac) noexcept
     {
-        // The store is linear from its head (see corr_): one contiguous run.
-        MinBlepTable<T>::instance().addStep(corr_.data() + corrHead_, 0, jump, static_cast<T>(frac));
-        corrEnd_ = corrHead_ + kCorrLen;
+        scheduleMinBlepAt(corrHead_, jump, frac);
     }
 
+    /** @brief scheduleMinBlep() from store slot @p slot on (the head's, or
+     *         one ahead of it when processBlock() queues a stretch's
+     *         corrections before writing its samples). */
+    void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept
+    {
+        // The store is linear from its head (see corr_): one contiguous run.
+        MinBlepTable<T>::instance().addStepAt(corrBase() + slot, jump, frac);
+        corrEnd_ = slot + kCorrLen;
+    }
+
+    /** @brief The store's slot 0 (see corr_). */
+    [[nodiscard]] T* corrBase() noexcept { return corr_.data() + kCorrMargin; }
+
     /** @brief The correction pending for the sample being emitted (0 when
-     *         none is); frees its slot and moves on to the next sample's. */
+     *         none is), moving on to the next sample's. */
     [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept
     {
         if (corrEnd_ == 0) return T(0);
-        const auto slot = static_cast<size_t>(corrHead_);
-        const T value = corr_[slot];
-        corr_[slot] = T(0);
+        const T value = corr_[static_cast<size_t>(kCorrMargin + corrHead_)];
         advanceCorrections(1);
         return value;
     }
 
-    /** @brief Moves the head past @p count emitted (and cleared) slots. */
+    /** @brief Moves the head past @p count emitted slots. */
     DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept
     {
         corrHead_ += count;
@@ -1086,27 +1188,36 @@ private:
 
     /**
      * @brief Brings the store back to its start once the head has reached
-     *        the end of the pending corrections (none left: nothing to move)
-     *        or the second half of the store (the pending ones move back
-     *        with it).
+     *        the end of the pending corrections (none left: the slots used
+     *        are cleared) or the second half of the store (the pending ones
+     *        move back with it, by whole groups, and the slots they leave
+     *        are cleared).
      */
     DSPARK_NOINLINE void settleCorrections() noexcept
     {
+        T* const base = corrBase();
         const int left = corrEnd_ - corrHead_;
         if (left > 0)
         {
-            const auto live = static_cast<size_t>(left);
-            std::copy_n(corr_.data() + corrHead_, live, corr_.data());
-            std::fill_n(corr_.data() + corrHead_, live, T(0));
+            const int shift = corrHead_ & ~(kCorrMargin - 1);
+            const auto live = static_cast<size_t>(corrEnd_ - shift);
+            std::copy_n(base + shift, live, base);
+            std::fill_n(base + live, static_cast<size_t>(shift), T(0));
+            corrHead_ -= shift;
+            corrEnd_ -= shift;
         }
-        corrHead_ = 0;
-        corrEnd_ = std::max(left, 0);
+        else
+        {
+            std::fill_n(base, static_cast<size_t>(std::max(corrEnd_, 0)), T(0));
+            corrHead_ = 0;
+            corrEnd_ = 0;
+        }
     }
 
     void clearCorrections() noexcept
     {
         if (corrEnd_ != 0)
-            std::fill_n(corr_.data() + corrHead_, static_cast<size_t>(corrEnd_ - corrHead_), T(0));
+            std::fill_n(corrBase(), static_cast<size_t>(corrEnd_), T(0));
         corrHead_ = 0;
         corrEnd_ = 0;
     }
@@ -1336,13 +1447,19 @@ private:
     static constexpr Phase kNoReset = 1e9;
     std::array<Phase, 2> resetAge_{ kNoReset, kNoReset }; ///< Synced sine: samples since the last two resets.
     std::array<Phase, 2> prePhase_{};  ///< Synced sine: slave phase just before those resets.
+    /// Slots kept free before the store's slot 0 and beyond its last one:
+    /// the kernels read and rewrite whole 32-byte groups of it.
+    static constexpr int kCorrMargin = MinBlepTable<T>::kStoreMargin;
     /// Pending causal minBLEP corrections, linear from the head: the one
-    /// for the sample j ahead is corr_[corrHead_ + j], j < kCorrLen, so a
-    /// discontinuity adds its whole kernel as one contiguous run. They end
-    /// before corrEnd_, and every slot outside [corrHead_, corrEnd_) is
-    /// zero; with none pending both are 0 and nothing is read or cleared.
-    /// The head stays below kCorrLen (see settleCorrections()).
-    std::array<T, 2 * kCorrLen> corr_{};
+    /// for the sample j ahead is slot corrHead_ + j, j < kCorrLen, so a
+    /// discontinuity adds its whole kernel as one contiguous run. Slot 0 is
+    /// corrBase(). The pending ones end before corrEnd_ and every slot from
+    /// there on is zero; the slots behind the head keep what was read from
+    /// them until the store is brought back to its start. With none pending
+    /// both are 0, every slot is zero and nothing is read. The head stays
+    /// below kCorrLen (see settleCorrections()), and a correction may start
+    /// one stretch ahead of it, at slot kCorrLen at most.
+    std::array<T, 2 * kCorrLen + 2 * kCorrMargin> corr_{};
 };
 
 } // namespace dspark

@@ -2548,6 +2548,8 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
             const auto stepUnits = (n % 3 == 0) ? static_cast<std::uint64_t>(0.5 * kGrid)
                                                 : static_cast<std::uint64_t>((0.5 + 0.5 * uniform()) * 0.5 * kGrid);
             const double ph = static_cast<double>(phaseUnits) / kGrid, inc = static_cast<double>(stepUnits) / kGrid;
+            std::uint64_t steps[8];
+            for (std::uint64_t k = 0; k < 8; ++k) steps[k] = k * stepUnits;
             // A falling edge anywhere (not on the grid), and what the pulse
             // kernel takes for it: one plus the edge rounded up to the grid.
             const double edge = 0.03 + 0.94 * (0.5 + 0.5 * uniform());
@@ -2571,7 +2573,6 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                     for (auto& v : store) v = static_cast<S>(uniform());
                     const S* const slots = store.data() + 8 + shift;
 
-                    detail::sawOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, off);
                     double p = ph;
                     for (size_t i = 0; i < count; ++i)
                     {
@@ -2579,9 +2580,13 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                         p += inc;
                         if (p >= 1.0) p -= 1.0;
                     }
-                    differ(out, want);
+                    // Read in the store's groups and from the first slot on.
+                    for (const bool grouped : { true, false })
+                    {
+                        detail::sawOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, steps, off, grouped);
+                        differ(out, want);
+                    }
 
-                    detail::pulseOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, off, edgeOne);
                     p = ph;
                     for (size_t i = 0; i < count; ++i)
                     {
@@ -2589,7 +2594,11 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                         p += inc;
                         if (p >= 1.0) p -= 1.0;
                     }
-                    differ(out, want);
+                    for (const bool grouped : { true, false })
+                    {
+                        detail::pulseOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, steps, off, edgeOne, grouped);
+                        differ(out, want);
+                    }
                 }
 
                 detail::rampBlock(out.data(), n, v0, dv);

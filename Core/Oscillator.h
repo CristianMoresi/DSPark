@@ -607,7 +607,7 @@ private:
         if (cap == 0) return 0;
         if (!reaches(cap)) return cap;   // the usual case of a short stretch: all of it fits
         if (reaches(1)) return 0;
-        const Phase estimate = static_cast<Phase>(limit - u) * perUnit;
+        const Phase estimate = static_cast<Phase>(static_cast<std::int64_t>(limit - u)) * perUnit;
         size_t k = estimate >= static_cast<Phase>(cap) ? cap : static_cast<size_t>(estimate);
         if (k < 1) k = 1;
         while (k > 1 && reaches(k)) --k;
@@ -632,27 +632,38 @@ private:
      * The phase is carried through the block as an integer, in units of the
      * phase grid: the same values as the doubles of the per-sample path (the
      * grid makes both exact), with sums of one cycle of latency where the
-     * doubles chain four operations per step.
+     * doubles chain four operations per step. It is kept in units from one
+     * block to the next too (blockUnits_), so that a run of short blocks
+     * does not chain two conversions per block.
      */
     void renderMinBlepBlock(T* out, size_t n) noexcept
     {
         const Phase inc = phaseInc_;
-        const auto du = static_cast<std::uint64_t>(inc * kGridUnits);
+        const std::uint64_t du = unitsOf(inc);
+        // The multiples of the increment the kernels start their lanes from.
+        std::uint64_t steps[8];
+        for (std::uint64_t k = 0; k < 8; ++k) steps[k] = k * du;
         const Phase perUnit = (inc > 0.0) ? samplesPerCycle() * (1.0 / kGridUnits) : 0.0;
         const Waveform wave = waveform_;
         // The falling edge in units, rounded up: a phase on the grid is below
         // the edge exactly when its units are below these.
-        const Phase edge = fallingEdge();
-        auto edgeUnits = static_cast<std::uint64_t>(edge * kGridUnits);
-        if (static_cast<Phase>(edgeUnits) < edge * kGridUnits) ++edgeUnits;
-        const Phase edgeOne = 1.0 + static_cast<Phase>(edgeUnits) * (1.0 / kGridUnits);
+        const bool pulse = wave != Waveform::Saw;
+        std::uint64_t edgeUnits = kCycleUnits;
+        Phase edgeOne = 2.0;
+        if (pulse)
+        {
+            const Phase edge = fallingEdge() * kGridUnits;
+            edgeUnits = unitsOf(fallingEdge());
+            if (static_cast<Phase>(static_cast<std::int64_t>(edgeUnits)) < edge) ++edgeUnits;
+            edgeOne = 1.0 + phaseOf(edgeUnits);
+        }
         // The phase a discontinuity is next met at: the wrap for the saw,
         // the falling edge and then the wrap for the pulse.
-        const bool pulse = wave != Waveform::Saw;
-        const auto limitFrom = [pulse, edgeUnits](std::uint64_t at) noexcept {
-            return (pulse && at < edgeUnits) ? edgeUnits : kCycleUnits;
+        const auto limitFrom = [edgeUnits](std::uint64_t at) noexcept {
+            return at < edgeUnits ? edgeUnits : kCycleUnits;
         };
-        auto u = static_cast<std::uint64_t>(phase_ * kGridUnits);
+        std::uint64_t u = blockUnits_;
+        if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
         size_t i = 0;
         while (i < n)
         {
@@ -661,7 +672,7 @@ private:
                 const size_t q = quietUnits(u, du, perUnit, limitFrom(u), std::min(n - i, kQuietCap));
                 if (q != 0)
                 {
-                    writeSettled(out + i, q, static_cast<Phase>(u) * (1.0 / kGridUnits), inc);
+                    writeSettled(out + i, q, phaseOf(u), inc);
                     u += static_cast<std::uint64_t>(q) * du;
                     i += q;
                     if (i == n) break;
@@ -676,6 +687,7 @@ private:
             int m = (corrEnd_ != 0) ? std::min(reach, corrEnd_ - head) : reach;
             std::uint64_t at = u;
             int j = 0;
+            bool queued = false;
             while (j < m)
             {
                 const int e = j + static_cast<int>(quietUnits(at, du, perUnit, limitFrom(at), static_cast<size_t>(m - j)));
@@ -684,8 +696,8 @@ private:
                 // corrections start at the next sample's slot.
                 const std::uint64_t old = at + static_cast<std::uint64_t>(e - j) * du;
                 const std::uint64_t next = old + du;
-                scheduleCrossings(static_cast<Phase>(old) * (1.0 / kGridUnits),
-                                  static_cast<Phase>(next) * (1.0 / kGridUnits), head + e + 1);
+                scheduleCrossings(phaseOf(old), phaseOf(next), head + e + 1);
+                queued = true;
                 m = reach;
                 at = (next >= kCycleUnits) ? next - kCycleUnits : next;
                 j = e + 1;
@@ -695,10 +707,10 @@ private:
             switch (wave)
             {
                 case Waveform::Saw:
-                    detail::sawOverBlepStore(out + i, store, m, u, du, sawDelay_);
+                    detail::sawOverBlepStore(out + i, store, m, u, du, steps, sawDelay_, queued);
                     break;
                 case Waveform::Square:
-                    detail::pulseOverBlepStore(out + i, store, m, u, du, pulseDc_, edgeOne);
+                    detail::pulseOverBlepStore(out + i, store, m, u, du, steps, pulseDc_, edgeOne, queued);
                     break;
                 case Waveform::Triangle:
                 {
@@ -722,8 +734,27 @@ private:
             advanceCorrections(m);
             i += static_cast<size_t>(m);
         }
-        phase_ = static_cast<Phase>(u) * (1.0 / kGridUnits);
+        blockUnits_ = u;
+        blockPhase_ = phaseOf(u);
+        phase_ = blockPhase_;
     }
+
+    /** @brief A phase or an increment on the grid, in units of it. */
+    [[nodiscard]] static std::uint64_t unitsOf(Phase x) noexcept
+    {
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(x * kGridUnits));
+    }
+
+    /** @brief The phase of a count of grid units below two cycles: exact. */
+    [[nodiscard]] static Phase phaseOf(std::uint64_t units) noexcept
+    {
+        return static_cast<Phase>(static_cast<std::int64_t>(units)) * (1.0 / kGridUnits);
+    }
+
+    /** @brief The phase in units when getNextSample() or a setter has moved
+     *         it since the last block (out of line: a branch, never a
+     *         conversion on the way from one block to the next). */
+    [[nodiscard]] DSPARK_NOINLINE std::uint64_t unitsAfterSamples() const noexcept { return unitsOf(phase_); }
 
     /**
      * @brief The @p q samples from phase @p ph on with no correction pending
@@ -1459,6 +1490,8 @@ private:
     Phase    blepDelay_  = 0.0;      ///< MinBlepTable::dcDelay(), cached by prepare().
     Phase    perCycleInc_ = -1.0;    ///< Increment perCycle_ was computed for (cache key).
     Phase    perCycle_   = 0.0;      ///< 1 / increment (see samplesPerCycle()).
+    std::uint64_t blockUnits_ = 0;   ///< The phase in grid units as the last block left it.
+    Phase    blockPhase_ = 0.0;      ///< The phase blockUnits_ stands for (its key).
 
     // Hard sync (slave) and minBLEP correction state.
     static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;

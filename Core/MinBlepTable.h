@@ -10,8 +10,8 @@
  * Built once per process from first principles (no baked-in magic data): a
  * Kaiser-windowed sinc cutting at the base-rate Nyquist is converted to
  * minimum phase via the real cepstrum, integrated into a step and stored as
- * polyphase rows, 64 to the sample, read with a 4-point, 3rd-order
- * interpolation between them. Oscillator uses it to correct every
+ * polyphase rows, 128 to the sample, read with an interpolation between up
+ * to four of them. Oscillator uses it to correct every
  * discontinuity causally (no pre-ring, no look-ahead).
  *
  * Dependencies: FFT.h, SimdOps.h, detail/BlepKernels.inl.
@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <numbers>
 #include <type_traits>
 #include <vector>
@@ -120,31 +121,38 @@ namespace detail {
 /// rewritten in (see BlepKernels.inl).
 template <typename T> inline constexpr int kBlepGroup = static_cast<int>(32 / sizeof(T));
 
-/// r[k] += w0 * a[k] + w1 * a[k + stride] + w2 * a[k + 2 * stride]
-///       + w3 * a[k + 3 * stride] over `groups` groups from r on.
+/// The taps of a correction interpolated between four rows (those below
+/// kBlepCubicEnd), three (below kBlepQuadEnd) and two (the rest).
+inline constexpr int kBlepCubicEnd = blep_narrow::kBlepCubicEnd;
+inline constexpr int kBlepQuadEnd = blep_narrow::kBlepQuadEnd;
+
+/// One correction into the store, in `groups` whole groups from r, its first
+/// tap at r + lead (see blepAddTapered() in BlepKernels.inl).
 template <typename T>
-inline void addBlepCubic(const T* a, std::ptrdiff_t stride, T w0, T w1, T w2, T w3, T* r, int groups) noexcept
+inline void addBlepTapered(const T* a, std::ptrdiff_t stride, const T* w, int quadFirst, T* r, int groups, int lead) noexcept
 {
-    DSPARK_BLEP_CALL(blepAddCubic, a, stride, w0, w1, w2, w3, r, groups);
+    DSPARK_BLEP_CALL(blepAddTapered, a, stride, w, quadFirst, r, groups, lead);
 }
 
 /// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
 /// u0 + k * du in units of the oscillator's phase grid (2^-52 of a cycle),
-/// wrapped.
+/// wrapped. `steps` holds the multiples 0 .. 7 of du; `grouped` asks for the
+/// store to be read in its 32-byte groups (corrections just added to it).
 template <typename T>
-inline void sawOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du, T off) noexcept
+inline void sawOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du,
+                             const std::uint64_t* steps, T off, bool grouped) noexcept
 {
-    DSPARK_BLEP_CALL(blepSawOver, out, store, n, u0, du, off);
+    DSPARK_BLEP_CALL(blepSawOver, out, store, n, u0, du, steps, off, grouped);
 }
 
 /// out[k] = (level + store[k]) - off for k < n, the level 1 while the phase
 /// u0 + k * du (the same units, wrapped) is below the falling edge and -1
 /// from it on; `edgeOne` is one plus the edge rounded up to the phase grid.
 template <typename T>
-inline void pulseOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du, T off,
-                               double edgeOne) noexcept
+inline void pulseOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du,
+                               const std::uint64_t* steps, T off, double edgeOne, bool grouped) noexcept
 {
-    DSPARK_BLEP_CALL(blepPulseOver, out, store, n, u0, du, off, edgeOne);
+    DSPARK_BLEP_CALL(blepPulseOver, out, store, n, u0, du, steps, off, edgeOne, grouped);
 }
 
 /// out[j] = T(v0 + j * dv) - off for j < n, on a grid where every sum is exact.
@@ -191,14 +199,18 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
  *   Nyquist.** The transition band then ends near 23.4 kHz at 44.1 kHz,
  *   below fs - 20 kHz, so nothing a sweep leaves partially attenuated
  *   folds below 20 kHz.
- * - **64 sub-sample rows, read with a 4-point, 3rd-order interpolation.**
- *   The minimum-phase step is built on a grid of 64 positions per sample (a
- *   2^17 FFT) and those are the rows: row q holds the residual at
+ * - **128 sub-sample rows, interpolated between up to four of them.** The
+ *   minimum-phase step is built on a grid of 64 positions per sample (a
+ *   2^17 FFT) and refined to 128 with Niemitalo's optimal 6-point, 5th-order
+ *   interpolator for 32x oversampled data; row q holds the residual at
  *   j + q / kPhases for every tap j. The step is band-limited to the base
- *   Nyquist, 64 times below that grid's, so the cubic through four
- *   neighbouring rows leaves an error at the level of the 2048 linearly
- *   interpolated rows it replaces while the table is 28 times smaller.
- * - **A table that stays in the cache.** 36 KB in float (73 KB in double):
+ *   Nyquist, far below that grid's, so the cubic through four neighbouring
+ *   rows leaves less error than the 2048 linearly interpolated rows it
+ *   replaces while the table is 14 times smaller. The residual decays along
+ *   the kernel, and with it what an interpolation of lower order leaves: the
+ *   taps from 40 on take the parabola through three rows and those from 88
+ *   on the line between two, inside the same error.
+ * - **A table that stays in the cache.** 71 KB in float (142 KB in double):
  *   a discontinuity reads four contiguous rows of it whatever its
  *   sub-sample position. The megabyte of the 2048-row table only stayed in
  *   the cache for pitches whose periods repeat a few positions.
@@ -228,8 +240,8 @@ class MinBlepTable
 public:
     /// Correction span in base-rate samples (power of two, ring-buffer friendly).
     static constexpr int kTaps = 128;
-    /// Sub-sample resolution: rows per sample, interpolated with four points.
-    static constexpr int kPhases = 64;
+    /// Sub-sample resolution: rows per sample, interpolated between up to four.
+    static constexpr int kPhases = 128;
     /// Sub-sample positions per output sample (the same resolution).
     static constexpr int kOversample = kPhases;
     /// Points of the residual's domain [0, kTaps] at that resolution.
@@ -266,7 +278,8 @@ public:
         const auto whole = static_cast<int>(t);
         const Position at(static_cast<double>(t) - static_cast<double>(whole), 1.0);
         const T* row = rows_.data() + at.row + whole;
-        return ((at.w0 * row[0] + at.w1 * row[kStride]) + at.w2 * row[2 * kStride]) + at.w3 * row[3 * kStride];
+        const T* w = at.w + (whole < detail::kBlepCubicEnd ? 0 : whole < detail::kBlepQuadEnd ? 4 : 8);
+        return ((w[0] * row[0] + w[1] * row[kStride]) + w[2] * row[2 * kStride]) + w[3] * row[3 * kStride];
     }
 
     /**
@@ -373,6 +386,8 @@ public:
     [[nodiscard]] T dcDelay() const noexcept { return dcDelay_; }
 
 private:
+    /// Positions per sample of the grid the minimum-phase step is built on.
+    static constexpr int kCoarse = 64;
     /// Kaiser window shape: about -127 dB of stopband.
     static constexpr double kBeta = 13.0;
     /// Zeros kept before the first tap of every row (and after the last
@@ -388,10 +403,16 @@ private:
     /**
      * Where a time since the event of less than a sample falls in the
      * table: the first of the four rows around its sub-sample position (as
-     * an offset to that row's tap 0) and the interpolation weights, times
-     * `scale`. The weights are the 3rd-order Lagrange ones for the points
-     * -1, 0, 1 and 2, each a product of two factors that are ready together:
-     * the kernel waits for them.
+     * an offset to that row's tap 0) and the weights of those rows, times
+     * `scale`, for each stretch of the kernel (see
+     * detail::addBlepTapered()):
+     *
+     * - w[0 .. 3]: the 3rd-order Lagrange weights for the points -1, 0, 1
+     *   and 2, each a product of two factors that are ready together (the
+     *   kernel waits for them);
+     * - w[4 .. 7]: the parabola through the three rows around the nearer
+     *   one, from row quadFirst on (the fourth weight is zero);
+     * - w[8 .. 11]: the line between rows 0 and 1 (the outer weights zero).
      */
     struct Position
     {
@@ -403,26 +424,66 @@ private:
             const double below = x + 1.0, above = x - 1.0, beyond = x - 2.0;
             const double sixth = scale * (1.0 / 6.0), half = scale * 0.5;
             const double inner = x * above, outer = below * beyond;
-            w0 = static_cast<T>(inner * (beyond * -sixth));
-            w1 = static_cast<T>(outer * (above * half));
-            w2 = static_cast<T>(outer * (x * -half));
-            w3 = static_cast<T>(inner * (below * sixth));
+            w[0] = static_cast<T>(inner * (beyond * -sixth));
+            w[1] = static_cast<T>(outer * (above * half));
+            w[2] = static_cast<T>(outer * (x * -half));
+            w[3] = static_cast<T>(inner * (below * sixth));
+
+            const bool upper = x >= 0.5;
+            const double t = upper ? above : x;   // from the nearer row
+            const auto qa = static_cast<T>((t * (t - 1.0)) * half);
+            const auto qb = static_cast<T>((1.0 - t * t) * scale);
+            const auto qc = static_cast<T>((t * (t + 1.0)) * half);
+            w[4] = upper ? T(0) : qa;
+            w[5] = upper ? qa : qb;
+            w[6] = upper ? qb : qc;
+            w[7] = upper ? qc : T(0);
+            quadFirst = upper ? 1 : 0;
+
+            w[8] = T(0);
+            w[9] = static_cast<T>((1.0 - x) * scale);
+            w[10] = static_cast<T>(x * scale);
+            w[11] = T(0);
             row = static_cast<size_t>(q) * kStride + kPad;   // row q - 1 is the table's row q
         }
         size_t row;
-        T w0, w1, w2, w3;
+        int quadFirst;
+        T w[12];
     };
 
     MinBlepTable() noexcept { build(); }
 
+    /** Niemitalo's optimal 32x 6-point, 5th-order interpolator (z-form);
+     *  y holds the samples at offsets -2..3, x the fraction after y[2]. */
+    [[nodiscard]] static double refine(const double* y, double x) noexcept
+    {
+        const double z = x - 0.5;
+        const double even1 = y[3] + y[2], odd1 = y[3] - y[2];
+        const double even2 = y[4] + y[1], odd2 = y[4] - y[1];
+        const double even3 = y[5] + y[0], odd3 = y[5] - y[0];
+        const double c0 = even1 * 0.42685983409379380 + even2 * 0.07238123511170030
+                        + even3 * 0.00075893079450573;
+        const double c1 = odd1 * 0.35831772348893259 + odd2 * 0.20451644554758297
+                        + odd3 * 0.00562658797241955;
+        const double c2 = even1 * -0.217009177221292431 + even2 * 0.20051376594086157
+                        + even3 * 0.01649541128040211;
+        const double c3 = odd1 * -0.25112715343740988 + odd2 * 0.04223025992200458
+                        + odd3 * 0.02488727472995134;
+        const double c4 = even1 * 0.04166946673533273 + even2 * -0.06250420114356986
+                        + even3 * 0.02083473440841799;
+        const double c5 = odd1 * 0.08349799235675044 + odd2 * -0.04174912841630993
+                        + odd3 * 0.00834987866042734;
+        return ((((c5 * z + c4) * z + c3) * z + c2) * z + c1) * z + c0;
+    }
+
     void build() noexcept
     {
-        constexpr int    n       = kTaps * kPhases + 1;   // 8193 points, kPhases to the sample
+        constexpr int    n       = kTaps * kCoarse + 1;   // 8193 points, kCoarse to the sample
         constexpr size_t fftSize = 131072;                // 16x n keeps cepstral aliasing low
         constexpr double pi      = std::numbers::pi_v<double>;
 
         // -- 1. Linear-phase BLIT: sinc cutting at the base-rate Nyquist
-        //       (zeros every kPhases points), Kaiser windowed, normalised to
+        //       (zeros every kCoarse points), Kaiser windowed, normalised to
         //       unit DC gain so the integrated step settles at 1.
         auto besselI0 = [](double x) noexcept {
             double sum = 1.0, term = 1.0;
@@ -440,7 +501,7 @@ private:
         double dc = 0.0;
         for (int i = 0; i < n; ++i)
         {
-            const double t = (static_cast<double>(i) - center) / kPhases;
+            const double t = (static_cast<double>(i) - center) / kCoarse;
             const double s = (std::abs(t) < 1e-9) ? 1.0 : std::sin(pi * t) / (pi * t);
             const double r = (static_cast<double>(i) - center) / center;
             const double w = besselI0(kBeta * std::sqrt(std::max(0.0, 1.0 - r * r))) / norm;
@@ -495,48 +556,66 @@ private:
         }
         fft.inverse(spec.data(), x.data());
 
-        // -- 5. Integrate into a step, settling exactly at 1 at the end of
-        //       the kernel, and take its residual: step[i + 1] holds the
-        //       residual at point i, for i from -1 to n + 1. Beyond the
-        //       kernel it is 0 (settled). The point before the event is the
-        //       one the cubic through the first four gives, so that the
-        //       interpolation of the first interval never reaches across
-        //       the event.
-        std::vector<double> step(static_cast<size_t>(n) + 3, 0.0);
+        // -- 5. Integrate into a step on the coarse grid, settling exactly
+        //       at 1 at the end of the kernel. It is 0 before the event and
+        //       1 after the kernel.
+        std::vector<double> coarse(static_cast<size_t>(n));
         double acc = 0.0;
         for (int i = 0; i < n; ++i)
         {
             acc += x[static_cast<size_t>(i)];
-            step[static_cast<size_t>(i) + 1] = acc;
+            coarse[static_cast<size_t>(i)] = acc;
         }
         const double settle = acc;
-        for (int i = 0; i < n; ++i)
-            step[static_cast<size_t>(i) + 1] = step[static_cast<size_t>(i) + 1] / settle - 1.0;
-        step[static_cast<size_t>(n)] = 0.0;   // the last point: exactly settled
+        for (double& value : coarse) value /= settle;
+        auto stepAt = [&](long i) noexcept {
+            if (i < 0) return 0.0;
+            if (i >= n) return 1.0;
+            return coarse[static_cast<size_t>(i)];
+        };
+
+        // -- 6. The residual at the rows' positions: step[f + 1] holds it at
+        //       point f of the grid of kPhases to the sample, for f from -1
+        //       to two beyond the kernel. The points between two coarse
+        //       ones are refined. Beyond the kernel it is 0 (settled), and
+        //       its last point is pinned there. The point before the event
+        //       is the one the cubic through the first four gives, so that
+        //       the interpolation of the first interval never reaches
+        //       across the event.
+        constexpr int points = kTaps * kPhases;   // intervals; the kernel's points are 0 .. points
+        constexpr int ratio = kPhases / kCoarse;
+        std::vector<double> step(static_cast<size_t>(points) + 4, 0.0);
+        for (int f = 0; f < points; ++f)
+        {
+            const long i = f / ratio;
+            double y[6];
+            for (int k = 0; k < 6; ++k) y[k] = stepAt(i - 2 + k);
+            const int sub = f % ratio;
+            step[static_cast<size_t>(f) + 1] = (sub == 0 ? y[2] : refine(y, static_cast<double>(sub) / ratio)) - 1.0;
+        }
         step[0] = 4.0 * step[1] - 6.0 * step[2] + 4.0 * step[3] - step[4];
 
-        // -- 6. The ramp residual: the running integral of the step residual
-        //       as the rows are read (the integral of the cubic through four
-        //       neighbouring points over their middle interval). It tends to
-        //       -dcDelay (the band-limited ramp lags the ideal one), so it is
-        //       stored plus dcDelay, which settles exactly at 0 at the
-        //       kernel's end.
-        std::vector<double> ramp(static_cast<size_t>(n) + 3, 0.0);
+        // -- 7. The ramp residual: the running integral of the step residual
+        //       (the integral of the cubic through four neighbouring points
+        //       over their middle interval). It tends to -dcDelay (the
+        //       band-limited ramp lags the ideal one), so it is stored plus
+        //       dcDelay, which settles exactly at 0 at the kernel's end.
+        std::vector<double> ramp(static_cast<size_t>(points) + 4, 0.0);
         acc = 0.0;
-        for (int i = 0; i + 1 < n; ++i)
+        for (int f = 0; f < points; ++f)
         {
-            const auto at = static_cast<size_t>(i);
+            const auto at = static_cast<size_t>(f);
             acc += (13.0 * (step[at + 1] + step[at + 2]) - (step[at] + step[at + 3])) / (24.0 * kPhases);
             ramp[at + 2] = acc;
         }
         const double delay = -acc;
-        for (int i = 0; i + 1 < n; ++i)
-            ramp[static_cast<size_t>(i) + 1] += delay;
-        ramp[static_cast<size_t>(n)] = 0.0;
+        for (int f = 0; f < points; ++f)
+            ramp[static_cast<size_t>(f) + 1] += delay;
+        ramp[static_cast<size_t>(points) + 1] = 0.0;
         ramp[0] = 4.0 * ramp[1] - 6.0 * ramp[2] + 4.0 * ramp[3] - ramp[4];
         dcDelay_ = static_cast<T>(delay);
 
-        // -- 7. Polyphase rows: row q + 1, tap j holds the value at
+        // -- 8. Polyphase rows: row q + 1, tap j holds the value at
         //       j + q / kPhases, after kPad zeros.
         rows_.assign(static_cast<size_t>(kRows) * kStride + kPad, T(0));
         rampRows_.assign(static_cast<size_t>(kRows) * kStride + kPad, T(0));
@@ -581,8 +660,8 @@ private:
         constexpr int kGroup = detail::kBlepGroup<T>;
         const int lead = static_cast<int>((reinterpret_cast<std::uintptr_t>(first) / sizeof(T))
                                           & static_cast<std::uintptr_t>(kGroup - 1));
-        detail::addBlepCubic(rows.data() + at.row - lead, static_cast<std::ptrdiff_t>(kStride), at.w0, at.w1, at.w2,
-                             at.w3, first - lead, (lead + kTaps + kGroup - 1) / kGroup);
+        detail::addBlepTapered(rows.data() + at.row - lead, static_cast<std::ptrdiff_t>(kStride), at.w, at.quadFirst,
+                               first - lead, (lead + kTaps + kGroup - 1) / kGroup, lead);
     }
 
     /** The whole kernel of an event `part` of a sample old, times `scale`,
@@ -591,8 +670,8 @@ private:
     {
         std::fill_n(kernel, kTaps, T(0));
         const Position at(part, static_cast<double>(scale));
-        detail::addBlepCubic(rows.data() + at.row, static_cast<std::ptrdiff_t>(kStride), at.w0, at.w1, at.w2, at.w3,
-                             kernel, kTaps / detail::kBlepGroup<T>);
+        detail::addBlepTapered(rows.data() + at.row, static_cast<std::ptrdiff_t>(kStride), at.w, at.quadFirst, kernel,
+                               kTaps / detail::kBlepGroup<T>, 0);
     }
 
     /** addRowsAt() for an event a sample old or more (a store primed with

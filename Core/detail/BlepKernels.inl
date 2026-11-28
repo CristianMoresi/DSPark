@@ -10,29 +10,27 @@
 // DSPARK_BLEP_SSE2), DSPARK_BLEP_FMA (with DSPARK_BLEP_AVX2) or
 // DSPARK_BLEP_NEON; none of them leaves the scalar forms.
 //
-// The correction store of an oscillator is rewritten in whole 32-byte groups
-// (eight float slots, four double ones) that begin on 32-byte boundaries of
-// memory, whichever slot a correction starts at, and read back the same way
-// right after it: such a load matches the store instruction that wrote those
-// bytes, and never waits for it.
+// The correction store of an oscillator is rewritten in whole groups of 32
+// bytes (eight float slots, four double ones) counted from its slot 0,
+// whichever slot a correction starts at, and read back the same way right
+// after it: such a load matches the store instruction that wrote those bytes,
+// and never waits for it.
 //
 // The phases of a stretch are stepped as integers, in units of the
 // oscillator's phase grid (2^-52 of a cycle): a sum and a mask, which is
 // exact and wraps by itself, so a lane holds exactly the phase the per-sample
 // recursion reaches. This file includes nothing.
 
-/// The taps of a correction that are interpolated between four rows (below
-/// kBlepCubicEnd), three (below kBlepQuadEnd) and two (the rest): multiples
-/// of a group's slots. See MinBlepTable.
+/// The slots of a correction's groups that are interpolated between four
+/// rows (those below kBlepCubicEnd), three (below kBlepQuadEnd) and two (the
+/// rest): multiples of a group's slots. See MinBlepTable.
 inline constexpr int kBlepCubicEnd = 40;
 inline constexpr int kBlepQuadEnd = 88;
 
 /**
  * The lane operations of the correction kernel for rows and a store of S:
  * kWidth lanes to a register. madd(w, x, s) is s + w * x, fused where the
- * copy has a fused multiply-add; below(first, lead) marks the lanes whose
- * index first + i is below lead, and select(m, a, b) takes a there, b
- * elsewhere.
+ * copy has a fused multiply-add.
  */
 template <typename S> struct BlepRow;
 
@@ -41,7 +39,6 @@ template <>
 struct BlepRow<float>
 {
     using V = __m256;
-    using M = __m256;
     static constexpr int kWidth = 8;
     static V load(const float* p) noexcept { return _mm256_loadu_ps(p); }
     static void store(float* p, V v) noexcept { _mm256_storeu_ps(p, v); }
@@ -53,19 +50,12 @@ struct BlepRow<float>
 #else
     static V madd(V w, V x, V s) noexcept { return _mm256_add_ps(s, _mm256_mul_ps(w, x)); }
 #endif
-    static M below(int first, int lead) noexcept
-    {
-        const __m256i index = _mm256_add_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(first));
-        return _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(lead), index));
-    }
-    static V select(M m, V a, V b) noexcept { return _mm256_blendv_ps(b, a, m); }
 };
 
 template <>
 struct BlepRow<double>
 {
     using V = __m256d;
-    using M = __m256d;
     static constexpr int kWidth = 4;
     static V load(const double* p) noexcept { return _mm256_loadu_pd(p); }
     static void store(double* p, V v) noexcept { _mm256_storeu_pd(p, v); }
@@ -77,19 +67,12 @@ struct BlepRow<double>
 #else
     static V madd(V w, V x, V s) noexcept { return _mm256_add_pd(s, _mm256_mul_pd(w, x)); }
 #endif
-    static M below(int first, int lead) noexcept
-    {
-        const __m256i index = _mm256_add_epi64(_mm256_setr_epi64x(0, 1, 2, 3), _mm256_set1_epi64x(first));
-        return _mm256_castsi256_pd(_mm256_cmpgt_epi64(_mm256_set1_epi64x(lead), index));
-    }
-    static V select(M m, V a, V b) noexcept { return _mm256_blendv_pd(b, a, m); }
 };
 #elif defined(DSPARK_BLEP_SSE2)
 template <>
 struct BlepRow<float>
 {
     using V = __m128;
-    using M = __m128;
     static constexpr int kWidth = 4;
     static V load(const float* p) noexcept { return _mm_loadu_ps(p); }
     static void store(float* p, V v) noexcept { _mm_storeu_ps(p, v); }
@@ -97,19 +80,12 @@ struct BlepRow<float>
     static V mul(V a, V b) noexcept { return _mm_mul_ps(a, b); }
     static V add(V a, V b) noexcept { return _mm_add_ps(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_ps(s, _mm_mul_ps(w, x)); }
-    static M below(int first, int lead) noexcept
-    {
-        const __m128i index = _mm_add_epi32(_mm_setr_epi32(0, 1, 2, 3), _mm_set1_epi32(first));
-        return _mm_castsi128_ps(_mm_cmpgt_epi32(_mm_set1_epi32(lead), index));
-    }
-    static V select(M m, V a, V b) noexcept { return _mm_or_ps(_mm_and_ps(m, a), _mm_andnot_ps(m, b)); }
 };
 
 template <>
 struct BlepRow<double>
 {
     using V = __m128d;
-    using M = __m128d;
     static constexpr int kWidth = 2;
     static V load(const double* p) noexcept { return _mm_loadu_pd(p); }
     static void store(double* p, V v) noexcept { _mm_storeu_pd(p, v); }
@@ -117,18 +93,12 @@ struct BlepRow<double>
     static V mul(V a, V b) noexcept { return _mm_mul_pd(a, b); }
     static V add(V a, V b) noexcept { return _mm_add_pd(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_pd(s, _mm_mul_pd(w, x)); }
-    static M below(int first, int lead) noexcept
-    {
-        return _mm_castsi128_pd(_mm_set_epi64x(first + 1 < lead ? -1 : 0, first < lead ? -1 : 0));
-    }
-    static V select(M m, V a, V b) noexcept { return _mm_or_pd(_mm_and_pd(m, a), _mm_andnot_pd(m, b)); }
 };
 #elif defined(DSPARK_BLEP_NEON)
 template <>
 struct BlepRow<float>
 {
     using V = float32x4_t;
-    using M = uint32x4_t;
     static constexpr int kWidth = 4;
     static V load(const float* p) noexcept { return vld1q_f32(p); }
     static void store(float* p, V v) noexcept { vst1q_f32(p, v); }
@@ -136,19 +106,12 @@ struct BlepRow<float>
     static V mul(V a, V b) noexcept { return vmulq_f32(a, b); }
     static V add(V a, V b) noexcept { return vaddq_f32(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f32(s, w, x); }
-    static M below(int first, int lead) noexcept
-    {
-        const std::int32_t index[4] = { first, first + 1, first + 2, first + 3 };
-        return vcltq_s32(vld1q_s32(index), vdupq_n_s32(lead));
-    }
-    static V select(M m, V a, V b) noexcept { return vbslq_f32(m, a, b); }
 };
 
 template <>
 struct BlepRow<double>
 {
     using V = float64x2_t;
-    using M = uint64x2_t;
     static constexpr int kWidth = 2;
     static V load(const double* p) noexcept { return vld1q_f64(p); }
     static void store(double* p, V v) noexcept { vst1q_f64(p, v); }
@@ -156,19 +119,12 @@ struct BlepRow<double>
     static V mul(V a, V b) noexcept { return vmulq_f64(a, b); }
     static V add(V a, V b) noexcept { return vaddq_f64(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f64(s, w, x); }
-    static M below(int first, int lead) noexcept
-    {
-        const std::int64_t index[2] = { first, first + 1 };
-        return vcltq_s64(vld1q_s64(index), vdupq_n_s64(lead));
-    }
-    static V select(M m, V a, V b) noexcept { return vbslq_f64(m, a, b); }
 };
 #else
 template <typename S>
 struct BlepRow
 {
     using V = S;
-    using M = bool;
     static constexpr int kWidth = 1;
     static V load(const S* p) noexcept { return *p; }
     static void store(S* p, V v) noexcept { *p = v; }
@@ -182,42 +138,24 @@ struct BlepRow
         s += w * x;
         return s;
     }
-    static M below(int first, int lead) noexcept { return first < lead; }
-    static V select(M m, V a, V b) noexcept { return m ? a : b; }
 };
 #endif
 
-/// r[k .. k + width) += w0 * a + w1 * b + w2 * c + w3 * d over those lanes:
-/// the first product, then one product more to each sum, then the store.
-template <typename S>
-inline void blepAddFour(const S* a, const S* b, const S* c, const S* d, S* r, int k, typename BlepRow<S>::V w0,
-                        typename BlepRow<S>::V w1, typename BlepRow<S>::V w2, typename BlepRow<S>::V w3) noexcept
-{
-    using L = BlepRow<S>;
-    typename L::V s = L::mul(w0, L::load(a + k));
-    s = L::madd(w1, L::load(b + k), s);
-    s = L::madd(w2, L::load(c + k), s);
-    s = L::madd(w3, L::load(d + k), s);
-    L::store(r + k, L::add(L::load(r + k), s));
-}
-
 /**
- * Adds one correction to the store: its taps from r + lead on, in `groups`
- * whole 32-byte groups from r (the lead slots before the first tap meet the
- * zeros kept before the rows).
+ * Adds one correction to the store, in `groups` whole 32-byte groups from r.
  *
  * The rows a, a + stride, a + 2 stride and a + 3 stride are the four around
- * the correction's sub-sample position, already offset so that a[lead] is
- * the first tap. w holds three sets of four row weights: w[0 .. 3] for the
- * taps below kBlepCubicEnd, w[4 .. 7] for those below kBlepQuadEnd (three
- * rows from row quadFirst; the fourth weight is zero) and w[8 .. 11] for the
- * rest (the two middle rows). A tap's sum is its set's products added in row
- * order, whichever group it falls in: a weight of zero adds nothing, so the
- * groups that hold taps of one set read only that set's rows, and the two
- * that hold taps of two (lead not zero) take each lane's own weights.
+ * the correction's sub-sample position, offset so that a[0] is what the
+ * first slot of the first group takes: the correction's first tap, or the
+ * zeros kept before it when it starts inside a group. w holds three sets of
+ * row weights: w[0 .. 3] for the groups below kBlepCubicEnd, w[4 .. 7] for
+ * those below kBlepQuadEnd (three rows from row quadFirst on; the weight of
+ * the fourth is zero and it is not read) and w[9], w[10] for the rest (the
+ * two middle rows). A group's sum is its products added in row order, then
+ * added to the store.
  */
 template <typename S>
-inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int quadFirst, S* r, int groups, int lead) noexcept
+inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int quadFirst, S* r, int groups) noexcept
 {
     using L = BlepRow<S>;
     using V = typename L::V;
@@ -225,46 +163,40 @@ inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int qu
     constexpr int kGroup = static_cast<int>(32 / sizeof(S));
     const S* const b = a + stride;
     const S* const c = b + stride;
-    const S* const d = c + stride;
-    const V c0 = L::set1(w[0]), c1 = L::set1(w[1]), c2 = L::set1(w[2]), c3 = L::set1(w[3]);
-    const V q0 = L::set1(w[4]), q1 = L::set1(w[5]), q2 = L::set1(w[6]), q3 = L::set1(w[7]);
-    const V l1 = L::set1(w[9]), l2 = L::set1(w[10]);
-    const V zero = L::set1(S(0));
     int k = 0;
-    for (; k < kBlepCubicEnd; k += kWidth)
-        blepAddFour<S>(a, b, c, d, r, k, c0, c1, c2, c3);
-    if (lead != 0)
-        for (int i = 0; i < kGroup; i += kWidth, k += kWidth)
+    {
+        const S* const d = c + stride;
+        const V w0 = L::set1(w[0]), w1 = L::set1(w[1]), w2 = L::set1(w[2]), w3 = L::set1(w[3]);
+        for (; k < kBlepCubicEnd; k += kWidth)
         {
-            const auto first = L::below(i, lead);
-            blepAddFour<S>(a, b, c, d, r, k, L::select(first, c0, q0), L::select(first, c1, q1), L::select(first, c2, q2),
-                           L::select(first, c3, q3));
+            V s = L::mul(w0, L::load(a + k));
+            s = L::madd(w1, L::load(b + k), s);
+            s = L::madd(w2, L::load(c + k), s);
+            s = L::madd(w3, L::load(d + k), s);
+            L::store(r + k, L::add(L::load(r + k), s));
         }
+    }
     {
         const S* const p0 = a + quadFirst * stride;
         const S* const p1 = p0 + stride;
         const S* const p2 = p1 + stride;
-        const V t0 = L::set1(w[4 + quadFirst]), t1 = L::set1(w[5 + quadFirst]), t2 = L::set1(w[6 + quadFirst]);
+        const V w0 = L::set1(w[4 + quadFirst]), w1 = L::set1(w[5 + quadFirst]), w2 = L::set1(w[6 + quadFirst]);
         for (; k < kBlepQuadEnd; k += kWidth)
         {
-            V s = L::mul(t0, L::load(p0 + k));
-            s = L::madd(t1, L::load(p1 + k), s);
-            s = L::madd(t2, L::load(p2 + k), s);
+            V s = L::mul(w0, L::load(p0 + k));
+            s = L::madd(w1, L::load(p1 + k), s);
+            s = L::madd(w2, L::load(p2 + k), s);
             L::store(r + k, L::add(L::load(r + k), s));
         }
     }
-    if (lead != 0)
-        for (int i = 0; i < kGroup; i += kWidth, k += kWidth)
-        {
-            const auto first = L::below(i, lead);
-            blepAddFour<S>(a, b, c, d, r, k, L::select(first, q0, zero), L::select(first, q1, l1), L::select(first, q2, l2),
-                           L::select(first, q3, zero));
-        }
-    for (; k < kGroup * groups; k += kWidth)
     {
-        V s = L::mul(l1, L::load(b + k));
-        s = L::madd(l2, L::load(c + k), s);
-        L::store(r + k, L::add(L::load(r + k), s));
+        const V w1 = L::set1(w[9]), w2 = L::set1(w[10]);
+        for (; k < kGroup * groups; k += kWidth)
+        {
+            V s = L::mul(w1, L::load(b + k));
+            s = L::madd(w2, L::load(c + k), s);
+            L::store(r + k, L::add(L::load(r + k), s));
+        }
     }
 }
 
@@ -562,14 +494,15 @@ inline void blepEmitGroup(const Lanes& lanes, S* dst, const S* r, S off, double 
  * Every sample is a function of its own slot and phase alone, so the groups
  * may overlap: a stretch is written as a group at its start, whole groups
  * after it and a group that ends at its end, with no remainder loop. With
- * `grouped` the whole groups sit on the store's 32-byte boundaries, for a
- * stretch whose corrections have just been added there (see the top of the
- * file); otherwise they follow from the first. The slots are read up to a
+ * `lead` not zero the whole groups begin that many slots before r + kGroup:
+ * on the store's own groups, for a stretch whose corrections have just been
+ * added there (see the top of the file), r being `lead` slots into one of
+ * them; with zero they follow from the first. The slots are read up to a
  * group beyond a stretch shorter than one.
  */
 template <typename S, bool Pulse>
 inline void blepOverStore(S* out, const S* r, int n, std::uint64_t u0, std::uint64_t du, const std::uint64_t* steps,
-                          S off, double edgeOne, bool grouped) noexcept
+                          S off, double edgeOne, int lead) noexcept
 {
     constexpr int kGroup = static_cast<int>(32 / sizeof(S));
     constexpr int kParts = kGroup / BlepPhases::kLanes;
@@ -599,9 +532,8 @@ inline void blepOverStore(S* out, const S* r, int n, std::uint64_t u0, std::uint
     }
     blepEmitGroup<Pulse, Lanes, S>(lanes, out, r, off, edgeOne);
     const std::uint64_t step = (static_cast<std::uint64_t>(kGroup) * du) & kBlepPhaseMask;
-    const int lead = static_cast<int>((reinterpret_cast<std::uintptr_t>(r) / sizeof(S)) & static_cast<std::uintptr_t>(kGroup - 1));
     int done = kGroup;
-    if (grouped && lead != 0)
+    if (lead != 0)
     {
         done = kGroup - lead;
         lanes.start(u0 + static_cast<std::uint64_t>(done) * du, steps);
@@ -746,9 +678,9 @@ inline void blepRampOffset(double* out, int n, double v0, double dv, double off)
 /// (see blepOverStore()).
 template <typename S>
 inline void blepSawOver(S* out, const S* r, int n, std::uint64_t u0, std::uint64_t du, const std::uint64_t* steps, S off,
-                        bool grouped) noexcept
+                        int lead) noexcept
 {
-    blepOverStore<S, false>(out, r, n, u0, du, steps, off, 0.0, grouped);
+    blepOverStore<S, false>(out, r, n, u0, du, steps, off, 0.0, lead);
 }
 
 /// The pulse over the store: out[k] = (level + r[k]) - off for k < n, the
@@ -756,7 +688,7 @@ inline void blepSawOver(S* out, const S* r, int n, std::uint64_t u0, std::uint64
 /// it on; `edgeOne` is one plus the edge rounded up to the phase grid.
 template <typename S>
 inline void blepPulseOver(S* out, const S* r, int n, std::uint64_t u0, std::uint64_t du, const std::uint64_t* steps, S off,
-                          double edgeOne, bool grouped) noexcept
+                          double edgeOne, int lead) noexcept
 {
-    blepOverStore<S, true>(out, r, n, u0, du, steps, off, edgeOne, grouped);
+    blepOverStore<S, true>(out, r, n, u0, du, steps, off, edgeOne, lead);
 }

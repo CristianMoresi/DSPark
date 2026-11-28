@@ -2461,16 +2461,16 @@ DSPARK_TEST(Oscillator_processBlock_matches_getNextSample_bit_for_bit)
     simd::setRuntimeDispatch(dispatch);
 }
 
-// MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups from the
-// boundary below its first slot: whatever that slot's place in a group, the
-// kTaps slots must receive jump * residual(j + frac) and the slots around
-// them must keep their values. An event older than a sample (frac >= 1)
-// takes the taps from there on. Both kernel sets.
-DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_alignment)
+// MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted
+// from the store's slot 0: whatever slot it starts at, the kTaps slots must
+// receive jump * residual(j + frac) and the slots around them must keep their
+// values. An event older than a sample (frac >= 1) takes the taps from there
+// on. Both kernel sets.
+DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
 {
     const bool dispatch = simd::isRuntimeDispatchActive();
     long bad = 0;
-    double worst = 0.0;
+    double worst = 0.0, apart = 0.0;
     const auto each = [&](auto zero) {
         using S = decltype(zero);
         (void) zero;
@@ -2479,20 +2479,19 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_alignment)
         constexpr int kTaps = Tab::kTaps, kMargin = Tab::kStoreMargin;
         const S jump = S(-2);
         for (const double frac : { 0.0, 1.0 / 128.0, 0.3, 0.71828, 0.999999, 1.0, 5.25, 127.5 })
-            for (int shift = 0; shift < 2 * kMargin; ++shift)
+            for (int slot = 0; slot < 2 * kMargin; ++slot)
             {
                 // A store with a mark in every slot, so that a slot written
                 // outside the kernel's span shows.
                 std::vector<S> store(static_cast<size_t>(kTaps + 4 * kMargin));
                 for (size_t k = 0; k < store.size(); ++k) store[k] = static_cast<S>(0.25 + 0.001 * static_cast<double>(k));
                 const std::vector<S> before = store;
-                S* const first = store.data() + kMargin + shift;
-                tab.addStepAt(first, jump, frac);
+                tab.addStepAt(store.data(), slot, jump, frac);
                 for (size_t k = 0; k < store.size(); ++k)
                 {
-                    const auto j = static_cast<long>(k) - (kMargin + shift);
                     // The reference is the double table at the exact time: a
                     // float time would round the position itself.
+                    const auto j = static_cast<long>(k) - slot;
                     const double t = static_cast<double>(j) + frac;
                     const double added = (j >= 0 && j < kTaps && t < kTaps)
                         ? static_cast<double>(jump) * MinBlepTable<double>::instance().residual(t) : 0.0;
@@ -2500,12 +2499,17 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_alignment)
                     worst = std::max(worst, error);
                     if (added == 0.0 && store[k] != before[k]) ++bad;
                 }
-                // The ring form adds the same values.
+                // The ring form adds the same kernel (its taps interpolated
+                // as at slot 0; see addStepAt()).
                 std::vector<S> ring(static_cast<size_t>(kTaps), S(0)), linear(static_cast<size_t>(kTaps + 4 * kMargin), S(0));
                 tab.addStep(ring.data(), 0, jump, static_cast<S>(frac));
-                tab.addStepAt(linear.data() + kMargin + shift, jump, static_cast<double>(static_cast<S>(frac)));
+                tab.addStepAt(linear.data(), slot, jump, static_cast<double>(static_cast<S>(frac)));
                 for (int k = 0; k < kTaps; ++k)
-                    if (sampleBits(ring[static_cast<size_t>(k)]) != sampleBits(linear[static_cast<size_t>(kMargin + shift + k)])) ++bad;
+                {
+                    const S a = ring[static_cast<size_t>(k)], b = linear[static_cast<size_t>(slot + k)];
+                    apart = std::max(apart, static_cast<double>(std::abs(a - b)));
+                    if (slot % detail::kBlepGroup<S> == 0 && sampleBits(a) != sampleBits(b)) ++bad;
+                }
             }
     };
     for (const bool vectorWide : { true, false })
@@ -2516,15 +2520,18 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_alignment)
     }
     simd::setRuntimeDispatch(dispatch);
     EXPECT_EQ(bad, 0L);
-    // Rounding of a sum of four float products next to 0.4 (measured 6e-8).
+    // Rounding of a sum of four float products next to 0.4, and the lower
+    // orders of interpolation along the kernel.
+    std::cout << "  addStepAt against the residual " << worst << ", between slots " << apart << "\n";
     EXPECT_LT(worst, 4e-7);
+    EXPECT_LT(apart, 4e-7);
 }
 
 // The kernels that write a stretch of samples over the correction store step
 // their phase lanes as integers, in units of the phase grid: every sample
 // must equal, bit for bit, the one the per-sample recursion gives in doubles,
-// for every length, every place of the first slot in its 32-byte group and
-// increments up to half a cycle, on both kernel sets. The closed-form ramps
+// for every length, every place of the first slot in its group of the store
+// and increments up to half a cycle, on both kernel sets. The closed-form ramps
 // of the stretches without corrections too.
 DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
 {
@@ -2580,10 +2587,11 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                         p += inc;
                         if (p >= 1.0) p -= 1.0;
                     }
-                    // Read in the store's groups and from the first slot on.
-                    for (const bool grouped : { true, false })
+                    // From the first slot on, and in the store's groups
+                    // from every place the first slot can have in one.
+                    for (int lead = 0; lead < detail::kBlepGroup<S>; ++lead)
                     {
-                        detail::sawOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, steps, off, grouped);
+                        detail::sawOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, steps, off, lead);
                         differ(out, want);
                     }
 
@@ -2594,9 +2602,9 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                         p += inc;
                         if (p >= 1.0) p -= 1.0;
                     }
-                    for (const bool grouped : { true, false })
+                    for (int lead = 0; lead < detail::kBlepGroup<S>; ++lead)
                     {
-                        detail::pulseOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, steps, off, edgeOne, grouped);
+                        detail::pulseOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, steps, off, edgeOne, lead);
                         differ(out, want);
                     }
                 }

@@ -28,7 +28,7 @@
 /// kernel's taps and a group more, whatever slot of its group the correction
 /// starts at. Multiples of a group's slots. See MinBlepTable.
 inline constexpr int kBlepLowEnd = 16;
-inline constexpr int kBlepQuadEnd = 80;
+inline constexpr int kBlepQuadEnd = 96;
 inline constexpr int kBlepSpan = 136;
 
 /**

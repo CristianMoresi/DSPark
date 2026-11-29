@@ -2556,8 +2556,8 @@ DSPARK_TEST(MinBlepTable_rows_add_up_to_their_total)
         worst = std::max(worst, std::abs(totalAt(position) - (first + position)));
     }
     std::cout << "  worst error of a correction's total: " << worst << "\n";
-    // What is left is the line between two rows over the kernel's last 48
-    // taps, 2e-9 at most.
+    // What is left is the line between two rows over the kernel's last 32
+    // taps.
     EXPECT_LT(worst, 5e-9);
 }
 
@@ -2672,7 +2672,7 @@ DSPARK_TEST(Oscillator_float_waveforms_keep_their_floor_at_low_pitch)
         osc.setWaveform(wave);
         osc.setFrequency(static_cast<float>(f0));
         osc.reset();
-        return inharmonicFloorDb([&] { return static_cast<double>(osc.getNextSample()); }, f0, fs);
+        return inharmonicFloorDb([&] { return static_cast<double>(osc.getNextSample()); }, f0, fs, 0.0, true);
     };
     const double triangle = std::max(floorOf(WF::Triangle, 404.4, 44100.0), floorOf(WF::Triangle, 440.2, 48000.0));
     const double saw = std::max(floorOf(WF::Saw, 109.9, 48000.0), floorOf(WF::Saw, 440.2, 48000.0));

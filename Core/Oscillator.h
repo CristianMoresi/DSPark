@@ -1421,12 +1421,26 @@ private:
      *         sample's. */
     DSPARK_OSC_INLINE void scheduleCrossings(Phase old, Phase next) noexcept
     {
+        // The discontinuities of crossings(), each straight into its
+        // correction: the time from it to the next sample goes from one
+        // register to the next, and the sample after this one waits for
+        // nothing else.
         const int slot = corrHead_;
-        T jumps[3] = {};
-        Phase fracs[3] = {};
-        const int found = crossings(old, next, samplesPerCycle(), jumps, fracs);
-        for (int c = 0; c < found; ++c)
-            scheduleMinBlepAt(slot, jumps[c], fracs[c]);
+        const Phase perCycle = samplesPerCycle();
+        if (waveform_ == Waveform::Saw)
+        {
+            scheduleMinBlepAt(slot, T(-2), (next - 1.0) * perCycle);
+            return;
+        }
+        const Phase edge = fallingEdge();
+        if (old < edge && next >= edge)
+            scheduleMinBlepAt(slot, T(-2), (next - edge) * perCycle);
+        if (next >= 1.0)
+        {
+            scheduleMinBlepAt(slot, T(2), (next - 1.0) * perCycle);
+            if (next >= 1.0 + edge)
+                scheduleMinBlepAt(slot, T(-2), (next - (1.0 + edge)) * perCycle);
+        }
     }
 
     /** @brief scheduleCrossings() for processBlock(), out of line. */
@@ -1874,7 +1888,7 @@ private:
     /** @brief scheduleMinBlep() from store slot @p slot on (the head's, or
      *         one ahead of it when processBlock() queues a stretch's
      *         corrections before writing its samples). */
-    void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept
+    DSPARK_NOINLINE void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept
     {
         // The store is linear from its head (see corr_): one contiguous run.
         MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac);

@@ -264,7 +264,7 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
  *   around the nearest leaves less error than the 2048 linearly
  *   interpolated rows it replaces while the table is 7 times smaller. The
  *   residual decays along the kernel, and with it what an interpolation of
- *   lower order leaves: past the first 80 slots a correction is added to it
+ *   lower order leaves: past the first 96 slots a correction is added to it
  *   takes the line between two rows, inside the same error.
  * - **Corrections of exactly the discontinuity's amplitude.** A tap is the
  *   nearest row's value times the jump, less the differences to its

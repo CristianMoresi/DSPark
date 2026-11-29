@@ -122,17 +122,17 @@ namespace detail {
 template <typename T> inline constexpr int kBlepGroup = static_cast<int>(32 / sizeof(T));
 
 /// The slots of a correction's groups interpolated between three rows (those
-/// below kBlepQuadEnd) and two (the rest).
+/// below kBlepQuadEnd) and two (the rest), and the slots a correction is
+/// added over.
 inline constexpr int kBlepQuadEnd = blep_narrow::kBlepQuadEnd;
+inline constexpr int kBlepSpan = blep_narrow::kBlepSpan;
 
-/// One correction into the store, in `groups` whole groups from r: added to
-/// its first `live` slots, written over the rest (see blepAddTapered() in
-/// BlepKernels.inl).
+/// One correction into the store, over the kBlepSpan slots from r (see
+/// blepAddTapered() in BlepKernels.inl).
 template <typename T>
-inline void addBlepTapered(const float* a, std::ptrdiff_t stride, const T* w, int lineFirst, T* r, int groups,
-                           int live) noexcept
+inline void addBlepTapered(const T* a, std::ptrdiff_t stride, T jump, const T* u, int lineFirst, T* r) noexcept
 {
-    DSPARK_BLEP_CALL(blepAddTapered, a, stride, w, lineFirst, r, groups, live);
+    DSPARK_BLEP_CALL(blepAddTapered, a, stride, jump, u, lineFirst, r);
 }
 
 /// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
@@ -155,19 +155,19 @@ inline void levelOverBlepStore(T* out, const T* store, int n, T level, T off, in
     DSPARK_BLEP_CALL(blepLevelOver, out, store, n, level, off, lead);
 }
 
-/// The store's `live` slots from slot `shift` on, moved back to its start
-/// (whole groups: see blepMoveBack()).
+/// The store moved back by `shift` slots, `live` of them, and cleared
+/// behind them; and its first `slots` slots cleared (whole groups: see
+/// blepMoveBack() and blepClear()).
 template <typename T>
 inline void moveBackBlepStore(T* store, int shift, int live) noexcept
 {
     DSPARK_BLEP_CALL(blepMoveBack, store, shift, live);
 }
 
-/// Zeros over `slots` slots from `first` (whole groups: see blepClear()).
 template <typename T>
-inline void clearBlepStore(T* first, int slots) noexcept
+inline void clearBlepStore(T* store, int slots) noexcept
 {
-    DSPARK_BLEP_CALL(blepClear, first, slots);
+    DSPARK_BLEP_CALL(blepClear, store, slots);
 }
 
 /// out[k] = value for k < n.
@@ -175,6 +175,13 @@ template <typename T>
 inline void fillBlep(T* out, int n, T value) noexcept
 {
     DSPARK_BLEP_CALL(blepFill, out, n, value);
+}
+
+/// out[k] = src[k] for k < n, the two apart.
+template <typename T>
+inline void copyBlep(T* out, const T* src, int n) noexcept
+{
+    DSPARK_BLEP_CALL(blepCopy, out, src, n);
 }
 
 /// out[j] = T(v0 + j * dv) - off for j < n, on a grid where every sum is exact.
@@ -230,12 +237,15 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
  *   nearest a position leaves less error than the 2048 linearly
  *   interpolated rows it replaces while the table is 7 times smaller. The
  *   residual decays along the kernel, and with it what an interpolation of
- *   lower order leaves: past the first 72 slots a correction is added to it
- *   takes the line between two rows, inside the same error.
- * - **A table that stays in the cache.** 141 KB of float rows, whatever the
- *   sample type: a discontinuity reads three contiguous rows of it whatever
- *   its sub-sample position. The megabyte of the 2048-row table only stayed
- *   in the cache for pitches whose periods repeat a few positions.
+ *   lower order leaves: past the first 80 slots a correction is added to it
+ *   takes the line between two rows, inside the same error. Each tap is the
+ *   nearest row's value plus what the interpolation adds to it from the
+ *   differences to its neighbours, so a correction has the amplitude of its
+ *   discontinuity exactly, whatever its sub-sample position.
+ * - **A table that stays in the cache.** 141 KB in float (282 KB in
+ *   double): a discontinuity reads three contiguous rows of it whatever its
+ *   sub-sample position. The megabyte of the 2048-row table only stayed in
+ *   the cache for pitches whose periods repeat a few positions.
  *
  * **Usage** -- for a discontinuity of amplitude `jump` occurring `frac`
  * samples before output sample `n` (`frac` >= 0), add
@@ -252,7 +262,7 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
  * the only caller path is a noexcept prepare() anyway).
  *
  * @tparam T Sample type (float or double). Table generation always runs in
- *           double precision internally; the rows are stored in float.
+ *           double precision internally; the rows are stored in T.
  */
 template <typename T>
 class MinBlepTable
@@ -270,7 +280,7 @@ public:
     static constexpr int kTableSize = kTaps * kOversample + 1;
     /// Slots addStepAt() may rewrite beyond the last one of a correction
     /// (see addStepAt()).
-    static constexpr int kStoreMargin = 8;
+    static constexpr int kStoreMargin = detail::kBlepSpan - kTaps;
     /// Highest frequency response() covers, in cycles per sample: beyond
     /// the end of the kernel's transition band.
     static constexpr double kResponseEnd = 0.5625;
@@ -279,9 +289,10 @@ public:
      *         weights (see prepareStep()). */
     struct Step
     {
-        const float* rows;   ///< Tap 0 of the first of the three rows around the position.
-        int lineFirst;       ///< First of the two rows of the kernel's later stretch (0 or 1).
-        T w[5];              ///< Row weights of the two stretches (see detail::addBlepTapered()).
+        const T* rows;   ///< Tap 0 of the first of the three rows nearest the position.
+        int lineFirst;   ///< First of the two rows of the kernel's later stretch (0 or 1).
+        T jump;          ///< The discontinuity's amplitude.
+        T u[3];          ///< Interpolation weights (see detail::addBlepTapered()).
     };
 
     /**
@@ -311,13 +322,17 @@ public:
             return T(0);
         const auto whole = static_cast<int>(t);
         const Step step = prepare(rows_, T(1), static_cast<double>(t) - static_cast<double>(whole));
-        const float* row = step.rows + whole;
-        const T* w = step.w;
-        const auto tap = [](const float* at) noexcept { return static_cast<T>(*at); };
+        const T* row = step.rows + whole;
         if (whole < detail::kBlepQuadEnd)
-            return (w[0] * tap(row) + w[1] * tap(row + kStride)) + w[2] * tap(row + 2 * kStride);
+        {
+            const T mid = row[kStride];
+            T s = mid;
+            s -= step.u[0] * (mid - row[0]);
+            s -= step.u[1] * (mid - row[2 * kStride]);
+            return s;
+        }
         row += step.lineFirst * kStride;
-        return w[3] * tap(row) + w[4] * tap(row + kStride);
+        return row[0] - step.u[2] * (row[0] - row[kStride]);
     }
 
     /**
@@ -340,37 +355,28 @@ public:
      *        `jump * residual(j + frac)` to `store[slot + j]` for every tap j.
      *
      * The form for a store kept linear from its head, as Oscillator keeps
-     * its own. Only the slots below @p liveEnd, rounded up to a whole group,
-     * are taken to hold pending corrections: the correction is added to
-     * those and written over the rest, so a store is never cleared, and on
-     * return it holds its corrections up to `slot + kTaps`, rounded up the
-     * same way (slots in between that the correction does not reach are
-     * zeroed).
-     *
-     * The slots are rewritten in whole groups of 32 bytes counted from
-     * `store[0]` (eight float slots, four double ones), so that every later
-     * load of a group matches the instruction that stored it: the store must
-     * reach kStoreMargin slots beyond `slot + kTaps`, and what a group holds
-     * outside the kTaps slots is written back with its value unchanged, or
-     * as zero where the store held nothing. Keep slot 0 on a 32-byte
-     * boundary and no group straddles a cache line.
+     * its own. The slots are rewritten in whole groups of 32 bytes counted
+     * from `store[0]` (eight float slots, four double ones), so that every
+     * later load of a group matches the instruction that stored it, and as
+     * many groups for every correction: the store must reach kStoreMargin
+     * slots beyond `slot + kTaps`, and what the groups hold outside the
+     * kTaps slots is written back with its value unchanged. Keep slot 0 on a
+     * 32-byte boundary and no group straddles a cache line.
      *
      * A correction's taps are interpolated between three rows of the table
      * or two according to the group they fall in (see the class
      * description), so their last bits depend on `slot` modulo a group;
      * residual() is the slot-0 form.
      *
-     * @param store   Slot 0 of the store.
-     * @param slot    Slot of the output sample the correction starts at (>= 0).
-     * @param jump    Signed discontinuity amplitude (new value minus old).
-     * @param frac    Time from the event to that output sample, in samples
-     *                (>= 0; ages of kTaps or more add nothing).
-     * @param liveEnd One past the last slot of the store that holds a
-     *                pending correction (0: none).
+     * @param store Slot 0 of the store.
+     * @param slot  Slot of the output sample the correction starts at (>= 0).
+     * @param jump  Signed discontinuity amplitude (new value minus old).
+     * @param frac  Time from the event to that output sample, in samples
+     *              (>= 0; ages of kTaps or more add nothing).
      */
-    void addStepAt(T* store, int slot, T jump, double frac, int liveEnd) const noexcept
+    void addStepAt(T* store, int slot, T jump, double frac) const noexcept
     {
-        addRowsAt(rows_, store, slot, jump, frac, liveEnd);
+        addRowsAt(rows_, store, slot, jump, frac);
     }
 
     /**
@@ -385,15 +391,12 @@ public:
     [[nodiscard]] Step prepareStep(T jump, double frac) const noexcept { return prepare(rows_, jump, frac); }
 
     /** @brief Adds a correction from prepareStep() from `store[slot]` on (see
-     *         addStepAt() for the store and @p liveEnd). */
-    static void addPrepared(const Step& step, T* store, int slot, int liveEnd) noexcept
+     *         addStepAt() for the store). */
+    static void addPrepared(const Step& step, T* store, int slot) noexcept
     {
-        constexpr int kGroup = detail::kBlepGroup<T>;
-        const int first = slot & ~(kGroup - 1);
-        const int live = (liveEnd + kGroup - 1) & ~(kGroup - 1);
-        if (live < first) [[unlikely]] detail::clearBlepStore(store + live, first - live);
-        detail::addBlepTapered(step.rows - (slot - first), static_cast<std::ptrdiff_t>(kStride), step.w, step.lineFirst,
-                               store + first, (slot - first + kTaps + kGroup - 1) / kGroup, live - first);
+        const int lead = slot & (detail::kBlepGroup<T> - 1);
+        detail::addBlepTapered(step.rows - lead, static_cast<std::ptrdiff_t>(kStride), step.jump, step.u, step.lineFirst,
+                               store + (slot - lead));
     }
 
     /**
@@ -412,9 +415,9 @@ public:
     }
 
     /** @brief addDelayedStep() into consecutive slots (see addStepAt()). */
-    void addDelayedStepAt(T* store, int slot, T jump, double frac, int liveEnd) const noexcept
+    void addDelayedStepAt(T* store, int slot, T jump, double frac) const noexcept
     {
-        addRowsAt(rows_, store, slot, jump, frac, liveEnd);
+        addRowsAt(rows_, store, slot, jump, frac);
         addEarly(static_cast<T>(frac), [&](int j, T) noexcept { store[slot + j] += jump; });
     }
 
@@ -441,9 +444,9 @@ public:
     }
 
     /** @brief addDelayedRamp() into consecutive slots (see addStepAt()). */
-    void addDelayedRampAt(T* store, int slot, T slopeJump, double frac, int liveEnd) const noexcept
+    void addDelayedRampAt(T* store, int slot, T slopeJump, double frac) const noexcept
     {
-        addRowsAt(rampRows_, store, slot, slopeJump, frac, liveEnd);
+        addRowsAt(rampRows_, store, slot, slopeJump, frac);
         const T delay = dcDelay_;
         addEarly(static_cast<T>(frac), [&](int j, T t) noexcept { store[slot + j] += slopeJump * (t - delay); });
     }
@@ -511,36 +514,32 @@ private:
     static constexpr int kRows = kPhases + 3;
 
     /**
-     * The correction of an event `part` of a sample old (0 <= part < 1),
-     * times `scale`: the first of the three rows nearest its sub-sample
-     * position and the weights of the rows for each stretch of the kernel
-     * (see detail::addBlepTapered()):
+     * The correction of an event `part` of a sample old (0 <= part < 1) and
+     * amplitude `jump`: the first of the three rows nearest its sub-sample
+     * position and the weights the interpolation gives the differences
+     * between them (see detail::addBlepTapered()):
      *
-     * - w[0 .. 2]: the parabola through the three rows around the nearest
-     *   one;
-     * - w[3], w[4]: the line between the two rows the position lies
-     *   between, which are the first two of the three or the last two
-     *   (lineFirst).
+     * - u[0], u[1]: the parabola through the three rows, for the nearest
+     *   row's differences to the one before it and the one after it;
+     * - u[2]: the line between the two rows the position lies between,
+     *   which are the first two of the three or the last two (lineFirst).
      *
      * Every weight is a product of sums, with no product inside a sum for a
      * compiler to fuse: the same rounding in every caller.
      */
-    [[nodiscard]] static Step prepare(const std::vector<float>& rows, T jump, double part) noexcept
+    [[nodiscard]] static Step prepare(const std::vector<T>& rows, T jump, double part) noexcept
     {
         Step step;
         const double pos = part * kPhases;
         const int q = std::min(static_cast<int>(pos), kPhases - 1);
-        // The position between two rows keeps its precision in T: the
-        // weights are polynomials of it of the order of one.
+        // The position between two rows keeps its precision in T.
         const T x = static_cast<T>(pos - static_cast<double>(q));
         const bool upper = x >= T(0.5);
         const T t = upper ? x - T(1) : x;   // from the nearest row
-        const T half = jump * T(0.5);
-        step.w[0] = (t * (t - T(1))) * half;
-        step.w[1] = ((T(1) - t) * (T(1) + t)) * jump;
-        step.w[2] = (t * (t + T(1))) * half;
-        step.w[3] = (T(1) - x) * jump;
-        step.w[4] = x * jump;
+        step.u[0] = (t * (t - T(1))) * T(0.5);
+        step.u[1] = (t * (t + T(1))) * T(0.5);
+        step.u[2] = x;
+        step.jump = jump;
         step.lineFirst = upper ? 0 : 1;
         // The row of position p is the table's row p + 1; the nearest one is
         // q, or q + 1 from the middle of the interval on.
@@ -760,15 +759,15 @@ private:
 
         // -- 8. Polyphase rows: row q + 1, tap j holds the value at
         //       j + q / kPhases, after kPad zeros.
-        rows_.assign(static_cast<size_t>(kRows) * kStride + kPad, 0.0f);
-        rampRows_.assign(static_cast<size_t>(kRows) * kStride + kPad, 0.0f);
+        rows_.assign(static_cast<size_t>(kRows) * kStride + kPad, T(0));
+        rampRows_.assign(static_cast<size_t>(kRows) * kStride + kPad, T(0));
         for (int q = -1; q <= kPhases + 1; ++q)
             for (int j = 0; j < kTaps; ++j)
             {
                 const auto point = static_cast<size_t>(j * kPhases + q + 1);
                 const auto at = static_cast<size_t>(q + 1) * kStride + kPad + static_cast<size_t>(j);
-                rows_[at] = static_cast<float>(step[point]);
-                rampRows_[at] = static_cast<float>(ramp[point]);
+                rows_[at] = static_cast<T>(step[point]);
+                rampRows_[at] = static_cast<T>(ramp[point]);
             }
     }
 
@@ -789,63 +788,50 @@ private:
 
     /** Adds `scale * rows(j + frac)` to store[slot + j] for every tap j, in
      *  whole groups (see addStepAt()). */
-    static void addRowsAt(const std::vector<float>& rows, T* store, int slot, T scale, double frac, int liveEnd) noexcept
+    static void addRowsAt(const std::vector<T>& rows, T* store, int slot, T scale, double frac) noexcept
     {
         if (frac >= 0.0 && frac < 1.0) [[likely]]
         {
-            addPrepared(prepare(rows, scale, frac), store, slot, liveEnd);
+            addPrepared(prepare(rows, scale, frac), store, slot);
             return;
         }
-        addOlderRowsAt(rows, store, slot, scale, frac, liveEnd);
+        addOlderRowsAt(rows, store + slot, scale, frac);
     }
 
     /** The whole kernel of an event `part` of a sample old, times `scale`,
-     *  into kernel[0 .. kTaps) (32-byte aligned). */
-    static void kernelOf(const std::vector<float>& rows, T* kernel, T scale, double part) noexcept
+     *  into kernel[0 .. kBlepSpan) (32-byte aligned, zeroed here). */
+    static void kernelOf(const std::vector<T>& rows, T* kernel, T scale, double part) noexcept
     {
-        addPrepared(prepare(rows, scale, part), kernel, 0, 0);
-    }
-
-    /** The pending part of a store extended from `liveEnd` to `end`, both
-     *  rounded up to whole groups: zeros over what it gains. */
-    static void extendStore(T* store, int liveEnd, int end) noexcept
-    {
-        constexpr int kGroup = detail::kBlepGroup<T>;
-        const int live = (liveEnd + kGroup - 1) & ~(kGroup - 1);
-        const int to = (end + kGroup - 1) & ~(kGroup - 1);
-        if (to > live) detail::clearBlepStore(store + live, to - live);
+        std::fill_n(kernel, detail::kBlepSpan, T(0));
+        addPrepared(prepare(rows, scale, part), kernel, 0);
     }
 
     /** addRowsAt() for an event a sample old or more (a store primed with
-     *  the tails of past events): the kernel's taps from there on. An event
-     *  out of range adds nothing, and the store is extended all the same. */
-    DSPARK_NOINLINE static void addOlderRowsAt(const std::vector<float>& rows, T* store, int slot, T scale, double frac,
-                                               int liveEnd) noexcept
+     *  the tails of past events): the kernel's taps from there on. */
+    DSPARK_NOINLINE static void addOlderRowsAt(const std::vector<T>& rows, T* first, T scale, double frac) noexcept
     {
-        extendStore(store, liveEnd, slot + kTaps);
         if (!(frac >= 1.0) || !(frac < static_cast<double>(kTaps))) return;
         const auto whole = static_cast<int>(frac);
-        alignas(32) T kernel[kTaps];
+        alignas(32) T kernel[detail::kBlepSpan];
         kernelOf(rows, kernel, scale, frac - static_cast<double>(whole));
-        T* const first = store + slot;
         for (int j = whole; j < kTaps; ++j)
             first[j - whole] += kernel[j];
     }
 
     /** Adds `scale * rows(j + frac)` into the ring for every tap j. */
-    static void addRowsToRing(const std::vector<float>& rows, T* ring, int head, T scale, double frac) noexcept
+    static void addRowsToRing(const std::vector<T>& rows, T* ring, int head, T scale, double frac) noexcept
     {
         if (!(frac >= 0.0) || !(frac < static_cast<double>(kTaps)))
             return;
         const auto whole = static_cast<int>(frac);
-        alignas(32) T kernel[kTaps];
+        alignas(32) T kernel[detail::kBlepSpan];
         kernelOf(rows, kernel, scale, frac - static_cast<double>(whole));
         for (int j = whole; j < kTaps; ++j)
             ring[(head + j - whole) & (kTaps - 1)] += kernel[j];
     }
 
-    std::vector<float> rows_;       ///< kRows rows of kPad zeros and kTaps step residuals.
-    std::vector<float> rampRows_;   ///< The same for the ramp residual plus dcDelay.
+    std::vector<T> rows_;       ///< kRows rows of kPad zeros and kTaps step residuals.
+    std::vector<T> rampRows_;   ///< The same for the ramp residual plus dcDelay.
     std::vector<double> response_;   ///< The kernel's response, (real, imaginary) per point of its grid.
     T dcDelay_ = T(0);
 };

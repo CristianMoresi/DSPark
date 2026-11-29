@@ -2476,8 +2476,10 @@ DSPARK_TEST(Oscillator_steady_waveform_as_harmonics_continues_the_table)
         int cycles;
         int samples;   // `cycles` cycles take this many samples
     };
-    static constexpr Pitch kPitches[] = { { 1, 29 }, { 1, 22 }, { 3, 64 }, { 1, 20 }, { 1, 16 }, { 3, 32 },
-                                          { 1, 8 },  { 2, 9 },  { 1, 5 },  { 5, 12 } };
+    // From 533 Hz at 48 kHz up: the triangle and the square of half width
+    // are sums of their odd harmonics from lower pitches than the others.
+    static constexpr Pitch kPitches[] = { { 1, 90 }, { 1, 60 }, { 1, 40 }, { 1, 29 }, { 1, 22 }, { 3, 64 }, { 1, 20 },
+                                          { 1, 16 }, { 3, 32 }, { 1, 8 },  { 2, 9 },  { 1, 5 },  { 5, 12 } };
     double worst = 0.0;
     for (const WF wave : { WF::Saw, WF::Square, WF::Triangle })
         for (const double width : { 0.5, 0.3, 0.93 })
@@ -2528,12 +2530,9 @@ DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
 }
 
 // MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted
-// from the store's slot 0: whatever slot it starts at, the kTaps slots must
-// receive jump * residual(j + frac). The slots below liveEnd, rounded up to
-// a group, hold pending corrections and keep them with the correction
-// added; from there to the end of the correction's last group the store
-// held nothing and takes the correction alone (zeros where it does not
-// reach); beyond that nothing is touched. An event older than a sample
+// from the store's slot 0, as many for every correction: whatever slot it
+// starts at, the kTaps slots must receive jump * residual(j + frac) and the
+// slots around them must keep their values. An event older than a sample
 // (frac >= 1) takes the taps from there on. Both kernel sets.
 DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
 {
@@ -2546,47 +2545,38 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
         using Tab = MinBlepTable<S>;
         const auto& tab = Tab::instance();
         constexpr int kTaps = Tab::kTaps, kMargin = Tab::kStoreMargin;
-        const int group = detail::kBlepGroup<S>;
-        const int slots = kTaps + 4 * kMargin;
         const S jump = S(-2);
-        for (const double frac : { 0.0, 1.0 / 256.0, 0.3, 0.71828, 0.999999, 1.0, 5.25, 127.5 })
+        for (const double frac : { 0.0, 1.0 / 256.0, 0.3, 0.5, 0.71828, 0.999999, 1.0, 5.25, 127.5 })
             for (int slot = 0; slot < 2 * kMargin; ++slot)
             {
-                for (const int liveEnd : { 0, slot, slot + 5, slot + 77, slots })
+                // A store with a mark in every slot, so that a slot written
+                // outside the kernel's span shows.
+                std::vector<S> store(static_cast<size_t>(kTaps + 4 * kMargin));
+                for (size_t k = 0; k < store.size(); ++k) store[k] = static_cast<S>(0.25 + 0.001 * static_cast<double>(k));
+                const std::vector<S> before = store;
+                tab.addStepAt(store.data(), slot, jump, frac);
+                for (size_t k = 0; k < store.size(); ++k)
                 {
-                    // A store with a mark in every slot, so that a slot
-                    // written outside the kernel's span shows.
-                    std::vector<S> store(static_cast<size_t>(slots));
-                    for (size_t k = 0; k < store.size(); ++k)
-                        store[k] = static_cast<S>(0.25 + 0.001 * static_cast<double>(k));
-                    const std::vector<S> before = store;
-                    tab.addStepAt(store.data(), slot, jump, frac, liveEnd);
-                    const int live = (liveEnd + group - 1) / group * group;
-                    const int written = std::max(live, (slot + kTaps + group - 1) / group * group);
-                    for (size_t k = 0; k < store.size(); ++k)
-                    {
-                        // The reference is the double table at the exact
-                        // time: a float time would round the position itself.
-                        const auto at = static_cast<int>(k);
-                        const int tap = at - slot;
-                        const double t = static_cast<double>(tap) + frac;
-                        const double added = (tap >= 0 && tap < kTaps && t < kTaps)
-                            ? static_cast<double>(jump) * MinBlepTable<double>::instance().residual(t) : 0.0;
-                        const double held = (at < live || at >= written) ? static_cast<double>(before[k]) : 0.0;
-                        worst = std::max(worst, std::abs(static_cast<double>(store[k]) - (held + added)));
-                        if (added == 0.0 && static_cast<double>(store[k]) != held) ++bad;
-                    }
+                    // The reference is the double table at the exact time: a
+                    // float time would round the position itself.
+                    const auto tap = static_cast<long>(k) - slot;
+                    const double t = static_cast<double>(tap) + frac;
+                    const double added = (tap >= 0 && tap < kTaps && t < kTaps)
+                        ? static_cast<double>(jump) * MinBlepTable<double>::instance().residual(t) : 0.0;
+                    const double error = std::abs(static_cast<double>(store[k]) - (static_cast<double>(before[k]) + added));
+                    worst = std::max(worst, error);
+                    if (added == 0.0 && store[k] != before[k]) ++bad;
                 }
                 // The ring form adds the same kernel (its taps interpolated
                 // as at slot 0; see addStepAt()).
-                std::vector<S> ring(static_cast<size_t>(kTaps), S(0)), linear(static_cast<size_t>(slots), S(0));
+                std::vector<S> ring(static_cast<size_t>(kTaps), S(0)), linear(static_cast<size_t>(kTaps + 4 * kMargin), S(0));
                 tab.addStep(ring.data(), 0, jump, static_cast<S>(frac));
-                tab.addStepAt(linear.data(), slot, jump, static_cast<double>(static_cast<S>(frac)), 0);
+                tab.addStepAt(linear.data(), slot, jump, static_cast<double>(static_cast<S>(frac)));
                 for (int k = 0; k < kTaps; ++k)
                 {
                     const S a = ring[static_cast<size_t>(k)], b = linear[static_cast<size_t>(slot + k)];
                     apart = std::max(apart, static_cast<double>(std::abs(a - b)));
-                    if (slot % group == 0 && sampleBits(a) != sampleBits(b)) ++bad;
+                    if (slot % detail::kBlepGroup<S> == 0 && sampleBits(a) != sampleBits(b)) ++bad;
                 }
             }
     };
@@ -2598,11 +2588,41 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
     }
     simd::setRuntimeDispatch(dispatch);
     EXPECT_EQ(bad, 0L);
-    // Rounding of a sum of three float products next to 0.4, and the lower
-    // order of interpolation along the kernel.
+    // Rounding of a float sum next to 0.4, and the lower order of
+    // interpolation along the kernel.
     std::cout << "  addStepAt against the residual " << worst << ", between slots " << apart << "\n";
     EXPECT_LT(worst, 4e-7);
     EXPECT_LT(apart, 4e-7);
+}
+
+// A correction is written from the differences between the rows of the
+// table, around the nearest row's own value, so that it has the amplitude of
+// its discontinuity exactly. Weights applied to the rows themselves would
+// scale every correction by a rounding of their own, a gain that changes
+// from one discontinuity to the next: noise under the float waveforms, most
+// of all under the triangle, whose integrator keeps it. The float waveforms'
+// worst inharmonic component at low pitches, where the corrections are few
+// and nothing else is in the way.
+DSPARK_TEST(Oscillator_float_waveforms_keep_their_floor_at_low_pitch)
+{
+    using Osc = Oscillator<float>;
+    using WF = Osc::Waveform;
+    const auto floorOf = [](WF wave, double hz, double fs) {
+        const double f0 = binPitch(hz, fs);
+        Osc osc;
+        osc.prepare(fs);
+        osc.setWaveform(wave);
+        osc.setFrequency(static_cast<float>(f0));
+        osc.reset();
+        return inharmonicFloorDb([&] { return static_cast<double>(osc.getNextSample()); }, f0, fs);
+    };
+    const double triangle = std::max(floorOf(WF::Triangle, 404.4, 44100.0), floorOf(WF::Triangle, 440.2, 48000.0));
+    const double saw = std::max(floorOf(WF::Saw, 109.9, 48000.0), floorOf(WF::Saw, 440.2, 48000.0));
+    const double square = std::max(floorOf(WF::Square, 109.9, 48000.0), floorOf(WF::Square, 440.2, 48000.0));
+    std::cout << "  float floors at low pitch: triangle " << triangle << " saw " << saw << " square " << square << " dB\n";
+    EXPECT_LT(triangle, -150.0);
+    EXPECT_LT(saw, -150.0);
+    EXPECT_LT(square, -150.0);
 }
 
 // The kernels that write a stretch of samples over the correction store step

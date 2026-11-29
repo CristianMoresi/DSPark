@@ -145,16 +145,16 @@ namespace detail {
 /// in use.
 template <typename T>
 inline void harmonicGroup(T* out, T zr, T zi, const T* laneCos, const T* laneSin, const T* coefRe, const T* coefIm,
-                          int count) noexcept
+                          int count, bool odd) noexcept
 {
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::isRuntimeDispatchActive())
     {
-        simd::avx2::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count);
+        simd::avx2::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count, odd);
         return;
     }
 #endif
-    simd::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count);
+    simd::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count, odd);
 }
 
 } // namespace detail
@@ -864,19 +864,13 @@ private:
         int queued = 0, cuts = 0;
         const Table& table = Table::instance();
         T* const store = corrBase();
+        // The triangle's samples come out of an integrator one after the
+        // other, which takes longer than anything else here: its stretch
+        // ends at its first discontinuity, so that the correction is added
+        // while the samples before it are still being integrated.
+        const int mostCuts = (waveform_ == Waveform::Triangle) ? 1 : kQueueLen;
 
         const int head = corrHead_;
-        // Where the pending corrections end as this stretch's are added to
-        // them, in time order.
-        int live = corrEnd_;
-        const auto addQueued = [&]() noexcept {
-            for (int k = 0; k < queued; ++k)
-            {
-                Table::addPrepared(queue[k].step, store, queue[k].slot, live);
-                live = queue[k].slot + kCorrLen;
-            }
-            queued = 0;
-        };
         const int reach = static_cast<int>(std::min<size_t>(room, static_cast<size_t>(kCorrLen - head)));
         int m = std::min(reach, corrEnd_ - head);
         std::uint64_t at = u;
@@ -916,20 +910,25 @@ private:
                 break;
             }
             const int slot = head + j;
-            forEachCrossing(phaseOf(next - du), phaseOf(next), perCycle, [&](T jump, Phase frac) noexcept {
-                if (!(frac < 1.0)) [[unlikely]]
+            T jumps[3] = {};
+            Phase fracs[3] = {};
+            const int found = crossings(phaseOf(next - du), phaseOf(next), perCycle, jumps, fracs);
+            for (int c = 0; c < found; ++c)
+            {
+                if (!(fracs[c] < 1.0)) [[unlikely]]
                 {
                     // On the next sample itself, to the last bit: added as
                     // scheduleMinBlepAt() adds it, after those before it.
-                    addQueued();
-                    table.addStepAt(store, slot, jump, frac, live);
-                    live = slot + kCorrLen;
-                    return;
+                    for (int k = 0; k < queued; ++k)
+                        Table::addPrepared(queue[k].step, store, queue[k].slot);
+                    queued = 0;
+                    table.addStepAt(store, slot, jumps[c], fracs[c]);
+                    continue;
                 }
-                queue[queued].step = table.prepareStep(jump, frac);
+                queue[queued].step = table.prepareStep(jumps[c], fracs[c]);
                 queue[queued].slot = slot;
                 ++queued;
-            });
+            }
             corrEnd_ = slot + kCorrLen;
             cut[cuts] = j;
             cutUnits[cuts] = at;
@@ -939,13 +938,14 @@ private:
             // next sample on, and when there is no room left for the next
             // interval's corrections (it holds up to three).
             steady = steadyAfterCrossing();
-            if (steady || queued > kQueueLen - 3 || cuts == kQueueLen)
+            if (steady || queued > kQueueLen - 3 || cuts == mostCuts)
             {
                 m = j;
                 break;
             }
         }
-        addQueued();
+        for (int k = 0; k < queued; ++k)
+            Table::addPrepared(queue[k].step, store, queue[k].slot);
 
         // Corrections just added are read back in the store's own groups.
         const T* const slots = store + head;
@@ -1334,10 +1334,10 @@ private:
     }
 
     /**
-     * @brief Calls `queue(jump, frac)` for every discontinuity inside the
-     *        interval from @p old to @p next (the phase one sample on,
-     *        before any wrap), in time order: its amplitude and the time
-     *        from it to the next sample.
+     * @brief The discontinuities inside the interval from @p old to @p next
+     *        (the phase one sample on, before any wrap), in time order:
+     *        their amplitudes into @p jumps and the time from each to the
+     *        next sample into @p fracs (room for three).
      *
      * That time is the phase past the edge over the increment (@p perCycle
      * is samplesPerCycle()). The saw falls by 2 at its wrap. The square (or
@@ -1347,26 +1347,39 @@ private:
      * near 0). The symmetric square (increment <= 0.5) never reaches a
      * second one. getNextSample() and processBlock() both go through here,
      * with the same values.
+     *
+     * @return How many.
      */
-    template <typename Queue>
-    DSPARK_OSC_INLINE void forEachCrossing(Phase old, Phase next, Phase perCycle, Queue&& queue) const noexcept
+    [[nodiscard]] DSPARK_OSC_INLINE int crossings(Phase old, Phase next, Phase perCycle, T* jumps,
+                                                  Phase* fracs) const noexcept
     {
         if (waveform_ == Waveform::Saw)
         {
-            queue(T(-2), (next - 1.0) * perCycle);
+            jumps[0] = T(-2);
+            fracs[0] = (next - 1.0) * perCycle;
+            return 1;
         }
-        else
+        int found = 0;
+        const Phase edge = fallingEdge();
+        if (old < edge && next >= edge)
         {
-            const Phase edge = fallingEdge();
-            if (old < edge && next >= edge)
-                queue(T(-2), (next - edge) * perCycle);
-            if (next >= 1.0)
+            jumps[found] = T(-2);
+            fracs[found] = (next - edge) * perCycle;
+            ++found;
+        }
+        if (next >= 1.0)
+        {
+            jumps[found] = T(2);
+            fracs[found] = (next - 1.0) * perCycle;
+            ++found;
+            if (next >= 1.0 + edge)
             {
-                queue(T(2), (next - 1.0) * perCycle);
-                if (next >= 1.0 + edge)
-                    queue(T(-2), (next - (1.0 + edge)) * perCycle);
+                jumps[found] = T(-2);
+                fracs[found] = (next - (1.0 + edge)) * perCycle;
+                ++found;
             }
         }
+        return found;
     }
 
     /** @brief Queues the corrections of the discontinuities of the interval
@@ -1375,30 +1388,29 @@ private:
     DSPARK_NOINLINE void queueCrossings(Phase old, Phase next) noexcept
     {
         const int slot = corrHead_;
-        forEachCrossing(old, next, samplesPerCycle(),
-                        [this, slot](T jump, Phase frac) noexcept { scheduleMinBlepAt(slot, jump, frac); });
+        T jumps[3] = {};
+        Phase fracs[3] = {};
+        const int found = crossings(old, next, samplesPerCycle(), jumps, fracs);
+        for (int c = 0; c < found; ++c)
+            scheduleMinBlepAt(slot, jumps[c], fracs[c]);
     }
 
     /** @brief The discontinuities of the interval just advanced over (from
      *         @p old to the phase): their corrections, and the phase's wrap. */
     DSPARK_NOINLINE void crossEdges(Phase old) noexcept
     {
-        const int slot = corrHead_;
-        forEachCrossing(old, phase_, samplesPerCycle(),
-                        [this, slot](T jump, Phase frac) noexcept { scheduleMinBlepAt(slot, jump, frac); });
+        queueCrossings(old, phase_);
         if (phase_ >= 1.0) phase_ -= 1.0;
         if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
     }
 
     // ---- A steady waveform as the sum of its harmonics ---------------------
 
-    /// Harmonics a steady waveform is summed from at most: a note with more
-    /// of them below kHarmonicEnd stays on the correction table. Up to
-    /// kMaxHarmonics where the sum runs on fused multiply-adds, up to
-    /// kPlainHarmonics where it does not (see harmonicLimit()): beyond them
-    /// the corrections cost less.
-    static constexpr int kMaxHarmonics = 16;
-    static constexpr int kPlainHarmonics = 6;
+    /// Terms a steady waveform is summed from at most (see harmonicLimit()):
+    /// its harmonics, or the odd ones of a waveform that has no others. A
+    /// note with more of them below kHarmonicEnd stays on the correction
+    /// table.
+    static constexpr int kMaxHarmonics = 28;
     /// Where the sum stops, in cycles per sample: the end of the correction
     /// kernel's transition band (what lies beyond it is below -127 dB).
     static constexpr Phase kHarmonicEnd = 0.54;
@@ -1410,23 +1422,54 @@ private:
     static constexpr int kHarmonicGroup = simd::kHarmonicGroup;
     static constexpr int kNeverSteady = 0x7fffffff;
 
-    /** @brief Whether the waveform as set can be written as a sum of at most
-     *         kMaxHarmonics harmonics. */
+    /** @brief Whether the waveform as set is worth writing as a sum of
+     *         harmonics. */
     [[nodiscard]] bool harmonicFits() const noexcept
     {
-        return antiAliasing_ == AntiAliasing::MinBLEP && !syncOn_ && waveform_ != Waveform::Sine
-            && phaseInc_ * static_cast<Phase>(harmonicLimit() + 1) > kHarmonicEnd;
+        if (antiAliasing_ != AntiAliasing::MinBLEP || syncOn_ || waveform_ == Waveform::Sine) return false;
+        // The harmonics below kHarmonicEnd, and the terms they take.
+        const int most = harmonicLimit() * (harmonicOdd() ? 2 : 1);
+        return phaseInc_ * static_cast<Phase>(most + 1) > kHarmonicEnd;
     }
 
-    /** @brief The most harmonics the sum is worth on the kernels in use. */
-    [[nodiscard]] static int harmonicLimit() noexcept
+    /** @brief Whether the waveform has odd harmonics only: the triangle and
+     *         the square of half width. */
+    [[nodiscard]] bool harmonicOdd() const noexcept
+    {
+        return waveform_ == Waveform::Triangle || (waveform_ == Waveform::Square && pulseWidth_ == T(0.5));
+    }
+
+    /**
+     * @brief The most terms the sum is worth for the waveform as set, on the
+     *        kernels in use: with more of them the corrections cost less.
+     *
+     * A term costs the same whatever the waveform, and twice as much without
+     * fused multiply-adds; what it replaces does not. The saw has one
+     * discontinuity to the cycle and the pulse two, and the triangle's
+     * samples over the table also go through an integrator one by one.
+     */
+    [[nodiscard]] int harmonicLimit() const noexcept
+    {
+        const int halved = fusedKernels() ? 0 : 1;
+        switch (waveform_)
+        {
+            case Waveform::Saw:      return 12 >> halved;
+            case Waveform::Square:   return (harmonicOdd() ? 12 : 16) >> halved;
+            case Waveform::Triangle: return kMaxHarmonics >> halved;
+            case Waveform::Sine:     break;
+        }
+        return 0;
+    }
+
+    /** @brief Whether the kernels in use have a fused multiply-add. */
+    [[nodiscard]] static bool fusedKernels() noexcept
     {
 #if defined(DSPARK_SIMD_FMA) || defined(DSPARK_SIMD_NEON)
-        return kMaxHarmonics;
+        return true;
 #elif defined(DSPARK_SIMD_DISPATCH_AVX2)
-        return simd::isRuntimeDispatchActive() ? kMaxHarmonics : kPlainHarmonics;
+        return simd::isRuntimeDispatchActive();
 #else
-        return kPlainHarmonics;
+        return false;
 #endif
     }
 
@@ -1495,10 +1538,15 @@ private:
     {
         const auto& table = MinBlepTable<T>::instance();
         const Phase inc = phaseInc_;
-        const int count = std::min(static_cast<int>(kHarmonicEnd / inc), kMaxHarmonics);
+        // The harmonics below kHarmonicEnd, highest first: all of them, or
+        // the odd ones of a waveform that has no others.
+        const bool odd = harmonicOdd();
+        const int top = std::min(static_cast<int>(kHarmonicEnd / inc), (odd ? 2 : 1) * kMaxHarmonics);
+        const int count = odd ? (top + 1) / 2 : top;
         const Phase width = fallingEdge();
-        for (int k = count; k >= 1; --k)
+        for (int n = count; n >= 1; --n)
         {
+            const int k = odd ? 2 * n - 1 : n;
             double hr = 0.0, hi = 0.0;
             table.response(static_cast<double>(k) * inc, hr, hi);
             double dr = -hr, di = -hi;   // the saw: one fall of 2 per cycle
@@ -1524,10 +1572,11 @@ private:
                 }
             }
             const double scale = (2.0 / pi<double>) / static_cast<double>(k);
-            harmCoef_[static_cast<size_t>(count - k)] = static_cast<T>(dr * scale);
-            harmCoef_[static_cast<size_t>(kMaxHarmonics + count - k)] = static_cast<T>(di * scale);
+            harmCoef_[static_cast<size_t>(count - n)] = static_cast<T>(dr * scale);
+            harmCoef_[static_cast<size_t>(kMaxHarmonics + count - n)] = static_cast<T>(di * scale);
         }
         harmCount_ = count;
+        harmOdd_ = odd;
 
         // The fundamental's phasor at the next sample, and what it turns by
         // from one sample of a group to the next and from group to group.
@@ -1585,7 +1634,7 @@ private:
     {
         detail::harmonicGroup(dst, static_cast<T>(harmZr_), static_cast<T>(harmZi_), harmLanes_.data(),
                               harmLanes_.data() + kHarmonicGroup, harmCoef_.data(), harmCoef_.data() + kMaxHarmonics,
-                              harmCount_);
+                              harmCount_, harmOdd_);
         const double zr = harmZr_ * harmTurnR_ - harmZi_ * harmTurnI_;
         harmZi_ = harmZr_ * harmTurnI_ + harmZi_ * harmTurnR_;
         harmZr_ = zr;
@@ -1618,7 +1667,9 @@ private:
             if (harmPos_ < kHarmonicGroup)
             {
                 const size_t take = std::min(n - i, static_cast<size_t>(kHarmonicGroup - harmPos_));
-                std::copy_n(harmBuf_.data() + harmPos_, take, out + i);
+                // With this copy's registers: a wider copy waiting here for
+                // the group's samples would hold the kernels back.
+                detail::copyBlep(out + i, harmBuf_.data() + harmPos_, static_cast<int>(take));
                 harmPos_ += static_cast<int>(take);
                 i += take;
             }
@@ -1746,9 +1797,9 @@ private:
                 const Phase age = 1.0 - alphaSync;
                 const auto slopeJump = static_cast<T>(
                     twoPi<Phase> * slaveInc_ * (1.0 - std::cos(twoPi<Phase> * atJump)));
-                table.addDelayedStepAt(corrBase(), corrHead_, jump, age, corrEnd_);
+                table.addDelayedStepAt(corrBase(), corrHead_, jump, age);
+                table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age);
                 corrEnd_ = corrHead_ + kCorrLen;
-                table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age, corrEnd_);
                 resetAge_[1] = resetAge_[0];
                 prePhase_[1] = prePhase_[0];
                 resetAge_[0] = age;
@@ -1784,7 +1835,7 @@ private:
     void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept
     {
         // The store is linear from its head (see corr_): one contiguous run.
-        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, corrEnd_);
+        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac);
         corrEnd_ = slot + kCorrLen;
     }
 
@@ -1810,28 +1861,27 @@ private:
 
     /**
      * @brief Brings the store back to its start once the head has reached
-     *        the end of the pending corrections (none left: nothing to
-     *        move) or the second half of the store (the pending ones move
-     *        back with it, by whole groups).
-     *
-     * Nothing is cleared: what the store holds beyond the pending
-     * corrections is written over, not added to, by the next one (see
-     * MinBlepTable::addStepAt()).
+     *        the end of the pending corrections (none left: the slots used
+     *        are cleared) or the second half of the store (the pending ones
+     *        move back with it, by whole groups, and the slots they leave
+     *        are cleared).
      */
     DSPARK_NOINLINE void settleCorrections() noexcept
     {
         // Whole groups, as the kernels wrote them.
         constexpr int kGroup = kCorrMargin;
+        T* const base = corrBase();
         const int left = corrEnd_ - corrHead_;
         if (left > 0)
         {
             const int shift = corrHead_ & ~(kGroup - 1);
-            detail::moveBackBlepStore(corrBase(), shift, (corrEnd_ - shift + kGroup - 1) & ~(kGroup - 1));
+            detail::moveBackBlepStore(base, shift, (corrEnd_ - shift + kGroup - 1) & ~(kGroup - 1));
             corrHead_ -= shift;
             corrEnd_ -= shift;
         }
         else
         {
+            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
             corrHead_ = 0;
             corrEnd_ = 0;
         }
@@ -1840,6 +1890,8 @@ private:
     /** @brief Drops every pending correction. */
     void clearCorrections() noexcept
     {
+        if (corrEnd_ != 0)
+            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));
         corrHead_ = 0;
         corrEnd_ = 0;
     }
@@ -2069,7 +2121,7 @@ private:
     T        pulseWidth_ = T(0.5);   ///< Square duty cycle (setPulseWidth()).
     T        pulseDc_    = T(0);     ///< 2 * pulseWidth_ - 1, removed from the Square.
     int      corrHead_   = 0;        ///< Slot of the next output sample (see corr_).
-    int      corrEnd_    = 0;        ///< One past the last slot of a pending correction (0: none pending).
+    int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
     bool     special_    = false;    ///< syncOn_ or harmonic_: getNextSample() takes nextSpecialSample().
@@ -2094,7 +2146,8 @@ private:
 
     // A steady waveform as the sum of its harmonics (see enterHarmonic()).
     bool     harmonic_   = false;
-    int      harmCount_  = 0;        ///< Harmonics summed.
+    int      harmCount_  = 0;        ///< Terms summed.
+    bool     harmOdd_    = false;    ///< They are the odd harmonics (see harmonicOdd()).
     int      harmPos_    = 0;        ///< Next sample of harmBuf_ (kHarmonicGroup: none left).
     int      steadyCrossings_ = 0;   ///< Samples with a discontinuity since the pitch and width last changed.
     int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
@@ -2105,7 +2158,7 @@ private:
     double   harmTurnR_ = 1.0, harmTurnI_ = 0.0;   ///< What it turns by from group to group.
     std::array<T, simd::kHarmonicGroup> harmBuf_{};        ///< The group getNextSample() reads from.
     std::array<T, 2 * simd::kHarmonicGroup> harmLanes_{};  ///< Cosines, then sines, of a group's samples' turns.
-    std::array<T, 2 * kMaxHarmonics> harmCoef_{};          ///< Real, then imaginary, parts; highest harmonic first.
+    std::array<T, 2 * kMaxHarmonics> harmCoef_{};          ///< Real, then imaginary, parts; highest term first.
 
     // Hard sync (slave) and minBLEP correction state.
     static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;
@@ -2123,19 +2176,16 @@ private:
     /// Pending causal minBLEP corrections, linear from the head: the one
     /// for the sample j ahead is slot corrHead_ + j, j < kCorrLen, so a
     /// discontinuity adds its whole kernel as one contiguous run. The
-    /// pending ones end before corrEnd_; what the slots hold from there on
-    /// (from the end of its 32-byte group on) means nothing, and a new
-    /// correction is written over it, not added to it. The slots behind the
-    /// head keep what was read from them until the store is brought back to
-    /// its start. With none pending both are 0 and nothing is read. The
-    /// head stays below kCorrLen (see settleCorrections()), and a
-    /// correction may start one stretch ahead of it, at slot kCorrLen at
-    /// most. On a 32-byte boundary, like the groups the kernels read and
-    /// write it in. getNextSample() and processBlock() keep the same slot
-    /// for the same sample, and so the same place of every correction in
-    /// its groups: the taps a group interpolates between fewer rows are the
-    /// same ones on both paths, and so are the slots a correction is added
-    /// to and those it is written over.
+    /// pending ones end before corrEnd_ and every slot from there on is
+    /// zero; the slots behind the head keep what was read from them until
+    /// the store is brought back to its start. With none pending both are
+    /// 0, every slot is zero and nothing is read. The head stays below
+    /// kCorrLen (see settleCorrections()), and a correction may start one
+    /// stretch ahead of it, at slot kCorrLen at most. On a 32-byte boundary,
+    /// like the groups the kernels read and write it in. getNextSample() and
+    /// processBlock() keep the same slot for the same sample, and so the
+    /// same place of every correction in its groups: the taps a group
+    /// interpolates between fewer rows are the same ones on both paths.
     alignas(32) std::array<T, 2 * kCorrLen + kCorrMargin> corr_{};
 };
 

@@ -21,19 +21,21 @@
 // exact and wraps by itself, so a lane holds exactly the phase the per-sample
 // recursion reaches. This file includes nothing.
 
-/// The slots of a correction's groups that are interpolated between three
-/// rows (those below kBlepQuadEnd) and two (the rest), and the slots one
-/// correction is added over (kBlepSpan): the kernel's taps and a group more,
-/// whatever slot of its group the correction starts at. Multiples of a
-/// group's slots. See MinBlepTable.
-inline constexpr int kBlepQuadEnd = 80;
+/// The slots of a correction's groups: those whose taps also take the low
+/// parts of their rows where the table keeps them (below kBlepLowEnd), those
+/// interpolated between three rows (below kBlepQuadEnd) and between two (the
+/// rest), and the slots one correction is added over (kBlepSpan): the
+/// kernel's taps and a group more, whatever slot of its group the correction
+/// starts at. Multiples of a group's slots. See MinBlepTable.
+inline constexpr int kBlepLowEnd = 16;
+inline constexpr int kBlepQuadEnd = 96;
 inline constexpr int kBlepSpan = 136;
 
 /**
  * The lane operations of the correction kernel for rows and a store of S:
- * kWidth lanes to a register. madd(w, x, s) is s + w * x and nmadd(w, x, s)
- * is s - w * x, fused where the copy has a fused multiply-add. The pulse's
- * level over the store uses them too.
+ * kWidth lanes to a register. madd(w, x, s) is s + w * x, fused where the
+ * copy has a fused multiply-add. The pulse's level over the store uses them
+ * too.
  */
 template <typename S> struct BlepRow;
 
@@ -51,10 +53,8 @@ struct BlepRow<float>
     static V sub(V a, V b) noexcept { return _mm256_sub_ps(a, b); }
 #if defined(DSPARK_BLEP_FMA)
     static V madd(V w, V x, V s) noexcept { return _mm256_fmadd_ps(w, x, s); }
-    static V nmadd(V w, V x, V s) noexcept { return _mm256_fnmadd_ps(w, x, s); }
 #else
     static V madd(V w, V x, V s) noexcept { return _mm256_add_ps(s, _mm256_mul_ps(w, x)); }
-    static V nmadd(V w, V x, V s) noexcept { return _mm256_sub_ps(s, _mm256_mul_ps(w, x)); }
 #endif
 };
 
@@ -71,10 +71,8 @@ struct BlepRow<double>
     static V sub(V a, V b) noexcept { return _mm256_sub_pd(a, b); }
 #if defined(DSPARK_BLEP_FMA)
     static V madd(V w, V x, V s) noexcept { return _mm256_fmadd_pd(w, x, s); }
-    static V nmadd(V w, V x, V s) noexcept { return _mm256_fnmadd_pd(w, x, s); }
 #else
     static V madd(V w, V x, V s) noexcept { return _mm256_add_pd(s, _mm256_mul_pd(w, x)); }
-    static V nmadd(V w, V x, V s) noexcept { return _mm256_sub_pd(s, _mm256_mul_pd(w, x)); }
 #endif
 };
 #elif defined(DSPARK_BLEP_SSE2)
@@ -90,7 +88,6 @@ struct BlepRow<float>
     static V add(V a, V b) noexcept { return _mm_add_ps(a, b); }
     static V sub(V a, V b) noexcept { return _mm_sub_ps(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_ps(s, _mm_mul_ps(w, x)); }
-    static V nmadd(V w, V x, V s) noexcept { return _mm_sub_ps(s, _mm_mul_ps(w, x)); }
 };
 
 template <>
@@ -105,7 +102,6 @@ struct BlepRow<double>
     static V add(V a, V b) noexcept { return _mm_add_pd(a, b); }
     static V sub(V a, V b) noexcept { return _mm_sub_pd(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_pd(s, _mm_mul_pd(w, x)); }
-    static V nmadd(V w, V x, V s) noexcept { return _mm_sub_pd(s, _mm_mul_pd(w, x)); }
 };
 #elif defined(DSPARK_BLEP_NEON)
 template <>
@@ -120,7 +116,6 @@ struct BlepRow<float>
     static V add(V a, V b) noexcept { return vaddq_f32(a, b); }
     static V sub(V a, V b) noexcept { return vsubq_f32(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f32(s, w, x); }
-    static V nmadd(V w, V x, V s) noexcept { return vfmsq_f32(s, w, x); }
 };
 
 template <>
@@ -135,7 +130,6 @@ struct BlepRow<double>
     static V add(V a, V b) noexcept { return vaddq_f64(a, b); }
     static V sub(V a, V b) noexcept { return vsubq_f64(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f64(s, w, x); }
-    static V nmadd(V w, V x, V s) noexcept { return vfmsq_f64(s, w, x); }
 };
 #else
 template <typename S>
@@ -156,64 +150,100 @@ struct BlepRow
         s += w * x;
         return s;
     }
-    static V nmadd(V w, V x, V s) noexcept
-    {
-        s -= w * x;
-        return s;
-    }
 };
 #endif
 
+/// One register of a correction's taps between three rows, added to the
+/// store: r += w0 a + w2 c + w1 b, the nearest row's product last.
+template <typename S>
+inline void blepQuadTaps(const S* a, const S* b, const S* c, S* r, typename BlepRow<S>::V w0, typename BlepRow<S>::V w1,
+                         typename BlepRow<S>::V w2) noexcept
+{
+    using L = BlepRow<S>;
+    typename L::V s = L::mul(w0, L::load(a));
+    s = L::madd(w2, L::load(c), s);
+    s = L::madd(w1, L::load(b), s);
+    L::store(r, L::add(L::load(r), s));
+}
+
+/// The same with the low parts of the three rows (la, lb, lc) taken first.
+template <typename S>
+inline void blepQuadTapsLow(const S* a, const S* b, const S* c, const S* la, const S* lb, const S* lc, S* r,
+                            typename BlepRow<S>::V w0, typename BlepRow<S>::V w1, typename BlepRow<S>::V w2) noexcept
+{
+    using L = BlepRow<S>;
+    typename L::V s = L::mul(w0, L::load(la));
+    s = L::madd(w2, L::load(lc), s);
+    s = L::madd(w1, L::load(lb), s);
+    s = L::madd(w0, L::load(a), s);
+    s = L::madd(w2, L::load(c), s);
+    s = L::madd(w1, L::load(b), s);
+    L::store(r, L::add(L::load(r), s));
+}
+
+/// One register of a correction's taps between two rows: r += w4 q + w3 p.
+template <typename S>
+inline void blepLineTaps(const S* p, const S* q, S* r, typename BlepRow<S>::V w3, typename BlepRow<S>::V w4) noexcept
+{
+    using L = BlepRow<S>;
+    const typename L::V s = L::madd(w3, L::load(p), L::mul(w4, L::load(q)));
+    L::store(r, L::add(L::load(r), s));
+}
+
 /**
  * Adds one correction to the store, over the kBlepSpan slots from r: whole
- * 32-byte groups, as many of them for every correction, so that the two
- * loops below have nothing to mispredict.
+ * 32-byte groups, as many of them for every correction, so that the loops
+ * below have nothing to mispredict.
  *
- * The rows a, a + stride and a + 2 stride are the three nearest the
- * correction's sub-sample position, offset so that a[0] is what the first
- * slot of the first group takes: the correction's first tap, or the zeros
- * kept before it when it starts inside a group (the zeros after its last tap
- * fill the span). Below kBlepQuadEnd a tap is the middle row's value plus
- * what the parabola through the three adds to it from its differences to
- * the other two, u[0] and u[1] being their weights. From there on it is the
- * line between the two rows from row lineFirst on, u[2] of the way from the
- * first to the second. The tap is multiplied by `jump` as it is added to
- * the store.
+ * The rows a, a + stride and a + 2 stride are the three around the nearest
+ * to the correction's sub-sample position, offset so that a[0] is what the
+ * first slot of the first group takes: the correction's first tap, or the
+ * zeros kept before it when it starts inside a group (the zeros after its
+ * last tap fill the span). Below kBlepQuadEnd a tap is the parabola through
+ * the three, with the weights w[0 .. 2]; from there on the line between the
+ * two rows from row lineFirst on, with w[3] and w[4]. Where the table keeps
+ * the low parts of its rows (`low` not null: three rows `lowStride` apart,
+ * offset like a) the taps below kBlepLowEnd take them too, before the rows
+ * themselves.
  *
- * Written from differences, a correction has the amplitude of its
- * discontinuity exactly: the weight of the row itself is one, not a rounded
- * number next to it, and what is rounded is the small part.
+ * The weights of each set add up to the discontinuity's amplitude exactly
+ * (see MinBlepTable): a correction then has that amplitude whatever its
+ * sub-sample position rounds to.
  */
 template <typename S>
-inline void blepAddTapered(const S* a, std::ptrdiff_t stride, S jump, const S* u, int lineFirst, S* r) noexcept
+inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* low, std::ptrdiff_t lowStride, const S* w,
+                           int lineFirst, S* r) noexcept
 {
     using L = BlepRow<S>;
     using V = typename L::V;
     constexpr int kWidth = L::kWidth;
-    const V scale = L::set1(jump);
+    const S* const b = a + stride;
+    const S* const c = b + stride;
+    const V w0 = L::set1(w[0]), w1 = L::set1(w[1]), w2 = L::set1(w[2]);
+    int k = 0;
+    if (low != nullptr)
     {
-        const S* const b = a + stride;
-        const S* const c = b + stride;
-        const V u0 = L::set1(u[0]), u1 = L::set1(u[1]);
-        for (int k = 0; k < kBlepQuadEnd; k += kWidth)
-        {
-            const V mid = L::load(b + k);
-            V s = L::nmadd(u0, L::sub(mid, L::load(a + k)), mid);
-            s = L::nmadd(u1, L::sub(mid, L::load(c + k)), s);
-            L::store(r + k, L::madd(scale, s, L::load(r + k)));
-        }
+        const S* const lb = low + lowStride;
+        const S* const lc = lb + lowStride;
+        for (; k < kBlepLowEnd; k += kWidth)
+            blepQuadTapsLow<S>(a + k, b + k, c + k, low + k, lb + k, lc + k, r + k, w0, w1, w2);
     }
+    // Two registers to a turn.
+    for (; k < kBlepQuadEnd; k += 2 * kWidth)
     {
-        const S* const p = a + lineFirst * stride;
-        const S* const q = p + stride;
-        const V x = L::set1(u[2]);
-        for (int k = kBlepQuadEnd; k < kBlepSpan; k += kWidth)
-        {
-            const V first = L::load(p + k);
-            const V s = L::nmadd(x, L::sub(first, L::load(q + k)), first);
-            L::store(r + k, L::madd(scale, s, L::load(r + k)));
-        }
+        blepQuadTaps<S>(a + k, b + k, c + k, r + k, w0, w1, w2);
+        blepQuadTaps<S>(a + k + kWidth, b + k + kWidth, c + k + kWidth, r + k + kWidth, w0, w1, w2);
     }
+    const S* const p = a + lineFirst * stride;
+    const S* const q = p + stride;
+    const V w3 = L::set1(w[3]), w4 = L::set1(w[4]);
+    for (; k + 2 * kWidth <= kBlepSpan; k += 2 * kWidth)
+    {
+        blepLineTaps<S>(p + k, q + k, r + k, w3, w4);
+        blepLineTaps<S>(p + k + kWidth, q + k + kWidth, r + k + kWidth, w3, w4);
+    }
+    for (; k < kBlepSpan; k += kWidth)
+        blepLineTaps<S>(p + k, q + k, r + k, w3, w4);
 }
 
 /// The store brought back to its start: r[k] = r[k + shift] for k < live,
@@ -334,6 +364,12 @@ struct BlepPhases
     {
         _mm_storeu_pd(dst, _mm_sub_pd(_mm_add_pd(value, _mm_loadu_pd(r)), _mm_set1_pd(off)));
     }
+    /// Four floats from two registers of phases.
+    static void emitPair(float* dst, const float* r, float off, __m128d first, __m128d second) noexcept
+    {
+        const __m128 value = _mm_movelh_ps(_mm_cvtpd_ps(first), _mm_cvtpd_ps(second));
+        _mm_storeu_ps(dst, _mm_sub_ps(_mm_add_ps(value, _mm_loadu_ps(r)), _mm_set1_ps(off)));
+    }
 #elif defined(DSPARK_BLEP_NEON)
     static constexpr int kLanes = 2;
     uint64x2_t u;
@@ -355,6 +391,12 @@ struct BlepPhases
     static void emit(double* dst, const double* r, double off, float64x2_t value) noexcept
     {
         vst1q_f64(dst, vsubq_f64(vaddq_f64(value, vld1q_f64(r)), vdupq_n_f64(off)));
+    }
+    /// Four floats from two registers of phases.
+    static void emitPair(float* dst, const float* r, float off, float64x2_t first, float64x2_t second) noexcept
+    {
+        const float32x4_t value = vcombine_f32(vcvt_f32_f64(first), vcvt_f32_f64(second));
+        vst1q_f32(dst, vsubq_f32(vaddq_f32(value, vld1q_f32(r)), vdupq_n_f32(off)));
     }
 #else
     static constexpr int kLanes = 1;
@@ -466,6 +508,14 @@ struct BlepGroup<4>
         c.ramp(dst + 2 * BlepPhases::kLanes, r + 2 * BlepPhases::kLanes, off);
         d.ramp(dst + 3 * BlepPhases::kLanes, r + 3 * BlepPhases::kLanes, off);
     }
+#if (defined(DSPARK_BLEP_SSE2) && !defined(DSPARK_BLEP_AVX2)) || defined(DSPARK_BLEP_NEON)
+    /// Floats: two registers of phases to a register of them.
+    void ramp(float* dst, const float* r, float off) const noexcept
+    {
+        BlepPhases::emitPair(dst, r, off, a.saw(), b.saw());
+        BlepPhases::emitPair(dst + 4, r + 4, off, c.saw(), d.saw());
+    }
+#endif
 };
 
 /// The n samples (fewer than a group's) of the first group in `part`, to

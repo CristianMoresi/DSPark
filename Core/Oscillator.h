@@ -693,6 +693,10 @@ private:
      * no discontinuity before they or the block end, the same closed form
      * plus each sample's slot of the store. Otherwise the stretch finds its
      * discontinuities and adds their corrections first (renderOverStore()).
+     * The triangle is the exception to the last: its samples come out of an
+     * integrator one after the other, which takes longer than anything a
+     * discontinuity needs, so the sample whose interval holds one is the
+     * per-sample path's and the least is done around it.
      *
      * The phase is carried through the block as an integer, in units of the
      * phase grid: the same values as the doubles of the per-sample path,
@@ -729,9 +733,29 @@ private:
                     advanceCorrections(static_cast<int>(span));
                     continue;
                 }
+                written = true;
+                if (waveform_ == Waveform::Triangle)
+                {
+                    const size_t before = quietUnits(u, du, samplesPerCycle() * (1.0 / kGridUnits), limit, span);
+                    if (before != 0)
+                    {
+                        writeOverStore(out + i, corrBase() + head, static_cast<int>(before), u, du, u < edgeUnits, 0);
+                        u += static_cast<std::uint64_t>(before) * du;
+                        i += before;
+                        advanceCorrections(static_cast<int>(before));
+                    }
+                    phase_ = phaseOf(u);
+                    out[i++] = nextMinBlepSample();
+                    u = unitsOf(phase_);
+                    if (harmonic_) [[unlikely]]
+                    {
+                        renderHarmonic(out + i, n - i);
+                        return;
+                    }
+                    continue;
+                }
                 bool steady = false;
                 i += renderOverStore(out + i, n - i, u, du, edgeUnits, steady);
-                written = true;
                 if (steady) [[unlikely]]
                 {
                     goHarmonic(out + i, n - i, u);
@@ -864,11 +888,6 @@ private:
         int queued = 0, cuts = 0;
         const Table& table = Table::instance();
         T* const store = corrBase();
-        // The triangle's samples come out of an integrator one after the
-        // other, which takes longer than anything else here: its stretch
-        // ends at its first discontinuity, so that the correction is added
-        // while the samples before it are still being integrated.
-        const int mostCuts = (waveform_ == Waveform::Triangle) ? 1 : kQueueLen;
 
         const int head = corrHead_;
         const int reach = static_cast<int>(std::min<size_t>(room, static_cast<size_t>(kCorrLen - head)));
@@ -938,7 +957,7 @@ private:
             // next sample on, and when there is no room left for the next
             // interval's corrections (it holds up to three).
             steady = steadyAfterCrossing();
-            if (steady || queued > kQueueLen - 3 || cuts == mostCuts)
+            if (steady || queued > kQueueLen - 3 || cuts == kQueueLen)
             {
                 m = j;
                 break;
@@ -950,12 +969,12 @@ private:
         // Corrections just added are read back in the store's own groups.
         const T* const slots = store + head;
         const bool added = cuts != 0;
-        // The pulse and the triangle's drive: a level from one discontinuity
-        // to the next. Where each run ends, and its level.
+        // The pulse: a level from one discontinuity to the next. Where each
+        // run ends, and its level.
         int ends[kQueueLen + 1];
         T levels[kQueueLen + 1];
         int runs = 0;
-        if (waveform_ != Waveform::Saw)
+        if (waveform_ == Waveform::Square)
         {
             std::uint64_t from = u;
             int begun = 0;
@@ -989,25 +1008,7 @@ private:
                 }
                 break;
             }
-            case Waveform::Triangle:
-            {
-                double tri = triState_;
-                const T norm = triNorm_;
-                const Phase inc = phaseInc_;
-                int k = 0;
-                for (int r = 0; r < runs; ++r)
-                {
-                    const T level = levels[r];
-                    for (const int to = ends[r]; k < to; ++k)
-                    {
-                        const T raw = level + slots[k];
-                        tri = integrateTriangle(tri, inc, static_cast<double>(raw));
-                        out[k] = static_cast<T>(tri) * norm;
-                    }
-                }
-                triState_ = tri;
-                break;
-            }
+            case Waveform::Triangle:   // renderMinBlepBlock() keeps it out of here
             case Waveform::Sine:
                 break;   // processBlock() renders the sine sample by sample
         }
@@ -1385,7 +1386,7 @@ private:
     /** @brief Queues the corrections of the discontinuities of the interval
      *         from @p old to @p next, from the head's slot on: the next
      *         sample's. */
-    DSPARK_NOINLINE void queueCrossings(Phase old, Phase next) noexcept
+    DSPARK_OSC_INLINE void scheduleCrossings(Phase old, Phase next) noexcept
     {
         const int slot = corrHead_;
         T jumps[3] = {};
@@ -1395,11 +1396,14 @@ private:
             scheduleMinBlepAt(slot, jumps[c], fracs[c]);
     }
 
+    /** @brief scheduleCrossings() for processBlock(), out of line. */
+    DSPARK_NOINLINE void queueCrossings(Phase old, Phase next) noexcept { scheduleCrossings(old, next); }
+
     /** @brief The discontinuities of the interval just advanced over (from
      *         @p old to the phase): their corrections, and the phase's wrap. */
     DSPARK_NOINLINE void crossEdges(Phase old) noexcept
     {
-        queueCrossings(old, phase_);
+        scheduleCrossings(old, phase_);
         if (phase_ >= 1.0) phase_ -= 1.0;
         if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
     }
@@ -1410,7 +1414,7 @@ private:
     /// its harmonics, or the odd ones of a waveform that has no others. A
     /// note with more of them below kHarmonicEnd stays on the correction
     /// table.
-    static constexpr int kMaxHarmonics = 28;
+    static constexpr int kMaxHarmonics = 22;
     /// Where the sum stops, in cycles per sample: the end of the correction
     /// kernel's transition band (what lies beyond it is below -127 dB).
     static constexpr Phase kHarmonicEnd = 0.54;
@@ -1443,34 +1447,37 @@ private:
      * @brief The most terms the sum is worth for the waveform as set, on the
      *        kernels in use: with more of them the corrections cost less.
      *
-     * A term costs the same whatever the waveform, and twice as much without
-     * fused multiply-adds; what it replaces does not. The saw has one
-     * discontinuity to the cycle and the pulse two, and the triangle's
-     * samples over the table also go through an integrator one by one.
+     * Where the two cost the same, measured by waveform: the saw has one
+     * discontinuity to the cycle and the pulse two; the square of half
+     * width and the triangle take a term for every two harmonics, and the
+     * triangle's samples over the table also go through an integrator one
+     * by one. Narrower registers slow both ways down by about as much, so
+     * the limits move little with them.
      */
     [[nodiscard]] int harmonicLimit() const noexcept
     {
-        const int halved = fusedKernels() ? 0 : 1;
+        // Saw, pulse, square of half width, triangle: with eight samples to
+        // a register, with fewer, and with no vector registers at all.
+        static constexpr int kLimits[3][4] = { { 14, 20, 13, kMaxHarmonics }, { 12, 18, 13, 16 }, { 6, 9, 6, 8 } };
+        const int lanes = harmonicLanes();
+        const int* const limits = kLimits[lanes >= 8 ? 0 : lanes >= 2 ? 1 : 2];
         switch (waveform_)
         {
-            case Waveform::Saw:      return 12 >> halved;
-            case Waveform::Square:   return (harmonicOdd() ? 12 : 16) >> halved;
-            case Waveform::Triangle: return kMaxHarmonics >> halved;
+            case Waveform::Saw:      return limits[0];
+            case Waveform::Square:   return limits[harmonicOdd() ? 2 : 1];
+            case Waveform::Triangle: return limits[3];
             case Waveform::Sine:     break;
         }
         return 0;
     }
 
-    /** @brief Whether the kernels in use have a fused multiply-add. */
-    [[nodiscard]] static bool fusedKernels() noexcept
+    /** @brief Samples to a register of the kernels the sum runs on. */
+    [[nodiscard]] static int harmonicLanes() noexcept
     {
-#if defined(DSPARK_SIMD_FMA) || defined(DSPARK_SIMD_NEON)
-        return true;
-#elif defined(DSPARK_SIMD_DISPATCH_AVX2)
-        return simd::isRuntimeDispatchActive();
-#else
-        return false;
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+        if (simd::isRuntimeDispatchActive()) return simd::avx2::kVecWidth<T>;
 #endif
+        return simd::kVecWidth<T>;
     }
 
     /** @brief Samples with a discontinuity to count before the waveform is

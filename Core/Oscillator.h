@@ -1499,15 +1499,16 @@ private:
      * discontinuity to the cycle and the pulse two; the square of half
      * width and the triangle take a term for every two harmonics, and the
      * triangle's samples over the table also go through an integrator one
-     * by one. Narrower registers slow both ways down by about as much, so
-     * the limits move little with them.
+     * by one. The sum is taken in double precision: with half as many
+     * samples to a register, or without a fused multiply-add, it pays for
+     * fewer terms.
      */
     [[nodiscard]] int harmonicLimit() const noexcept
     {
         // Saw, pulse, square of half width, triangle: with four samples to
         // a register (the sum is taken in double precision), with two, and
         // with no vector registers at all.
-        static constexpr int kLimits[3][4] = { { 14, 20, 13, kMaxHarmonics }, { 12, 15, 13, 13 }, { 6, 8, 6, 7 } };
+        static constexpr int kLimits[3][4] = { { 12, 20, 13, 18 }, { 5, 9, 6, 7 }, { 6, 8, 6, 7 } };
         const int lanes = harmonicLanes();
         const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? 1 : 2];
         switch (waveform_)

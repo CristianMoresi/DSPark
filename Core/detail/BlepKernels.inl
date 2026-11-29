@@ -35,7 +35,8 @@ inline constexpr int kBlepSpan = 136;
  * The lane operations of the correction kernel for rows and a store of S:
  * kWidth lanes to a register. madd(w, x, s) is s + w * x and nmadd(w, x, s)
  * is s - w * x, fused where the copy has a fused multiply-add. The pulse's
- * level over the store uses them too.
+ * level over the store uses them too. loadSlopes() reads a register of the
+ * rows' slopes or curvatures, which the table keeps in float whatever S is.
  */
 template <typename S> struct BlepRow;
 
@@ -46,6 +47,7 @@ struct BlepRow<float>
     using V = __m256;
     static constexpr int kWidth = 8;
     static V load(const float* p) noexcept { return _mm256_loadu_ps(p); }
+    static V loadSlopes(const float* p) noexcept { return _mm256_loadu_ps(p); }
     static void store(float* p, V v) noexcept { _mm256_storeu_ps(p, v); }
     static V set1(float x) noexcept { return _mm256_set1_ps(x); }
     static V mul(V a, V b) noexcept { return _mm256_mul_ps(a, b); }
@@ -66,6 +68,7 @@ struct BlepRow<double>
     using V = __m256d;
     static constexpr int kWidth = 4;
     static V load(const double* p) noexcept { return _mm256_loadu_pd(p); }
+    static V loadSlopes(const float* p) noexcept { return _mm256_cvtps_pd(_mm_loadu_ps(p)); }
     static void store(double* p, V v) noexcept { _mm256_storeu_pd(p, v); }
     static V set1(double x) noexcept { return _mm256_set1_pd(x); }
     static V mul(V a, V b) noexcept { return _mm256_mul_pd(a, b); }
@@ -86,6 +89,7 @@ struct BlepRow<float>
     using V = __m128;
     static constexpr int kWidth = 4;
     static V load(const float* p) noexcept { return _mm_loadu_ps(p); }
+    static V loadSlopes(const float* p) noexcept { return _mm_loadu_ps(p); }
     static void store(float* p, V v) noexcept { _mm_storeu_ps(p, v); }
     static V set1(float x) noexcept { return _mm_set1_ps(x); }
     static V mul(V a, V b) noexcept { return _mm_mul_ps(a, b); }
@@ -101,6 +105,10 @@ struct BlepRow<double>
     using V = __m128d;
     static constexpr int kWidth = 2;
     static V load(const double* p) noexcept { return _mm_loadu_pd(p); }
+    static V loadSlopes(const float* p) noexcept
+    {
+        return _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p))));
+    }
     static void store(double* p, V v) noexcept { _mm_storeu_pd(p, v); }
     static V set1(double x) noexcept { return _mm_set1_pd(x); }
     static V mul(V a, V b) noexcept { return _mm_mul_pd(a, b); }
@@ -116,6 +124,7 @@ struct BlepRow<float>
     using V = float32x4_t;
     static constexpr int kWidth = 4;
     static V load(const float* p) noexcept { return vld1q_f32(p); }
+    static V loadSlopes(const float* p) noexcept { return vld1q_f32(p); }
     static void store(float* p, V v) noexcept { vst1q_f32(p, v); }
     static V set1(float x) noexcept { return vdupq_n_f32(x); }
     static V mul(V a, V b) noexcept { return vmulq_f32(a, b); }
@@ -131,6 +140,7 @@ struct BlepRow<double>
     using V = float64x2_t;
     static constexpr int kWidth = 2;
     static V load(const double* p) noexcept { return vld1q_f64(p); }
+    static V loadSlopes(const float* p) noexcept { return vcvt_f64_f32(vld1_f32(p)); }
     static void store(double* p, V v) noexcept { vst1q_f64(p, v); }
     static V set1(double x) noexcept { return vdupq_n_f64(x); }
     static V mul(V a, V b) noexcept { return vmulq_f64(a, b); }
@@ -146,6 +156,7 @@ struct BlepRow
     using V = S;
     static constexpr int kWidth = 1;
     static V load(const S* p) noexcept { return *p; }
+    static V loadSlopes(const float* p) noexcept { return static_cast<S>(*p); }
     static void store(S* p, V v) noexcept { *p = v; }
     static V set1(S x) noexcept { return x; }
     static V mul(V a, V b) noexcept { return a * b; }
@@ -172,22 +183,22 @@ struct BlepRow
 /// top: r = (r + jump * b) + w * (d1 + t * d2), d1 the row's slope and d2 its
 /// curvature, t the distance and w the distance times the jump.
 template <typename S>
-inline void blepCurveTaps(const S* b, const S* d1, const S* d2, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V w,
-                          typename BlepRow<S>::V t) noexcept
+inline void blepCurveTaps(const S* b, const float* d1, const float* d2, S* r, typename BlepRow<S>::V jump,
+                          typename BlepRow<S>::V w, typename BlepRow<S>::V t) noexcept
 {
     using L = BlepRow<S>;
-    const typename L::V slope = L::madd(t, L::load(d2), L::load(d1));
+    const typename L::V slope = L::madd(t, L::loadSlopes(d2), L::loadSlopes(d1));
     L::store(r, L::madd(w, slope, L::madd(jump, L::load(b), L::load(r))));
 }
 
 /// The same where the table keeps a fine part of the row (f): it goes in
 /// with the small term, before the sum that rounds.
 template <typename S>
-inline void blepFineTaps(const S* b, const S* d1, const S* d2, const S* f, S* r, typename BlepRow<S>::V jump,
+inline void blepFineTaps(const S* b, const float* d1, const float* d2, const S* f, S* r, typename BlepRow<S>::V jump,
                          typename BlepRow<S>::V w, typename BlepRow<S>::V t) noexcept
 {
     using L = BlepRow<S>;
-    const typename L::V slope = L::madd(t, L::load(d2), L::load(d1));
+    const typename L::V slope = L::madd(t, L::loadSlopes(d2), L::loadSlopes(d1));
     const typename L::V minor = L::madd(jump, L::load(f), L::mul(w, slope));
     L::store(r, L::add(L::madd(jump, L::load(b), L::load(r)), minor));
 }
@@ -195,10 +206,10 @@ inline void blepFineTaps(const S* b, const S* d1, const S* d2, const S* f, S* r,
 /// One register of a correction's taps where the row's slope is enough:
 /// r = (r + jump * b) + w * d1.
 template <typename S>
-inline void blepSlopeTaps(const S* b, const S* d1, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V w) noexcept
+inline void blepSlopeTaps(const S* b, const float* d1, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V w) noexcept
 {
     using L = BlepRow<S>;
-    L::store(r, L::madd(w, L::load(d1), L::madd(jump, L::load(b), L::load(r))));
+    L::store(r, L::madd(w, L::loadSlopes(d1), L::madd(jump, L::load(b), L::load(r))));
 }
 
 /**
@@ -209,9 +220,9 @@ inline void blepSlopeTaps(const S* b, const S* d1, S* r, typename BlepRow<S>::V 
  * b is the row nearest the correction's sub-sample position, offset so that
  * b[0] is what the first slot of the first group takes: the correction's
  * first tap, or the zeros kept before it when it starts inside a group (the
- * zeros after its last tap fill the span). The row's slopes are slopeAt
- * slots further on and its curvatures curveAt, offset the same way. A tap
- * is the row's times `jump`, plus what the position's distance from the row
+ * zeros after its last tap fill the span). d1 is the row's slopes, offset
+ * the same way, and its curvatures are curveAt further on. A tap is the
+ * row's times `jump`, plus what the position's distance from the row
  * (`offset`, in rows; `weight` is that distance times the jump) moves it by:
  * along the row's slope and curvature below kBlepQuadEnd, along its slope
  * from there on. Where the table keeps a fine part of its rows (`fine` not
@@ -225,14 +236,13 @@ inline void blepSlopeTaps(const S* b, const S* d1, S* r, typename BlepRow<S>::V 
  * a sample read straight after the discontinuity waits for.
  */
 template <typename S>
-inline void blepAddTapered(const S* b, std::ptrdiff_t slopeAt, std::ptrdiff_t curveAt, const S* fine, S jump, S weight,
+inline void blepAddTapered(const S* b, const float* d1, std::ptrdiff_t curveAt, const S* fine, S jump, S weight,
                            S offset, S* r) noexcept
 {
     using L = BlepRow<S>;
     using V = typename L::V;
     constexpr int kWidth = L::kWidth;
-    const S* const d1 = b + slopeAt;
-    const S* const d2 = b + curveAt;
+    const float* const d2 = d1 + curveAt;
     const V scale = L::set1(jump), w = L::set1(weight), t = L::set1(offset);
     int k = 0;
     if (fine != nullptr)

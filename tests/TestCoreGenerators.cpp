@@ -2576,9 +2576,13 @@ DSPARK_TEST(Oscillator_steady_float_notes_carry_only_their_own_rounding)
     }
     std::cout << "  float steady notes, all that is not a harmonic: saw " << saw << " square " << square << " pulse "
               << pulse << " triangle " << triangle << " dB\n";
-    EXPECT_LT(saw, -137.0);
-    EXPECT_LT(square, -140.0);
-    EXPECT_LT(pulse, -130.5);
+    // Between what the sum in float left (-130.6, -132.9 and -124.1 dB) and
+    // what the correction table leaves where the kernels in use keep a
+    // waveform on it at this pitch (-137.2, -140.7 and -130.0 dB); the sum
+    // in double precision leaves -141.1, -143.4 and -134.6 dB.
+    EXPECT_LT(saw, -135.0);
+    EXPECT_LT(square, -138.0);
+    EXPECT_LT(pulse, -128.0);
 }
 
 // The taps of the residual at a sub-sample position add up to the area

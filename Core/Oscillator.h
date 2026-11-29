@@ -319,8 +319,11 @@ public:
      */
     void setSyncRatio(T ratio) noexcept
     {
-        if (harmonic_) leaveHarmonic(phaseInc_);
-        syncRatio_ = std::max(T(0), ratio);
+        const T held = std::max(T(0), ratio);
+        // Sync about to engage ends the sum of harmonics; a ratio that leaves
+        // it off (a synthesizer sets it every control period) does not.
+        if (harmonic_ && held > T(1.001)) leaveHarmonic(phaseInc_);
+        syncRatio_ = held;
         updatePhaseInc();
     }
 
@@ -683,11 +686,13 @@ private:
     /**
      * @brief processBlock() for the table-minBLEP Saw, Square and Triangle.
      *
-     * Two kinds of stretch alternate. With no correction pending the samples
-     * up to the next discontinuity, and the sample whose interval holds it,
-     * are a closed form of the phase (a ramp, a level, the integrator over a
-     * level): written here. Otherwise the stretch reads the correction
-     * store (renderOverStore()).
+     * Three kinds of stretch alternate. With no correction pending the
+     * samples up to the next discontinuity, and the sample whose interval
+     * holds it, are a closed form of the phase (a ramp, a level, the
+     * integrator over a level): written here. With corrections pending and
+     * no discontinuity before they or the block end, the same closed form
+     * plus each sample's slot of the store. Otherwise the stretch finds its
+     * discontinuities and adds their corrections first (renderOverStore()).
      *
      * The phase is carried through the block as an integer, in units of the
      * phase grid: the same values as the doubles of the per-sample path,
@@ -697,18 +702,36 @@ private:
      */
     void renderMinBlepBlock(T* out, size_t n) noexcept
     {
+        constexpr int kGroup = detail::kBlepGroup<T>;
         const Phase inc = phaseInc_;
         const std::uint64_t du = unitsOf(inc);
         const std::uint64_t edgeUnits = (waveform_ != Waveform::Saw) ? fallingEdgeUnits() : kCycleUnits;
         std::uint64_t u = blockUnits_;
         if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
+        // Whether this block has written to the store: what it then reads
+        // from it, it reads in the store's own groups.
+        bool written = false;
         size_t i = 0;
         while (i < n)
         {
-            bool steady = false;
+            const std::uint64_t limit = (u < edgeUnits) ? edgeUnits : kCycleUnits;
             if (corrEnd_ != 0)
             {
+                const int head = corrHead_;
+                const size_t span = std::min(n - i, static_cast<size_t>(std::min(corrEnd_, kCorrLen) - head));
+                if (u + static_cast<std::uint64_t>(span) * du < limit) [[likely]]
+                {
+                    // No discontinuity in these samples' intervals.
+                    writeOverStore(out + i, corrBase() + head, static_cast<int>(span), u, du, u < edgeUnits,
+                                   written ? head & (kGroup - 1) : 0);
+                    u += static_cast<std::uint64_t>(span) * du;
+                    i += span;
+                    advanceCorrections(static_cast<int>(span));
+                    continue;
+                }
+                bool steady = false;
                 i += renderOverStore(out + i, n - i, u, du, edgeUnits, steady);
+                written = true;
                 if (steady) [[unlikely]]
                 {
                     goHarmonic(out + i, n - i, u);
@@ -719,7 +742,6 @@ private:
             // Nothing pending: the closed form, up to and including the
             // sample whose interval holds the next discontinuity (its own
             // value has no correction yet).
-            const std::uint64_t limit = (u < edgeUnits) ? edgeUnits : kCycleUnits;
             const size_t room = std::min(n - i, kQuietCap);
             size_t q = room;
             if (!(u + static_cast<std::uint64_t>(room) * du < limit))
@@ -733,6 +755,7 @@ private:
             {
                 const std::uint64_t next = u + du;
                 queueCrossings(phaseOf(u), phaseOf(next));
+                written = true;
                 u = (next >= kCycleUnits) ? next - kCycleUnits : next;
                 if (steadyAfterCrossing()) [[unlikely]]
                 {
@@ -744,6 +767,43 @@ private:
         blockUnits_ = u;
         blockPhase_ = phaseOf(u);
         phase_ = blockPhase_;
+    }
+
+    /**
+     * @brief @p n samples with corrections pending and no discontinuity in
+     *        their intervals: the waveform from the phase @p u on (@p high:
+     *        before the falling edge), each sample plus its slot of the
+     *        store. @p lead as in detail::sawOverBlepStore().
+     */
+    void writeOverStore(T* out, const T* slots, int n, std::uint64_t u, std::uint64_t du, bool high, int lead) noexcept
+    {
+        switch (waveform_)
+        {
+            case Waveform::Saw:
+                (void) samplesPerCycle();   // brings laneSteps_ up to date
+                detail::sawOverBlepStore(out, slots, n, u, du, laneSteps_.data(), sawDelay_, lead);
+                break;
+            case Waveform::Square:
+                detail::levelOverBlepStore(out, slots, n, high ? T(1) : T(-1), pulseDc_, lead);
+                break;
+            case Waveform::Triangle:
+            {
+                double tri = triState_;
+                const T norm = triNorm_;
+                const T level = high ? T(1) : T(-1);
+                const Phase inc = phaseInc_;
+                for (int k = 0; k < n; ++k)
+                {
+                    const T raw = level + slots[k];
+                    tri = integrateTriangle(tri, inc, static_cast<double>(raw));
+                    out[k] = static_cast<T>(tri) * norm;
+                }
+                triState_ = tri;
+                break;
+            }
+            case Waveform::Sine:
+                break;   // processBlock() renders the sine sample by sample
+        }
     }
 
     /**
@@ -765,10 +825,10 @@ private:
      * waits for what. The next one is looked for around the count of samples
      * the last one of its kind took, with three sums, instead of through a
      * quotient. The corrections are prepared first (their weights take a
-     * dozen operations in a row) and added afterwards, so that no addition
-     * waits behind the weights of its own correction. And the samples are
-     * written in whole groups: the saw from phases stepped as integers, the
-     * pulse as a level from one discontinuity to the next.
+     * chain of operations) and added afterwards, so that no addition waits
+     * behind the weights of its own correction. And the samples are written
+     * in whole groups: the saw from phases stepped as integers, the pulse as
+     * a level from one discontinuity to the next.
      *
      * @p steady comes back true when the stretch ended at the sample after
      * which the waveform goes on as a sum of harmonics (see
@@ -806,6 +866,17 @@ private:
         T* const store = corrBase();
 
         const int head = corrHead_;
+        // Where the pending corrections end as this stretch's are added to
+        // them, in time order.
+        int live = corrEnd_;
+        const auto addQueued = [&]() noexcept {
+            for (int k = 0; k < queued; ++k)
+            {
+                Table::addPrepared(queue[k].step, store, queue[k].slot, live);
+                live = queue[k].slot + kCorrLen;
+            }
+            queued = 0;
+        };
         const int reach = static_cast<int>(std::min<size_t>(room, static_cast<size_t>(kCorrLen - head)));
         int m = std::min(reach, corrEnd_ - head);
         std::uint64_t at = u;
@@ -850,10 +921,9 @@ private:
                 {
                     // On the next sample itself, to the last bit: added as
                     // scheduleMinBlepAt() adds it, after those before it.
-                    for (int k = 0; k < queued; ++k)
-                        Table::addPrepared(queue[k].step, store, queue[k].slot);
-                    queued = 0;
-                    table.addStepAt(store, slot, jump, frac);
+                    addQueued();
+                    table.addStepAt(store, slot, jump, frac, live);
+                    live = slot + kCorrLen;
                     return;
                 }
                 queue[queued].step = table.prepareStep(jump, frac);
@@ -875,12 +945,33 @@ private:
                 break;
             }
         }
-        for (int k = 0; k < queued; ++k)
-            Table::addPrepared(queue[k].step, store, queue[k].slot);
+        addQueued();
 
         // Corrections just added are read back in the store's own groups.
         const T* const slots = store + head;
         const bool added = cuts != 0;
+        // The pulse and the triangle's drive: a level from one discontinuity
+        // to the next. Where each run ends, and its level.
+        int ends[kQueueLen + 1];
+        T levels[kQueueLen + 1];
+        int runs = 0;
+        if (waveform_ != Waveform::Saw)
+        {
+            std::uint64_t from = u;
+            int begun = 0;
+            for (int c = 0; c <= cuts; ++c)
+            {
+                const int to = (c < cuts) ? cut[c] : m;
+                if (to > begun)
+                {
+                    ends[runs] = to;
+                    levels[runs] = from < edgeUnits ? T(1) : T(-1);
+                    ++runs;
+                    begun = to;
+                }
+                if (c < cuts) from = cutUnits[c];
+            }
+        }
         switch (waveform_)
         {
             case Waveform::Saw:
@@ -889,20 +980,12 @@ private:
                 break;
             case Waveform::Square:
             {
-                // A level from one discontinuity to the next.
                 int from = 0;
-                std::uint64_t at0 = u;
-                for (int c = 0; c <= cuts; ++c)
+                for (int r = 0; r < runs; ++r)
                 {
-                    const int to = (c < cuts) ? cut[c] : m;
-                    if (to > from)
-                        detail::levelOverBlepStore(out + from, slots + from, to - from, at0 < edgeUnits ? T(1) : T(-1),
-                                                   pulseDc_, added ? (head + from) & (kGroup - 1) : 0);
-                    if (c < cuts)
-                    {
-                        from = to;
-                        at0 = cutUnits[c];
-                    }
+                    detail::levelOverBlepStore(out + from, slots + from, ends[r] - from, levels[r], pulseDc_,
+                                               added ? (head + from) & (kGroup - 1) : 0);
+                    from = ends[r];
                 }
                 break;
             }
@@ -911,13 +994,16 @@ private:
                 double tri = triState_;
                 const T norm = triNorm_;
                 const Phase inc = phaseInc_;
-                std::uint64_t p = u;
-                for (int k = 0; k < m; ++k)
+                int k = 0;
+                for (int r = 0; r < runs; ++r)
                 {
-                    const T raw = (p < edgeUnits ? T(1) : T(-1)) + slots[k];
-                    tri = integrateTriangle(tri, inc, static_cast<double>(raw));
-                    out[k] = static_cast<T>(tri) * norm;
-                    p = (p + du) & (kCycleUnits - 1);
+                    const T level = levels[r];
+                    for (const int to = ends[r]; k < to; ++k)
+                    {
+                        const T raw = level + slots[k];
+                        tri = integrateTriangle(tri, inc, static_cast<double>(raw));
+                        out[k] = static_cast<T>(tri) * norm;
+                    }
                 }
                 triState_ = tri;
                 break;
@@ -985,7 +1071,7 @@ private:
                 detail::rampMinusOffset(out, static_cast<int>(q), 2.0 * ph - 1.0, 2.0 * inc, sawDelay_);
                 break;
             case Waveform::Square:
-                std::fill_n(out, q, (ph < fallingEdge() ? T(1) : T(-1)) - pulseDc_);
+                detail::fillBlep(out, static_cast<int>(q), (ph < fallingEdge() ? T(1) : T(-1)) - pulseDc_);
                 break;
             case Waveform::Triangle:
             {
@@ -1057,7 +1143,7 @@ private:
             {
                 Phase level = 0.0;
                 q = polyZone(fallingEdge(), level);
-                std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
+                detail::fillBlep(out, static_cast<int>(q), static_cast<T>(level - static_cast<Phase>(pulseDc_)));
                 break;
             }
 
@@ -1660,9 +1746,9 @@ private:
                 const Phase age = 1.0 - alphaSync;
                 const auto slopeJump = static_cast<T>(
                     twoPi<Phase> * slaveInc_ * (1.0 - std::cos(twoPi<Phase> * atJump)));
-                table.addDelayedStepAt(corrBase(), corrHead_, jump, age);
-                table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age);
+                table.addDelayedStepAt(corrBase(), corrHead_, jump, age, corrEnd_);
                 corrEnd_ = corrHead_ + kCorrLen;
+                table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age, corrEnd_);
                 resetAge_[1] = resetAge_[0];
                 prePhase_[1] = prePhase_[0];
                 resetAge_[0] = age;
@@ -1698,7 +1784,7 @@ private:
     void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept
     {
         // The store is linear from its head (see corr_): one contiguous run.
-        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac);
+        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, corrEnd_);
         corrEnd_ = slot + kCorrLen;
     }
 
@@ -1724,36 +1810,36 @@ private:
 
     /**
      * @brief Brings the store back to its start once the head has reached
-     *        the end of the pending corrections (none left: the slots used
-     *        are cleared) or the second half of the store (the pending ones
-     *        move back with it, by whole groups, and the slots they leave
-     *        are cleared).
+     *        the end of the pending corrections (none left: nothing to
+     *        move) or the second half of the store (the pending ones move
+     *        back with it, by whole groups).
+     *
+     * Nothing is cleared: what the store holds beyond the pending
+     * corrections is written over, not added to, by the next one (see
+     * MinBlepTable::addStepAt()).
      */
     DSPARK_NOINLINE void settleCorrections() noexcept
     {
         // Whole groups, as the kernels wrote them.
         constexpr int kGroup = kCorrMargin;
-        T* const base = corrBase();
         const int left = corrEnd_ - corrHead_;
         if (left > 0)
         {
             const int shift = corrHead_ & ~(kGroup - 1);
-            detail::moveBackBlepStore(base, shift, (corrEnd_ - shift + kGroup - 1) & ~(kGroup - 1));
+            detail::moveBackBlepStore(corrBase(), shift, (corrEnd_ - shift + kGroup - 1) & ~(kGroup - 1));
             corrHead_ -= shift;
             corrEnd_ -= shift;
         }
         else
         {
-            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
             corrHead_ = 0;
             corrEnd_ = 0;
         }
     }
 
+    /** @brief Drops every pending correction. */
     void clearCorrections() noexcept
     {
-        if (corrEnd_ != 0)
-            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));
         corrHead_ = 0;
         corrEnd_ = 0;
     }
@@ -1983,7 +2069,7 @@ private:
     T        pulseWidth_ = T(0.5);   ///< Square duty cycle (setPulseWidth()).
     T        pulseDc_    = T(0);     ///< 2 * pulseWidth_ - 1, removed from the Square.
     int      corrHead_   = 0;        ///< Slot of the next output sample (see corr_).
-    int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
+    int      corrEnd_    = 0;        ///< One past the last slot of a pending correction (0: none pending).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
     bool     special_    = false;    ///< syncOn_ or harmonic_: getNextSample() takes nextSpecialSample().
@@ -2037,16 +2123,19 @@ private:
     /// Pending causal minBLEP corrections, linear from the head: the one
     /// for the sample j ahead is slot corrHead_ + j, j < kCorrLen, so a
     /// discontinuity adds its whole kernel as one contiguous run. The
-    /// pending ones end before corrEnd_ and every slot from there on is
-    /// zero; the slots behind the head keep what was read from them until
-    /// the store is brought back to its start. With none pending both are
-    /// 0, every slot is zero and nothing is read. The head stays below
-    /// kCorrLen (see settleCorrections()), and a correction may start one
-    /// stretch ahead of it, at slot kCorrLen at most. On a 32-byte boundary,
-    /// like the groups the kernels read and write it in. getNextSample() and
-    /// processBlock() keep the same slot for the same sample, and so the
-    /// same place of every correction in its groups: the taps a group
-    /// interpolates between fewer rows are the same ones on both paths.
+    /// pending ones end before corrEnd_; what the slots hold from there on
+    /// (from the end of its 32-byte group on) means nothing, and a new
+    /// correction is written over it, not added to it. The slots behind the
+    /// head keep what was read from them until the store is brought back to
+    /// its start. With none pending both are 0 and nothing is read. The
+    /// head stays below kCorrLen (see settleCorrections()), and a
+    /// correction may start one stretch ahead of it, at slot kCorrLen at
+    /// most. On a 32-byte boundary, like the groups the kernels read and
+    /// write it in. getNextSample() and processBlock() keep the same slot
+    /// for the same sample, and so the same place of every correction in
+    /// its groups: the taps a group interpolates between fewer rows are the
+    /// same ones on both paths, and so are the slots a correction is added
+    /// to and those it is written over.
     alignas(32) std::array<T, 2 * kCorrLen + kCorrMargin> corr_{};
 };
 

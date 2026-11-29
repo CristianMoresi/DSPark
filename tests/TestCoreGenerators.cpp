@@ -2529,9 +2529,12 @@ DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
 
 // MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted
 // from the store's slot 0: whatever slot it starts at, the kTaps slots must
-// receive jump * residual(j + frac) and the slots around them must keep their
-// values. An event older than a sample (frac >= 1) takes the taps from there
-// on. Both kernel sets.
+// receive jump * residual(j + frac). The slots below liveEnd, rounded up to
+// a group, hold pending corrections and keep them with the correction
+// added; from there to the end of the correction's last group the store
+// held nothing and takes the correction alone (zeros where it does not
+// reach); beyond that nothing is touched. An event older than a sample
+// (frac >= 1) takes the taps from there on. Both kernel sets.
 DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
 {
     const bool dispatch = simd::isRuntimeDispatchActive();
@@ -2543,38 +2546,47 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
         using Tab = MinBlepTable<S>;
         const auto& tab = Tab::instance();
         constexpr int kTaps = Tab::kTaps, kMargin = Tab::kStoreMargin;
+        const int group = detail::kBlepGroup<S>;
+        const int slots = kTaps + 4 * kMargin;
         const S jump = S(-2);
-        for (const double frac : { 0.0, 1.0 / 128.0, 0.3, 0.71828, 0.999999, 1.0, 5.25, 127.5 })
+        for (const double frac : { 0.0, 1.0 / 256.0, 0.3, 0.71828, 0.999999, 1.0, 5.25, 127.5 })
             for (int slot = 0; slot < 2 * kMargin; ++slot)
             {
-                // A store with a mark in every slot, so that a slot written
-                // outside the kernel's span shows.
-                std::vector<S> store(static_cast<size_t>(kTaps + 4 * kMargin));
-                for (size_t k = 0; k < store.size(); ++k) store[k] = static_cast<S>(0.25 + 0.001 * static_cast<double>(k));
-                const std::vector<S> before = store;
-                tab.addStepAt(store.data(), slot, jump, frac);
-                for (size_t k = 0; k < store.size(); ++k)
+                for (const int liveEnd : { 0, slot, slot + 5, slot + 77, slots })
                 {
-                    // The reference is the double table at the exact time: a
-                    // float time would round the position itself.
-                    const auto j = static_cast<long>(k) - slot;
-                    const double t = static_cast<double>(j) + frac;
-                    const double added = (j >= 0 && j < kTaps && t < kTaps)
-                        ? static_cast<double>(jump) * MinBlepTable<double>::instance().residual(t) : 0.0;
-                    const double error = std::abs(static_cast<double>(store[k]) - (static_cast<double>(before[k]) + added));
-                    worst = std::max(worst, error);
-                    if (added == 0.0 && store[k] != before[k]) ++bad;
+                    // A store with a mark in every slot, so that a slot
+                    // written outside the kernel's span shows.
+                    std::vector<S> store(static_cast<size_t>(slots));
+                    for (size_t k = 0; k < store.size(); ++k)
+                        store[k] = static_cast<S>(0.25 + 0.001 * static_cast<double>(k));
+                    const std::vector<S> before = store;
+                    tab.addStepAt(store.data(), slot, jump, frac, liveEnd);
+                    const int live = (liveEnd + group - 1) / group * group;
+                    const int written = std::max(live, (slot + kTaps + group - 1) / group * group);
+                    for (size_t k = 0; k < store.size(); ++k)
+                    {
+                        // The reference is the double table at the exact
+                        // time: a float time would round the position itself.
+                        const auto at = static_cast<int>(k);
+                        const int tap = at - slot;
+                        const double t = static_cast<double>(tap) + frac;
+                        const double added = (tap >= 0 && tap < kTaps && t < kTaps)
+                            ? static_cast<double>(jump) * MinBlepTable<double>::instance().residual(t) : 0.0;
+                        const double held = (at < live || at >= written) ? static_cast<double>(before[k]) : 0.0;
+                        worst = std::max(worst, std::abs(static_cast<double>(store[k]) - (held + added)));
+                        if (added == 0.0 && static_cast<double>(store[k]) != held) ++bad;
+                    }
                 }
                 // The ring form adds the same kernel (its taps interpolated
                 // as at slot 0; see addStepAt()).
-                std::vector<S> ring(static_cast<size_t>(kTaps), S(0)), linear(static_cast<size_t>(kTaps + 4 * kMargin), S(0));
+                std::vector<S> ring(static_cast<size_t>(kTaps), S(0)), linear(static_cast<size_t>(slots), S(0));
                 tab.addStep(ring.data(), 0, jump, static_cast<S>(frac));
-                tab.addStepAt(linear.data(), slot, jump, static_cast<double>(static_cast<S>(frac)));
+                tab.addStepAt(linear.data(), slot, jump, static_cast<double>(static_cast<S>(frac)), 0);
                 for (int k = 0; k < kTaps; ++k)
                 {
                     const S a = ring[static_cast<size_t>(k)], b = linear[static_cast<size_t>(slot + k)];
                     apart = std::max(apart, static_cast<double>(std::abs(a - b)));
-                    if (slot % detail::kBlepGroup<S> == 0 && sampleBits(a) != sampleBits(b)) ++bad;
+                    if (slot % group == 0 && sampleBits(a) != sampleBits(b)) ++bad;
                 }
             }
     };
@@ -2586,8 +2598,8 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
     }
     simd::setRuntimeDispatch(dispatch);
     EXPECT_EQ(bad, 0L);
-    // Rounding of a sum of four float products next to 0.4, and the lower
-    // orders of interpolation along the kernel.
+    // Rounding of a sum of three float products next to 0.4, and the lower
+    // order of interpolation along the kernel.
     std::cout << "  addStepAt against the residual " << worst << ", between slots " << apart << "\n";
     EXPECT_LT(worst, 4e-7);
     EXPECT_LT(apart, 4e-7);
@@ -2677,6 +2689,12 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                 detail::rampMinusOffset(out.data(), n, v0, dv, off);
                 for (size_t i = 0; i < count; ++i)
                     want[i] = static_cast<S>(v0 + static_cast<double>(i) * dv) - off;
+                differ(out, want);
+
+                // A level with no correction pending.
+                std::fill(out.begin(), out.end(), S(0));
+                detail::fillBlep(out.data(), n, off);
+                std::fill(want.begin(), want.end(), off);
                 differ(out, want);
             };
             each(0.0f);

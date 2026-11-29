@@ -2529,7 +2529,8 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
 
 // The kernels that write a stretch of samples over the correction store step
 // their phase lanes as integers, in units of the phase grid: every sample
-// must equal, bit for bit, the one the per-sample recursion gives in doubles,
+// of the saw must equal, bit for bit, the one the per-sample recursion gives
+// in doubles (and the pulse's level over its slots the plain sum),
 // for every length, every place of the first slot in its group of the store
 // and increments up to half a cycle, on both kernel sets. The closed-form ramps
 // of the stretches without corrections too.
@@ -2557,10 +2558,6 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
             const double ph = static_cast<double>(phaseUnits) / kGrid, inc = static_cast<double>(stepUnits) / kGrid;
             std::uint64_t steps[8];
             for (std::uint64_t k = 0; k < 8; ++k) steps[k] = k * stepUnits;
-            // A falling edge anywhere (not on the grid), and what the pulse
-            // kernel takes for it: one plus the edge rounded up to the grid.
-            const double edge = 0.03 + 0.94 * (0.5 + 0.5 * uniform());
-            const double edgeOne = 1.0 + std::ceil(edge * kGrid) / kGrid;
             const double v0 = std::floor(uniform() * 0.4 * kGrid) / kGrid;
             const double dv = std::floor((0.5 + 0.5 * uniform()) * 0.01 * kGrid) / kGrid;
             const auto each = [&](auto zero) {
@@ -2595,16 +2592,13 @@ DSPARK_TEST(MinBlepTable_block_kernels_match_the_per_sample_recursion)
                         differ(out, want);
                     }
 
-                    p = ph;
+                    // The pulse between two of its edges: a level.
+                    const S level = (shift % 2 == 0) ? S(1) : S(-1);
                     for (size_t i = 0; i < count; ++i)
-                    {
-                        want[i] = ((p < edge ? S(1) : S(-1)) + slots[i]) - off;
-                        p += inc;
-                        if (p >= 1.0) p -= 1.0;
-                    }
+                        want[i] = (level + slots[i]) - off;
                     for (int lead = 0; lead < detail::kBlepGroup<S>; ++lead)
                     {
-                        detail::pulseOverBlepStore(out.data(), slots, n, phaseUnits, stepUnits, steps, off, edgeOne, lead);
+                        detail::levelOverBlepStore(out.data(), slots, n, level, off, lead);
                         differ(out, want);
                     }
                 }

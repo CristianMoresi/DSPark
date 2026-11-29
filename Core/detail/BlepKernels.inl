@@ -24,13 +24,14 @@
 /// The slots of a correction's groups that are interpolated between four
 /// rows (those below kBlepCubicEnd), three (below kBlepQuadEnd) and two (the
 /// rest): multiples of a group's slots. See MinBlepTable.
-inline constexpr int kBlepCubicEnd = 40;
-inline constexpr int kBlepQuadEnd = 88;
+inline constexpr int kBlepCubicEnd = 56;
+inline constexpr int kBlepQuadEnd = 104;
 
 /**
  * The lane operations of the correction kernel for rows and a store of S:
  * kWidth lanes to a register. madd(w, x, s) is s + w * x, fused where the
- * copy has a fused multiply-add.
+ * copy has a fused multiply-add. The pulse's level over the store uses them
+ * too.
  */
 template <typename S> struct BlepRow;
 
@@ -45,6 +46,7 @@ struct BlepRow<float>
     static V set1(float x) noexcept { return _mm256_set1_ps(x); }
     static V mul(V a, V b) noexcept { return _mm256_mul_ps(a, b); }
     static V add(V a, V b) noexcept { return _mm256_add_ps(a, b); }
+    static V sub(V a, V b) noexcept { return _mm256_sub_ps(a, b); }
 #if defined(DSPARK_BLEP_FMA)
     static V madd(V w, V x, V s) noexcept { return _mm256_fmadd_ps(w, x, s); }
 #else
@@ -62,6 +64,7 @@ struct BlepRow<double>
     static V set1(double x) noexcept { return _mm256_set1_pd(x); }
     static V mul(V a, V b) noexcept { return _mm256_mul_pd(a, b); }
     static V add(V a, V b) noexcept { return _mm256_add_pd(a, b); }
+    static V sub(V a, V b) noexcept { return _mm256_sub_pd(a, b); }
 #if defined(DSPARK_BLEP_FMA)
     static V madd(V w, V x, V s) noexcept { return _mm256_fmadd_pd(w, x, s); }
 #else
@@ -79,6 +82,7 @@ struct BlepRow<float>
     static V set1(float x) noexcept { return _mm_set1_ps(x); }
     static V mul(V a, V b) noexcept { return _mm_mul_ps(a, b); }
     static V add(V a, V b) noexcept { return _mm_add_ps(a, b); }
+    static V sub(V a, V b) noexcept { return _mm_sub_ps(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_ps(s, _mm_mul_ps(w, x)); }
 };
 
@@ -92,6 +96,7 @@ struct BlepRow<double>
     static V set1(double x) noexcept { return _mm_set1_pd(x); }
     static V mul(V a, V b) noexcept { return _mm_mul_pd(a, b); }
     static V add(V a, V b) noexcept { return _mm_add_pd(a, b); }
+    static V sub(V a, V b) noexcept { return _mm_sub_pd(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_pd(s, _mm_mul_pd(w, x)); }
 };
 #elif defined(DSPARK_BLEP_NEON)
@@ -105,6 +110,7 @@ struct BlepRow<float>
     static V set1(float x) noexcept { return vdupq_n_f32(x); }
     static V mul(V a, V b) noexcept { return vmulq_f32(a, b); }
     static V add(V a, V b) noexcept { return vaddq_f32(a, b); }
+    static V sub(V a, V b) noexcept { return vsubq_f32(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f32(s, w, x); }
 };
 
@@ -118,6 +124,7 @@ struct BlepRow<double>
     static V set1(double x) noexcept { return vdupq_n_f64(x); }
     static V mul(V a, V b) noexcept { return vmulq_f64(a, b); }
     static V add(V a, V b) noexcept { return vaddq_f64(a, b); }
+    static V sub(V a, V b) noexcept { return vsubq_f64(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f64(s, w, x); }
 };
 #else
@@ -131,6 +138,7 @@ struct BlepRow
     static V set1(S x) noexcept { return x; }
     static V mul(V a, V b) noexcept { return a * b; }
     static V add(V a, V b) noexcept { return a + b; }
+    static V sub(V a, V b) noexcept { return a - b; }
     // One product to a sum, in a statement of its own: the same rounding
     // wherever a compiler fuses products and sums.
     static V madd(V w, V x, V s) noexcept
@@ -203,20 +211,19 @@ inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int qu
 /// One cycle in units of the phase grid, and the mask that wraps a phase.
 inline constexpr std::uint64_t kBlepCycle = std::uint64_t(1) << 52;
 inline constexpr std::uint64_t kBlepPhaseMask = kBlepCycle - 1;
-/// The bits of 1.0: with a phase in units for a mantissa they are the
-/// double 1 + phase, in [1, 2).
-inline constexpr std::uint64_t kBlepOneBits = 0x3FF0000000000000ull;
+/// The bits of 2.0: with a phase in units for a mantissa they are the double
+/// 2 + 2 * phase, in [2, 4), and the sawtooth's ramp is that minus 3.
+inline constexpr std::uint64_t kBlepTwoBits = 0x4000000000000000ull;
 
 /**
- * Phase lanes, kLanes at a time, in units of the phase grid.
+ * Phase lanes, kLanes at a time, each kept as the bits of the double
+ * 2 + 2 * phase.
  *
- * from(u, steps) takes the phase u of its first lane and the multiples of
- * the increment for its lanes. ramp() writes (S(2 * phase - 1) + r) - off,
- * the sawtooth over its slots of the store; pulse() writes
- * (level + r) - off, the level 1 where the phase is below the falling edge
- * and -1 from it on. The edge comes as `edgeOne`, one plus the edge rounded
- * up to the grid: a phase on the grid is below the edge exactly when it is
- * below that.
+ * from(u, steps) takes the phase u of its first lane, in units of the phase
+ * grid, and the multiples of the increment for its lanes. advance() adds a
+ * step in units to the mantissas and drops the carry out of them, which is
+ * the wrap: a sum and a mask, exact. ramp() writes
+ * (S(2 * phase - 1) + r) - off, the sawtooth over its slots of the store.
  */
 struct BlepPhases
 {
@@ -228,27 +235,15 @@ struct BlepPhases
     {
         const __m256i sum = _mm256_add_epi64(_mm256_set1_epi64x(static_cast<long long>(first)),
                                              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(steps)));
-        return { _mm256_and_si256(sum, _mm256_set1_epi64x(static_cast<long long>(kBlepPhaseMask))) };
+        return { _mm256_or_si256(_mm256_and_si256(sum, _mm256_set1_epi64x(static_cast<long long>(kBlepPhaseMask))),
+                                 _mm256_set1_epi64x(static_cast<long long>(kBlepTwoBits))) };
     }
     void advance(std::uint64_t step) noexcept
     {
-        u = _mm256_and_si256(_mm256_add_epi64(u, _mm256_set1_epi64x(static_cast<long long>(step))),
-                             _mm256_set1_epi64x(static_cast<long long>(kBlepPhaseMask)));
+        u = _mm256_andnot_si256(_mm256_set1_epi64x(static_cast<long long>(kBlepCycle)),
+                                _mm256_add_epi64(u, _mm256_set1_epi64x(static_cast<long long>(step))));
     }
-    [[nodiscard]] __m256d onePlus() const noexcept
-    {
-        return _mm256_castsi256_pd(_mm256_or_si256(u, _mm256_set1_epi64x(static_cast<long long>(kBlepOneBits))));
-    }
-    [[nodiscard]] __m256d saw() const noexcept
-    {
-        const __m256d x = onePlus();
-        return _mm256_sub_pd(_mm256_add_pd(x, x), _mm256_set1_pd(3.0));
-    }
-    [[nodiscard]] __m256d level(double edgeOne) const noexcept
-    {
-        return _mm256_blendv_pd(_mm256_set1_pd(-1.0), _mm256_set1_pd(1.0),
-                                _mm256_cmp_pd(onePlus(), _mm256_set1_pd(edgeOne), _CMP_LT_OQ));
-    }
+    [[nodiscard]] __m256d saw() const noexcept { return _mm256_sub_pd(_mm256_castsi256_pd(u), _mm256_set1_pd(3.0)); }
     static void emit(float* dst, const float* r, float off, __m256d value) noexcept
     {
         _mm_storeu_ps(dst, _mm_sub_ps(_mm_add_ps(_mm256_cvtpd_ps(value), _mm_loadu_ps(r)), _mm_set1_ps(off)));
@@ -265,27 +260,15 @@ struct BlepPhases
     {
         const __m128i sum = _mm_add_epi64(_mm_set1_epi64x(static_cast<long long>(first)),
                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(steps)));
-        return { _mm_and_si128(sum, _mm_set1_epi64x(static_cast<long long>(kBlepPhaseMask))) };
+        return { _mm_or_si128(_mm_and_si128(sum, _mm_set1_epi64x(static_cast<long long>(kBlepPhaseMask))),
+                              _mm_set1_epi64x(static_cast<long long>(kBlepTwoBits))) };
     }
     void advance(std::uint64_t step) noexcept
     {
-        u = _mm_and_si128(_mm_add_epi64(u, _mm_set1_epi64x(static_cast<long long>(step))),
-                          _mm_set1_epi64x(static_cast<long long>(kBlepPhaseMask)));
+        u = _mm_andnot_si128(_mm_set1_epi64x(static_cast<long long>(kBlepCycle)),
+                             _mm_add_epi64(u, _mm_set1_epi64x(static_cast<long long>(step))));
     }
-    [[nodiscard]] __m128d onePlus() const noexcept
-    {
-        return _mm_castsi128_pd(_mm_or_si128(u, _mm_set1_epi64x(static_cast<long long>(kBlepOneBits))));
-    }
-    [[nodiscard]] __m128d saw() const noexcept
-    {
-        const __m128d x = onePlus();
-        return _mm_sub_pd(_mm_add_pd(x, x), _mm_set1_pd(3.0));
-    }
-    [[nodiscard]] __m128d level(double edgeOne) const noexcept
-    {
-        const __m128d below = _mm_cmplt_pd(onePlus(), _mm_set1_pd(edgeOne));
-        return _mm_or_pd(_mm_and_pd(below, _mm_set1_pd(1.0)), _mm_andnot_pd(below, _mm_set1_pd(-1.0)));
-    }
+    [[nodiscard]] __m128d saw() const noexcept { return _mm_sub_pd(_mm_castsi128_pd(u), _mm_set1_pd(3.0)); }
     static void emit(float* dst, const float* r, float off, __m128d value) noexcept
     {
         // Two floats: the low halves of the registers.
@@ -303,25 +286,14 @@ struct BlepPhases
 
     [[nodiscard]] static BlepPhases from(std::uint64_t first, const std::uint64_t* steps) noexcept
     {
-        return { vandq_u64(vaddq_u64(vdupq_n_u64(first), vld1q_u64(steps)), vdupq_n_u64(kBlepPhaseMask)) };
+        return { vorrq_u64(vandq_u64(vaddq_u64(vdupq_n_u64(first), vld1q_u64(steps)), vdupq_n_u64(kBlepPhaseMask)),
+                           vdupq_n_u64(kBlepTwoBits)) };
     }
     void advance(std::uint64_t step) noexcept
     {
-        u = vandq_u64(vaddq_u64(u, vdupq_n_u64(step)), vdupq_n_u64(kBlepPhaseMask));
+        u = vbicq_u64(vaddq_u64(u, vdupq_n_u64(step)), vdupq_n_u64(kBlepCycle));
     }
-    [[nodiscard]] float64x2_t onePlus() const noexcept
-    {
-        return vreinterpretq_f64_u64(vorrq_u64(u, vdupq_n_u64(kBlepOneBits)));
-    }
-    [[nodiscard]] float64x2_t saw() const noexcept
-    {
-        const float64x2_t x = onePlus();
-        return vsubq_f64(vaddq_f64(x, x), vdupq_n_f64(3.0));
-    }
-    [[nodiscard]] float64x2_t level(double edgeOne) const noexcept
-    {
-        return vbslq_f64(vcltq_f64(onePlus(), vdupq_n_f64(edgeOne)), vdupq_n_f64(1.0), vdupq_n_f64(-1.0));
-    }
+    [[nodiscard]] float64x2_t saw() const noexcept { return vsubq_f64(vreinterpretq_f64_u64(u), vdupq_n_f64(3.0)); }
     static void emit(float* dst, const float* r, float off, float64x2_t value) noexcept
     {
         vst1_f32(dst, vsub_f32(vadd_f32(vcvt_f32_f64(value), vld1_f32(r)), vdup_n_f32(off)));
@@ -336,16 +308,10 @@ struct BlepPhases
 
     [[nodiscard]] static BlepPhases from(std::uint64_t first, const std::uint64_t* steps) noexcept
     {
-        return { (first + steps[0]) & kBlepPhaseMask };
+        return { ((first + steps[0]) & kBlepPhaseMask) | kBlepTwoBits };
     }
-    void advance(std::uint64_t step) noexcept { u = (u + step) & kBlepPhaseMask; }
-    [[nodiscard]] double onePlus() const noexcept { return std::bit_cast<double>(u | kBlepOneBits); }
-    [[nodiscard]] double saw() const noexcept
-    {
-        const double x = onePlus();
-        return (x + x) - 3.0;
-    }
-    [[nodiscard]] double level(double edgeOne) const noexcept { return onePlus() < edgeOne ? 1.0 : -1.0; }
+    void advance(std::uint64_t step) noexcept { u = (u + step) & ~kBlepCycle; }
+    [[nodiscard]] double saw() const noexcept { return std::bit_cast<double>(u) - 3.0; }
     static void emit(float* dst, const float* r, float off, double value) noexcept
     {
         *dst = (static_cast<float>(value) + *r) - off;
@@ -355,8 +321,6 @@ struct BlepPhases
 
     template <typename S>
     void ramp(S* dst, const S* r, S off) const noexcept { emit(dst, r, off, saw()); }
-    template <typename S>
-    void pulse(S* dst, const S* r, S off, double edgeOne) const noexcept { emit(dst, r, off, level(edgeOne)); }
 };
 
 /**
@@ -385,12 +349,6 @@ struct BlepGroup
     {
         for (int p = 0; p < Parts; ++p) part[p].ramp(dst + p * BlepPhases::kLanes, r + p * BlepPhases::kLanes, off);
     }
-    template <typename S>
-    void pulse(S* dst, const S* r, S off, double edgeOne) const noexcept
-    {
-        for (int p = 0; p < Parts; ++p)
-            part[p].pulse(dst + p * BlepPhases::kLanes, r + p * BlepPhases::kLanes, off, edgeOne);
-    }
 };
 
 template <>
@@ -402,8 +360,6 @@ struct BlepGroup<1>
     void advance(std::uint64_t step) noexcept { a.advance(step); }
     template <typename S>
     void ramp(S* dst, const S* r, S off) const noexcept { a.ramp(dst, r, off); }
-    template <typename S>
-    void pulse(S* dst, const S* r, S off, double edgeOne) const noexcept { a.pulse(dst, r, off, edgeOne); }
 };
 
 template <>
@@ -426,12 +382,6 @@ struct BlepGroup<2>
     {
         a.ramp(dst, r, off);
         b.ramp(dst + BlepPhases::kLanes, r + BlepPhases::kLanes, off);
-    }
-    template <typename S>
-    void pulse(S* dst, const S* r, S off, double edgeOne) const noexcept
-    {
-        a.pulse(dst, r, off, edgeOne);
-        b.pulse(dst + BlepPhases::kLanes, r + BlepPhases::kLanes, off, edgeOne);
     }
 };
 
@@ -462,34 +412,33 @@ struct BlepGroup<4>
         c.ramp(dst + 2 * BlepPhases::kLanes, r + 2 * BlepPhases::kLanes, off);
         d.ramp(dst + 3 * BlepPhases::kLanes, r + 3 * BlepPhases::kLanes, off);
     }
-    template <typename S>
-    void pulse(S* dst, const S* r, S off, double edgeOne) const noexcept
-    {
-        a.pulse(dst, r, off, edgeOne);
-        b.pulse(dst + BlepPhases::kLanes, r + BlepPhases::kLanes, off, edgeOne);
-        c.pulse(dst + 2 * BlepPhases::kLanes, r + 2 * BlepPhases::kLanes, off, edgeOne);
-        d.pulse(dst + 3 * BlepPhases::kLanes, r + 3 * BlepPhases::kLanes, off, edgeOne);
-    }
 };
 
-/// One group of a stretch: the sawtooth or the pulse over its slots.
-template <bool Pulse, class Lanes, typename S>
-inline void blepEmitGroup(const Lanes& lanes, S* dst, const S* r, S off, double edgeOne) noexcept
+/// The n samples (fewer than a group's) of the first group in `part`, to
+/// `out`, in pieces of fixed size.
+template <typename S>
+inline void blepCopyShort(S* out, const S* part, int n) noexcept
 {
-    if constexpr (Pulse) lanes.pulse(dst, r, off, edgeOne);
-    else
+    constexpr int kGroup = static_cast<int>(32 / sizeof(S));
+    int k = 0;
+    if constexpr (kGroup == 8)
+        if (n & 4)
+        {
+            std::memcpy(out, part, 4 * sizeof(S));
+            k = 4;
+        }
+    if (n & 2)
     {
-        static_cast<void>(edgeOne);
-        lanes.ramp(dst, r, off);
+        std::memcpy(out + k, part + k, 2 * sizeof(S));
+        k += 2;
     }
+    if (n & 1) out[k] = part[k];
 }
 
 /**
- * The samples of a stretch that reads the correction store, n of them from
- * slot r on: out[k] = (value(k) + r[k]) - off, where value(k) comes from the
- * phase u0 + k * du (units of the phase grid, wrapped): the sawtooth's ramp
- * 2 * phase - 1 (Pulse false) or the pulse's level against `edgeOne` (Pulse
- * true; see BlepPhases). `steps` holds the multiples 0 .. 7 of du.
+ * The sawtooth over the correction store, n samples from slot r on:
+ * out[k] = (S(2 * phase(k) - 1) + r[k]) - off, the phase u0 + k * du in
+ * units of the phase grid, wrapped. `steps` holds the multiples 0 .. 7 of du.
  *
  * Every sample is a function of its own slot and phase alone, so the groups
  * may overlap: a stretch is written as a group at its start, whole groups
@@ -500,37 +449,22 @@ inline void blepEmitGroup(const Lanes& lanes, S* dst, const S* r, S off, double 
  * them; with zero they follow from the first. The slots are read up to a
  * group beyond a stretch shorter than one.
  */
-template <typename S, bool Pulse>
-inline void blepOverStore(S* out, const S* r, int n, std::uint64_t u0, std::uint64_t du, const std::uint64_t* steps,
-                          S off, double edgeOne, int lead) noexcept
+template <typename S>
+inline void blepSawOver(S* out, const S* r, int n, std::uint64_t u0, std::uint64_t du, const std::uint64_t* steps, S off,
+                        int lead) noexcept
 {
     constexpr int kGroup = static_cast<int>(32 / sizeof(S));
     constexpr int kParts = kGroup / BlepPhases::kLanes;
-    using Lanes = BlepGroup<kParts>;
-    Lanes lanes;
+    BlepGroup<kParts> lanes;
     lanes.start(u0, steps);
     if (n < kGroup)
     {
-        // A stretch shorter than a group: through a temporary, copied out in
-        // pieces of fixed size.
         S part[kGroup];
-        blepEmitGroup<Pulse, Lanes, S>(lanes, part, r, off, edgeOne);
-        int k = 0;
-        if constexpr (kGroup == 8)
-            if (n & 4)
-            {
-                std::memcpy(out, part, 4 * sizeof(S));
-                k = 4;
-            }
-        if (n & 2)
-        {
-            std::memcpy(out + k, part + k, 2 * sizeof(S));
-            k += 2;
-        }
-        if (n & 1) out[k] = part[k];
+        lanes.ramp(part, r, off);
+        blepCopyShort(out, part, n);
         return;
     }
-    blepEmitGroup<Pulse, Lanes, S>(lanes, out, r, off, edgeOne);
+    lanes.ramp(out, r, off);
     const std::uint64_t step = (static_cast<std::uint64_t>(kGroup) * du) & kBlepPhaseMask;
     int done = kGroup;
     if (lead != 0)
@@ -544,14 +478,50 @@ inline void blepOverStore(S* out, const S* r, int n, std::uint64_t u0, std::uint
     }
     for (; done + kGroup <= n; done += kGroup)
     {
-        blepEmitGroup<Pulse, Lanes, S>(lanes, out + done, r + done, off, edgeOne);
+        lanes.ramp(out + done, r + done, off);
         lanes.advance(step);
     }
     if (done < n)
     {
         lanes.start(u0 + static_cast<std::uint64_t>(n - kGroup) * du, steps);
-        blepEmitGroup<Pulse, Lanes, S>(lanes, out + (n - kGroup), r + (n - kGroup), off, edgeOne);
+        lanes.ramp(out + (n - kGroup), r + (n - kGroup), off);
     }
+}
+
+/// One group of a level over the store: dst[k] = (level + r[k]) - off.
+template <typename S>
+inline void blepLevelGroup(S* dst, const S* r, typename BlepRow<S>::V level, typename BlepRow<S>::V off) noexcept
+{
+    using L = BlepRow<S>;
+    constexpr int kGroup = static_cast<int>(32 / sizeof(S));
+    for (int k = 0; k < kGroup; k += L::kWidth)
+        L::store(dst + k, L::sub(L::add(level, L::load(r + k)), off));
+}
+
+/**
+ * A level over the correction store, n samples from slot r on:
+ * out[k] = (level + r[k]) - off, the pulse between two of its edges. Written
+ * in groups like blepSawOver(), with the same `lead`.
+ */
+template <typename S>
+inline void blepLevelOver(S* out, const S* r, int n, S level, S off, int lead) noexcept
+{
+    using L = BlepRow<S>;
+    constexpr int kGroup = static_cast<int>(32 / sizeof(S));
+    const typename L::V lv = L::set1(level), ov = L::set1(off);
+    if (n < kGroup)
+    {
+        S part[kGroup];
+        blepLevelGroup<S>(part, r, lv, ov);
+        blepCopyShort(out, part, n);
+        return;
+    }
+    blepLevelGroup<S>(out, r, lv, ov);
+    int done = (lead != 0) ? kGroup - lead : kGroup;
+    for (; done + kGroup <= n; done += kGroup)
+        blepLevelGroup<S>(out + done, r + done, lv, ov);
+    if (done < n)
+        blepLevelGroup<S>(out + (n - kGroup), r + (n - kGroup), lv, ov);
 }
 
 /// out[j] = float(v0 + j * dv) for j < n.
@@ -671,24 +641,4 @@ inline void blepRampOffset(double* out, int n, double v0, double dv, double off)
 {
     for (int j = 0; j < n; ++j)
         out[j] = (v0 + static_cast<double>(j) * dv) - off;
-}
-
-/// The sawtooth over the store: out[k] = (S(2 * phase(k) - 1) + r[k]) - off
-/// for k < n, the phase u0 + k * du in units of the phase grid, wrapped
-/// (see blepOverStore()).
-template <typename S>
-inline void blepSawOver(S* out, const S* r, int n, std::uint64_t u0, std::uint64_t du, const std::uint64_t* steps, S off,
-                        int lead) noexcept
-{
-    blepOverStore<S, false>(out, r, n, u0, du, steps, off, 0.0, lead);
-}
-
-/// The pulse over the store: out[k] = (level + r[k]) - off for k < n, the
-/// level 1 while the phase u0 + k * du is below the falling edge and -1 from
-/// it on; `edgeOne` is one plus the edge rounded up to the phase grid.
-template <typename S>
-inline void blepPulseOver(S* out, const S* r, int n, std::uint64_t u0, std::uint64_t du, const std::uint64_t* steps, S off,
-                          double edgeOne, int lead) noexcept
-{
-    blepOverStore<S, true>(out, r, n, u0, du, steps, off, edgeOne, lead);
 }

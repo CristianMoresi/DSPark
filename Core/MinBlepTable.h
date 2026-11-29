@@ -146,14 +146,12 @@ inline void sawOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, st
     DSPARK_BLEP_CALL(blepSawOver, out, store, n, u0, du, steps, off, lead);
 }
 
-/// out[k] = (level + store[k]) - off for k < n, the level 1 while the phase
-/// u0 + k * du (the same units, wrapped) is below the falling edge and -1
-/// from it on; `edgeOne` is one plus the edge rounded up to the phase grid.
+/// out[k] = (level + store[k]) - off for k < n: the pulse between two of
+/// its edges. `lead` as in sawOverBlepStore().
 template <typename T>
-inline void pulseOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du,
-                               const std::uint64_t* steps, T off, double edgeOne, int lead) noexcept
+inline void levelOverBlepStore(T* out, const T* store, int n, T level, T off, int lead) noexcept
 {
-    DSPARK_BLEP_CALL(blepPulseOver, out, store, n, u0, du, steps, off, edgeOne, lead);
+    DSPARK_BLEP_CALL(blepLevelOver, out, store, n, level, off, lead);
 }
 
 /// out[j] = T(v0 + j * dv) - off for j < n, on a grid where every sum is exact.
@@ -209,8 +207,8 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
  *   rows leaves less error than the 2048 linearly interpolated rows it
  *   replaces while the table is 14 times smaller. The residual decays along
  *   the kernel, and with it what an interpolation of lower order leaves:
- *   past the first 40 slots a correction is added to it takes the parabola
- *   through three rows, and past 88 the line between two, inside the same
+ *   past the first 56 slots a correction is added to it takes the parabola
+ *   through three rows, and past 104 the line between two, inside the same
  *   error.
  * - **A table that stays in the cache.** 71 KB in float (142 KB in double):
  *   a discontinuity reads four contiguous rows of it whatever its
@@ -442,7 +440,8 @@ private:
      * The correction of an event `part` of a sample old (0 <= part < 1),
      * times `scale`: the first of the four rows around its sub-sample
      * position and the weights of those rows for each stretch of the kernel
-     * (see detail::addBlepTapered()):
+     * (see detail::addBlepTapered()). Out of line, so that every caller
+     * gets the same rounding of the same weights:
      *
      * - w[0 .. 3]: the 3rd-order Lagrange weights for the points -1, 0, 1
      *   and 2, each a product of two factors that are ready together (the
@@ -451,26 +450,27 @@ private:
      *   one, from row quadFirst on (the fourth weight is zero);
      * - w[8 .. 11]: the line between rows 0 and 1 (the outer weights zero).
      */
-    [[nodiscard]] static Step prepare(const std::vector<T>& rows, T jump, double part) noexcept
+    [[nodiscard]] DSPARK_NOINLINE static Step prepare(const std::vector<T>& rows, T jump, double part) noexcept
     {
         Step step;
-        const double scale = static_cast<double>(jump);
         const double pos = part * kPhases;
         const int q = std::min(static_cast<int>(pos), kPhases - 1);
-        const double x = pos - static_cast<double>(q);
-        const double below = x + 1.0, above = x - 1.0, beyond = x - 2.0;
-        const double sixth = scale * (1.0 / 6.0), half = scale * 0.5;
-        const double inner = x * above, outer = below * beyond;
-        step.w[0] = static_cast<T>(inner * (beyond * -sixth));
-        step.w[1] = static_cast<T>(outer * (above * half));
-        step.w[2] = static_cast<T>(outer * (x * -half));
-        step.w[3] = static_cast<T>(inner * (below * sixth));
+        // The position between two rows keeps its precision in T: the
+        // weights are polynomials of it of the order of one.
+        const T x = static_cast<T>(pos - static_cast<double>(q));
+        const T below = x + T(1), above = x - T(1), beyond = x - T(2);
+        const T sixth = jump * T(1.0 / 6.0), half = jump * T(0.5);
+        const T inner = x * above, outer = below * beyond;
+        step.w[0] = inner * (beyond * -sixth);
+        step.w[1] = outer * (above * half);
+        step.w[2] = outer * (x * -half);
+        step.w[3] = inner * (below * sixth);
 
-        const bool upper = x >= 0.5;
-        const double t = upper ? above : x;   // from the nearer row
-        const auto qa = static_cast<T>((t * (t - 1.0)) * half);
-        const auto qb = static_cast<T>((1.0 - t * t) * scale);
-        const auto qc = static_cast<T>((t * (t + 1.0)) * half);
+        const bool upper = x >= T(0.5);
+        const T t = upper ? above : x;   // from the nearer row
+        const T qa = (t * (t - T(1))) * half;
+        const T qb = (T(1) - t * t) * jump;
+        const T qc = (t * (t + T(1))) * half;
         step.w[4] = upper ? T(0) : qa;
         step.w[5] = upper ? qa : qb;
         step.w[6] = upper ? qb : qc;
@@ -478,8 +478,8 @@ private:
         step.quadFirst = upper ? 1 : 0;
 
         step.w[8] = T(0);
-        step.w[9] = static_cast<T>((1.0 - x) * scale);
-        step.w[10] = static_cast<T>(x * scale);
+        step.w[9] = (T(1) - x) * jump;
+        step.w[10] = x * jump;
         step.w[11] = T(0);
         // Row q - 1 is the table's row q.
         step.rows = rows.data() + (static_cast<size_t>(q) * kStride + kPad);

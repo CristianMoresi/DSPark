@@ -615,8 +615,8 @@ private:
         return k;
     }
 
-    /// Corrections processBlock() works out before it adds them (see
-    /// renderMinBlepBlock()).
+    /// Discontinuities renderOverStore() takes in one stretch, and the
+    /// corrections it works out before it adds them.
     static constexpr int kQueueLen = 16;
 
     /**
@@ -625,207 +625,244 @@ private:
      * Two kinds of stretch alternate. With no correction pending the samples
      * up to the next discontinuity, and the sample whose interval holds it,
      * are a closed form of the phase (a ramp, a level, the integrator over a
-     * level). Otherwise the stretch reads the correction store: first every
-     * discontinuity inside it is found from the phase and its correction
-     * queued, in time order, exactly as getNextSample() queues it when it
-     * reaches that sample; then one pass writes all its samples, each the
-     * waveform plus its slot of the store. A correction only reaches the
-     * slots after its own sample, so queueing them ahead changes no value,
-     * and the output is getNextSample()'s bit for bit.
+     * level): written here. Otherwise the stretch reads the correction
+     * store (renderOverStore()).
      *
-     * What decides the cost of a discontinuity is not the work but what
-     * waits for what, so three chains are kept short. The phase is carried
-     * as an integer, in units of the phase grid (the same values as the
-     * doubles of the per-sample path, which the grid makes exact): a sum and
-     * a mask per step, and it stays in units from one block to the next
-     * (blockUnits_). The next discontinuity is looked for around the count
-     * of samples the last one of its kind took, with three sums, instead of
-     * through a quotient. And the corrections of a stretch are prepared
-     * first (their weights take a dozen operations in a row) and added
-     * afterwards, so that no addition waits behind the weights of its own
-     * correction.
+     * The phase is carried through the block as an integer, in units of the
+     * phase grid: the same values as the doubles of the per-sample path,
+     * which the grid makes exact, with sums that wrap by a mask. It stays in
+     * units from one block to the next too (blockUnits_), so that a run of
+     * short blocks does not chain two conversions per block.
      */
     void renderMinBlepBlock(T* out, size_t n) noexcept
     {
-        using Table = MinBlepTable<T>;
         const Phase inc = phaseInc_;
         const std::uint64_t du = unitsOf(inc);
-        // The multiples of the increment the kernels start their lanes from.
-        std::uint64_t steps[8];
-        for (std::uint64_t k = 0; k < 8; ++k) steps[k] = k * du;
-        const Phase perCycle = (inc > 0.0) ? samplesPerCycle() : 0.0;
-        const Phase perUnit = perCycle * (1.0 / kGridUnits);
-        const Waveform wave = waveform_;
-        // The falling edge in units, rounded up: a phase on the grid is below
-        // the edge exactly when its units are below these.
-        std::uint64_t edgeUnits = kCycleUnits;
-        Phase edgeOne = 2.0;
-        if (wave != Waveform::Saw)
+        const std::uint64_t edgeUnits = (waveform_ != Waveform::Saw) ? fallingEdgeUnits() : kCycleUnits;
+        std::uint64_t u = blockUnits_;
+        if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
+        size_t i = 0;
+        while (i < n)
         {
-            const Phase edge = fallingEdge();
-            edgeUnits = unitsOf(edge);
-            if (phaseOf(edgeUnits) < edge) ++edgeUnits;
-            edgeOne = 1.0 + phaseOf(edgeUnits);
+            if (corrEnd_ != 0)
+            {
+                i += renderOverStore(out + i, n - i, u, du, edgeUnits);
+                continue;
+            }
+            // Nothing pending: the closed form, up to and including the
+            // sample whose interval holds the next discontinuity (its own
+            // value has no correction yet).
+            const std::uint64_t limit = (u < edgeUnits) ? edgeUnits : kCycleUnits;
+            const size_t room = std::min(n - i, kQuietCap);
+            size_t q = room;
+            if (!(u + static_cast<std::uint64_t>(room) * du < limit))
+                q = quietUnits(u, du, samplesPerCycle() * (1.0 / kGridUnits), limit, room);
+            const bool crosses = q < room;
+            const size_t count = q + (crosses ? 1 : 0);
+            writeSettled(out + i, count, phaseOf(u), inc);
+            i += count;
+            u += static_cast<std::uint64_t>(q) * du;
+            if (crosses)
+            {
+                const std::uint64_t next = u + du;
+                queueCrossings(phaseOf(u), phaseOf(next));
+                u = (next >= kCycleUnits) ? next - kCycleUnits : next;
+            }
         }
+        blockUnits_ = u;
+        blockPhase_ = phaseOf(u);
+        phase_ = blockPhase_;
+    }
+
+    /**
+     * @brief One stretch of processBlock() over the correction store: at
+     *        most @p room samples from the phase @p phaseUnits (advanced
+     *        here), as far as the store reaches before it has to be brought
+     *        back to its start, and no further than the pending corrections
+     *        unless a discontinuity extends them.
+     *
+     * First every discontinuity inside the stretch is found from the phase
+     * and its correction prepared, in time order; then the corrections are
+     * added, exactly where getNextSample() adds them when it reaches those
+     * samples; then the samples are written, each the waveform plus its slot
+     * of the store. A correction only reaches the slots after its own
+     * sample, so adding them ahead changes no value, and the output is
+     * getNextSample()'s bit for bit.
+     *
+     * What decides the cost of a discontinuity is not the work but what
+     * waits for what. The next one is looked for around the count of samples
+     * the last one of its kind took, with three sums, instead of through a
+     * quotient. The corrections are prepared first (their weights take a
+     * dozen operations in a row) and added afterwards, so that no addition
+     * waits behind the weights of its own correction. And the samples are
+     * written in whole groups: the saw from phases stepped as integers, the
+     * pulse as a level from one discontinuity to the next.
+     *
+     * @return Samples written (at least one).
+     */
+    [[nodiscard]] DSPARK_NOINLINE size_t renderOverStore(T* out, size_t room, std::uint64_t& phaseUnits, std::uint64_t du,
+                                                         std::uint64_t edgeUnits) noexcept
+    {
+        using Table = MinBlepTable<T>;
+        constexpr int kGroup = detail::kBlepGroup<T>;
+        const Phase perCycle = samplesPerCycle();   // brings laneSteps_ up to date too
+        const Phase perUnit = perCycle * (1.0 / kGridUnits);
+        const std::uint64_t u = phaseUnits;
         // The phase a discontinuity is next met at: the wrap for the saw,
         // the falling edge and then the wrap for the pulse.
         const auto limitFrom = [edgeUnits](std::uint64_t at) noexcept {
             return at < edgeUnits ? edgeUnits : kCycleUnits;
         };
 
-        // The corrections of the stretch being scanned: prepared as they are
-        // found, added by flush() in the same order.
+        // The corrections of the stretch, prepared as they are found, and
+        // where the waveform changes: the first sample after each
+        // discontinuity's and the phase there.
         struct Queued
         {
             typename Table::Step step;
             int slot;
         };
         Queued queue[kQueueLen];
-        int queued = 0;
-        bool added = false;
+        int cut[kQueueLen];
+        std::uint64_t cutUnits[kQueueLen];
+        int queued = 0, cuts = 0;
         const Table& table = Table::instance();
         T* const store = corrBase();
-        const auto flush = [&]() noexcept {
-            for (int k = 0; k < queued; ++k)
-                Table::addPrepared(queue[k].step, store, queue[k].slot);
-            queued = 0;
-        };
-        // The discontinuities of the interval from `old` to `next` (units),
-        // for the store's slot `slot`.
-        const auto cross = [&](std::uint64_t old, std::uint64_t next, int slot) noexcept {
-            forEachCrossing(phaseOf(old), phaseOf(next), perCycle, [&](T jump, Phase frac) noexcept {
+
+        const int head = corrHead_;
+        const int reach = static_cast<int>(std::min<size_t>(room, static_cast<size_t>(kCorrLen - head)));
+        int m = std::min(reach, corrEnd_ - head);
+        std::uint64_t at = u;
+        int j = 0;
+        // Advances the last discontinuity of each kind took (falling edge,
+        // wrap), 0 before the first: the next one of that kind takes one
+        // less, as many or one more.
+        std::uint64_t taken[2] = { 0, 0 };
+        // The phase one sample past a discontinuity whose corrections have
+        // to wait for the stretch to end (0: none).
+        std::uint64_t startsAfter = 0;
+        while (j < m)
+        {
+            const std::uint64_t limit = limitFrom(at);
+            const int kind = (limit == kCycleUnits) ? 1 : 0;
+            std::uint64_t advances;   // the one that reaches the limit, counted from 1
+            const std::uint64_t guess = taken[kind];
+            const std::uint64_t t0 = at + (guess - 1) * du, t1 = t0 + du, t2 = t1 + du;
+            if (guess != 0 && t2 >= limit && (guess == 1 || t0 - du < limit)) [[likely]]
+                advances = guess - 1 + (t0 < limit ? 1 : 0) + (t1 < limit ? 1 : 0);
+            else
+                advances = static_cast<std::uint64_t>(quietUnits(at, du, perUnit, limit, static_cast<size_t>(m - j))) + 1;
+            const std::uint64_t e = static_cast<std::uint64_t>(j) + advances - 1;
+            if (e >= static_cast<std::uint64_t>(m)) break;
+            taken[kind] = advances;
+            // The sample e holds a discontinuity in its interval: its
+            // corrections start at the next sample's slot.
+            const std::uint64_t next = at + advances * du;
+            at = (next >= kCycleUnits) ? next - kCycleUnits : next;
+            j = static_cast<int>(e) + 1;
+            if (cuts == 0 && j == corrEnd_ - head)
+            {
+                // It is also the last sample with a correction pending: the
+                // store is empty once it is out, and its own corrections
+                // start a new one (after the stretch).
+                startsAfter = next;
+                break;
+            }
+            const int slot = head + j;
+            forEachCrossing(phaseOf(next - du), phaseOf(next), perCycle, [&](T jump, Phase frac) noexcept {
                 if (!(frac < 1.0)) [[unlikely]]
                 {
-                    // On the next sample itself, to the last bit: as
-                    // scheduleMinBlepAt() takes it.
-                    flush();
+                    // On the next sample itself, to the last bit: added as
+                    // scheduleMinBlepAt() adds it, after those before it.
+                    for (int k = 0; k < queued; ++k)
+                        Table::addPrepared(queue[k].step, store, queue[k].slot);
+                    queued = 0;
                     table.addStepAt(store, slot, jump, frac);
                     return;
                 }
-                if (queued == kQueueLen) flush();
                 queue[queued].step = table.prepareStep(jump, frac);
                 queue[queued].slot = slot;
                 ++queued;
             });
             corrEnd_ = slot + kCorrLen;
-            added = true;
-        };
-
-        std::uint64_t u = blockUnits_;
-        if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
-        size_t i = 0;
-        while (i < n)
-        {
-            if (corrEnd_ == 0)
+            cut[cuts] = j;
+            cutUnits[cuts] = at;
+            ++cuts;
+            m = reach;
+            // An interval holds up to three corrections: with no room left
+            // for the next one's the stretch ends here.
+            if (queued > kQueueLen - 3 || cuts == kQueueLen)
             {
-                // Nothing pending: the closed form, up to and including the
-                // sample whose interval holds the next discontinuity (its
-                // own value has no correction yet).
-                const size_t room = std::min(n - i, kQuietCap);
-                const size_t q = quietUnits(u, du, perUnit, limitFrom(u), room);
-                const bool crosses = q < room;
-                const size_t count = q + (crosses ? 1 : 0);
-                writeSettled(out + i, count, phaseOf(u), inc);
-                i += count;
-                u += static_cast<std::uint64_t>(q) * du;
-                if (crosses)
-                {
-                    const std::uint64_t next = u + du;
-                    cross(u, next, corrHead_);
-                    flush();
-                    u = (next >= kCycleUnits) ? next - kCycleUnits : next;
-                }
-                continue;
-            }
-
-            // A stretch over the store: as far as the store reaches before
-            // it has to be brought back to its start, and no further than
-            // the pending corrections unless a discontinuity extends them.
-            const int head = corrHead_;
-            const int reach = static_cast<int>(std::min<size_t>(n - i, static_cast<size_t>(kCorrLen - head)));
-            int m = std::min(reach, corrEnd_ - head);
-            std::uint64_t at = u;
-            int j = 0;
-            // Advances the last discontinuity of each kind took (falling
-            // edge, wrap), 0 before the first: the next one of that kind
-            // takes one less, as many or one more.
-            std::uint64_t taken[2] = { 0, 0 };
-            // The phase one sample past a discontinuity whose corrections
-            // have to wait for the stretch to end (0: none).
-            std::uint64_t startsAfter = 0;
-            added = false;
-            while (j < m)
-            {
-                const std::uint64_t limit = limitFrom(at);
-                const int kind = (limit == kCycleUnits) ? 1 : 0;
-                std::uint64_t advances;   // the one that reaches the limit, counted from 1
-                const std::uint64_t guess = taken[kind];
-                const std::uint64_t t0 = at + (guess - 1) * du, t1 = t0 + du, t2 = t1 + du;
-                if (guess != 0 && t2 >= limit && (guess == 1 || t0 - du < limit)) [[likely]]
-                    advances = guess - 1 + (t0 < limit ? 1 : 0) + (t1 < limit ? 1 : 0);
-                else
-                    advances = static_cast<std::uint64_t>(quietUnits(at, du, perUnit, limit, static_cast<size_t>(m - j))) + 1;
-                const std::uint64_t e = static_cast<std::uint64_t>(j) + advances - 1;
-                if (e >= static_cast<std::uint64_t>(m)) break;
-                taken[kind] = advances;
-                // The sample e holds a discontinuity in its interval: its
-                // corrections start at the next sample's slot.
-                const std::uint64_t next = at + advances * du;
-                at = (next >= kCycleUnits) ? next - kCycleUnits : next;
-                j = static_cast<int>(e) + 1;
-                if (!added && j == corrEnd_ - head)
-                {
-                    // It is also the last sample with a correction pending:
-                    // the store is empty once it is out, and its own
-                    // corrections start a new one (after the stretch).
-                    startsAfter = next;
-                    break;
-                }
-                cross(next - du, next, head + j);
-                m = reach;
-            }
-            const int lead = added ? (head & (detail::kBlepGroup<T> - 1)) : 0;
-            flush();
-
-            switch (wave)
-            {
-                case Waveform::Saw:
-                    detail::sawOverBlepStore(out + i, store + head, m, u, du, steps, sawDelay_, lead);
-                    break;
-                case Waveform::Square:
-                    detail::pulseOverBlepStore(out + i, store + head, m, u, du, steps, pulseDc_, edgeOne, lead);
-                    break;
-                case Waveform::Triangle:
-                {
-                    double tri = triState_;
-                    const T norm = triNorm_;
-                    const T* const slots = store + head;
-                    std::uint64_t p = u;
-                    for (int k = 0; k < m; ++k)
-                    {
-                        const T raw = (p < edgeUnits ? T(1) : T(-1)) + slots[k];
-                        tri = integrateTriangle(tri, inc, static_cast<double>(raw));
-                        out[i + static_cast<size_t>(k)] = static_cast<T>(tri) * norm;
-                        p = (p + du) & (kCycleUnits - 1);
-                    }
-                    triState_ = tri;
-                    break;
-                }
-                case Waveform::Sine:
-                    break;   // processBlock() renders the sine sample by sample
-            }
-            u = at + static_cast<std::uint64_t>(m - j) * du;
-            advanceCorrections(m);
-            i += static_cast<size_t>(m);
-            if (startsAfter != 0)
-            {
-                cross(startsAfter - du, startsAfter, corrHead_);
-                flush();
+                m = j;
+                break;
             }
         }
-        blockUnits_ = u;
-        blockPhase_ = phaseOf(u);
-        phase_ = blockPhase_;
+        for (int k = 0; k < queued; ++k)
+            Table::addPrepared(queue[k].step, store, queue[k].slot);
+
+        // Corrections just added are read back in the store's own groups.
+        const T* const slots = store + head;
+        const bool added = cuts != 0;
+        switch (waveform_)
+        {
+            case Waveform::Saw:
+                detail::sawOverBlepStore(out, slots, m, u, du, laneSteps_.data(), sawDelay_,
+                                         added ? head & (kGroup - 1) : 0);
+                break;
+            case Waveform::Square:
+            {
+                // A level from one discontinuity to the next.
+                int from = 0;
+                std::uint64_t at0 = u;
+                for (int c = 0; c <= cuts; ++c)
+                {
+                    const int to = (c < cuts) ? cut[c] : m;
+                    if (to > from)
+                        detail::levelOverBlepStore(out + from, slots + from, to - from, at0 < edgeUnits ? T(1) : T(-1),
+                                                   pulseDc_, added ? (head + from) & (kGroup - 1) : 0);
+                    if (c < cuts)
+                    {
+                        from = to;
+                        at0 = cutUnits[c];
+                    }
+                }
+                break;
+            }
+            case Waveform::Triangle:
+            {
+                double tri = triState_;
+                const T norm = triNorm_;
+                const Phase inc = phaseInc_;
+                std::uint64_t p = u;
+                for (int k = 0; k < m; ++k)
+                {
+                    const T raw = (p < edgeUnits ? T(1) : T(-1)) + slots[k];
+                    tri = integrateTriangle(tri, inc, static_cast<double>(raw));
+                    out[k] = static_cast<T>(tri) * norm;
+                    p = (p + du) & (kCycleUnits - 1);
+                }
+                triState_ = tri;
+                break;
+            }
+            case Waveform::Sine:
+                break;   // processBlock() renders the sine sample by sample
+        }
+        phaseUnits = at + static_cast<std::uint64_t>(m - j) * du;
+        advanceCorrections(m);
+        if (startsAfter != 0)
+            queueCrossings(phaseOf(startsAfter - du), phaseOf(startsAfter));
+        return static_cast<size_t>(m);
+    }
+
+    /** @brief The falling edge in units of the phase grid, rounded up: a
+     *         phase on the grid is below the edge exactly when its units are
+     *         below these. */
+    [[nodiscard]] std::uint64_t fallingEdgeUnits() const noexcept
+    {
+        const Phase edge = fallingEdge();
+        std::uint64_t units = unitsOf(edge);
+        if (phaseOf(units) < edge) ++units;
+        return units;
     }
 
     /** @brief A phase or an increment on the grid, in units of it. */
@@ -1156,9 +1193,18 @@ private:
         }
     }
 
+    /** @brief Queues the corrections of the discontinuities of the interval
+     *         from @p old to @p next, from the head's slot on: the next
+     *         sample's. */
+    DSPARK_NOINLINE void queueCrossings(Phase old, Phase next) noexcept
+    {
+        const int slot = corrHead_;
+        forEachCrossing(old, next, samplesPerCycle(),
+                        [this, slot](T jump, Phase frac) noexcept { scheduleMinBlepAt(slot, jump, frac); });
+    }
+
     /** @brief The discontinuities of the interval just advanced over (from
-     *         @p old to the phase): their corrections, from the next
-     *         sample's slot on, and the phase's wrap. */
+     *         @p old to the phase): their corrections, and the phase's wrap. */
     DSPARK_NOINLINE void crossEdges(Phase old) noexcept
     {
         const int slot = corrHead_;
@@ -1376,12 +1422,20 @@ private:
      */
     [[nodiscard]] Phase samplesPerCycle() noexcept
     {
-        if (perCycleInc_ != phaseInc_)
-        {
-            perCycleInc_ = phaseInc_;
-            perCycle_ = 1.0 / phaseInc_;
-        }
+        if (perCycleInc_ != phaseInc_) [[unlikely]] refreshPerCycle();
         return perCycle_;
+    }
+
+    /** @brief What is kept per increment: samplesPerCycle() and the
+     *         multiples of the increment, in grid units, that the block
+     *         kernels start their phase lanes from. */
+    DSPARK_NOINLINE void refreshPerCycle() noexcept
+    {
+        perCycleInc_ = phaseInc_;
+        perCycle_ = (phaseInc_ > 0.0) ? 1.0 / phaseInc_ : 0.0;
+        const std::uint64_t du = unitsOf(phaseInc_);
+        for (size_t k = 0; k < laneSteps_.size(); ++k)
+            laneSteps_[k] = static_cast<std::uint64_t>(k) * du;
     }
 
     /**
@@ -1584,6 +1638,7 @@ private:
     Phase    perCycle_   = 0.0;      ///< 1 / increment (see samplesPerCycle()).
     std::uint64_t blockUnits_ = 0;   ///< The phase in grid units as the last block left it.
     Phase    blockPhase_ = 0.0;      ///< The phase blockUnits_ stands for (its key).
+    std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
 
     // Hard sync (slave) and minBLEP correction state.
     static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;

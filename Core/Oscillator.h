@@ -114,7 +114,50 @@
   #define DSPARK_OSC_ROUNDED(value) static_cast<void>(value)
 #endif
 
+// The kernel that writes a steady waveform as the sum of its harmonics
+// (detail/HarmonicKernels.inl), once per copy of the vector abstraction: the
+// build's own and, in x86-64 builds that select kernels at run time, the
+// AVX2+FMA one.
+#define DSPARK_HARMONIC_INLINE DSPARK_OSC_INLINE
 namespace dspark {
+namespace simd {
+#include "detail/HarmonicKernels.inl"
+} // namespace simd
+} // namespace dspark
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+DSPARK_SIMD_AVX2_BEGIN
+namespace dspark {
+namespace simd {
+namespace avx2 {
+#include "detail/HarmonicKernels.inl"
+} // namespace avx2
+} // namespace simd
+} // namespace dspark
+DSPARK_SIMD_AVX2_END
+#endif
+#undef DSPARK_HARMONIC_INLINE
+
+namespace dspark {
+namespace detail {
+
+/// simd::kHarmonicGroup samples of a sum of harmonics (see
+/// harmonicGroupKernel() in detail/HarmonicKernels.inl), on the kernel set
+/// in use.
+template <typename T>
+inline void harmonicGroup(T* out, T zr, T zi, const T* laneCos, const T* laneSin, const T* coefRe, const T* coefIm,
+                          int count) noexcept
+{
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::isRuntimeDispatchActive())
+    {
+        simd::avx2::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count);
+        return;
+    }
+#endif
+    simd::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count);
+}
+
+} // namespace detail
 
 /**
  * @class Oscillator
@@ -179,6 +222,7 @@ public:
     {
         assert(sampleRate > 0.0);
         if (!(sampleRate > 0.0) || !std::isfinite(sampleRate)) return;
+        if (harmonic_) leaveHarmonic(phaseInc_);
         sampleRate_ = sampleRate;
         invSampleRate_ = 1.0 / sampleRate;
         nyquist_ = static_cast<T>(sampleRate * 0.5);
@@ -187,6 +231,7 @@ public:
         blepDelay_ = static_cast<Phase>(MinBlepTable<T>::instance().dcDelay());
         setFrequency(frequency_);
         if (!syncOn_) primeMinBlep();
+        markPrimed();
     }
 
     /**
@@ -220,11 +265,13 @@ public:
     void setWaveform(Waveform w) noexcept
     {
         if (w == waveform_) return;
+        if (harmonic_) leaveHarmonic(phaseInc_);
         waveform_ = w;
         // The triangle's normalization is only kept current while it plays.
         if (w == Waveform::Triangle) updateTriNorm();
         // The pending minBLEP tails belong to the previous waveform's edges.
         if (!syncOn_) primeMinBlep();
+        markPrimed();
     }
 
     /**
@@ -240,8 +287,10 @@ public:
     void setAntiAliasing(AntiAliasing mode) noexcept
     {
         if (mode == antiAliasing_) return;
+        if (harmonic_) leaveHarmonic(phaseInc_);
         antiAliasing_ = mode;
         if (!syncOn_) primeMinBlep();
+        markPrimed();
     }
 
     /** @brief Returns the discontinuity correction in use (see setAntiAliasing()). */
@@ -270,6 +319,7 @@ public:
      */
     void setSyncRatio(T ratio) noexcept
     {
+        if (harmonic_) leaveHarmonic(phaseInc_);
         syncRatio_ = std::max(T(0), ratio);
         updatePhaseInc();
     }
@@ -299,6 +349,7 @@ public:
         if (width != width) return;
         const T w = std::clamp(width, kMinPulseWidth, T(1) - kMinPulseWidth);
         if (w == pulseWidth_) return;
+        if (harmonic_) [[unlikely]] leaveHarmonic(phaseInc_);
         const T old = pulseWidth_;
         pulseWidth_ = w;
         pulseDc_ = T(2) * w - T(1);
@@ -334,6 +385,7 @@ public:
     void setPhase(T phase) noexcept
     {
         if (!std::isfinite(phase)) return;
+        if (harmonic_) leaveHarmonic(phaseInc_);
         // Wrap (not clamp): a phase of exactly 1.0 must land on 0.0 so the
         // first sample is not a one-off discontinuity. The phase is kept on
         // the phase grid (see toGrid()).
@@ -352,6 +404,7 @@ public:
         }
 
         seedTriangle();
+        markPrimed();
     }
 
     /** @brief Hard-resets the oscillator phase and integrator state.
@@ -362,12 +415,14 @@ public:
      * to (1+q)x the nominal level -- an audible +4 dB pop on note retrigger. */
     void reset() noexcept
     {
+        if (harmonic_) leaveHarmonic(phaseInc_);
         phase_ = 0.0;
         slavePhase_ = 0.0;
         clearCorrections();
         resetAge_ = { kNoReset, kNoReset };
         if (!syncOn_) primeMinBlep();
         seedTriangle();
+        markPrimed();
     }
 
     /**
@@ -381,8 +436,8 @@ public:
         // The branches taken once or twice a cycle (a correction, a wrap) are
         // marked unlikely here and in polyBlep(): the compiler then lays the
         // run of every other sample out straight, wherever this is inlined.
-        if (syncOn_) [[unlikely]]
-            return nextSyncSample();
+        if (special_) [[unlikely]]
+            return nextSpecialSample();
         if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
             return nextMinBlepSample();
 
@@ -458,7 +513,13 @@ public:
      */
     void processBlock(T* buffer, size_t numSamples) noexcept
     {
-        if (syncOn_ || waveform_ == Waveform::Sine)
+        if (special_)
+        {
+            if (harmonic_) renderHarmonic(buffer, numSamples);
+            else renderSamples(buffer, numSamples);
+            return;
+        }
+        if (waveform_ == Waveform::Sine)
         {
             renderSamples(buffer, numSamples);
             return;
@@ -644,9 +705,15 @@ private:
         size_t i = 0;
         while (i < n)
         {
+            bool steady = false;
             if (corrEnd_ != 0)
             {
-                i += renderOverStore(out + i, n - i, u, du, edgeUnits);
+                i += renderOverStore(out + i, n - i, u, du, edgeUnits, steady);
+                if (steady) [[unlikely]]
+                {
+                    goHarmonic(out + i, n - i, u);
+                    return;
+                }
                 continue;
             }
             // Nothing pending: the closed form, up to and including the
@@ -667,6 +734,11 @@ private:
                 const std::uint64_t next = u + du;
                 queueCrossings(phaseOf(u), phaseOf(next));
                 u = (next >= kCycleUnits) ? next - kCycleUnits : next;
+                if (steadyAfterCrossing()) [[unlikely]]
+                {
+                    goHarmonic(out + i, n - i, u);
+                    return;
+                }
             }
         }
         blockUnits_ = u;
@@ -698,10 +770,14 @@ private:
      * written in whole groups: the saw from phases stepped as integers, the
      * pulse as a level from one discontinuity to the next.
      *
+     * @p steady comes back true when the stretch ended at the sample after
+     * which the waveform goes on as a sum of harmonics (see
+     * steadyAfterCrossing()).
+     *
      * @return Samples written (at least one).
      */
     [[nodiscard]] DSPARK_NOINLINE size_t renderOverStore(T* out, size_t room, std::uint64_t& phaseUnits, std::uint64_t du,
-                                                         std::uint64_t edgeUnits) noexcept
+                                                         std::uint64_t edgeUnits, bool& steady) noexcept
     {
         using Table = MinBlepTable<T>;
         constexpr int kGroup = detail::kBlepGroup<T>;
@@ -789,9 +865,11 @@ private:
             cutUnits[cuts] = at;
             ++cuts;
             m = reach;
-            // An interval holds up to three corrections: with no room left
-            // for the next one's the stretch ends here.
-            if (queued > kQueueLen - 3 || cuts == kQueueLen)
+            // The stretch ends here when the waveform is steady from the
+            // next sample on, and when there is no room left for the next
+            // interval's corrections (it holds up to three).
+            steady = steadyAfterCrossing();
+            if (steady || queued > kQueueLen - 3 || cuts == kQueueLen)
             {
                 m = j;
                 break;
@@ -850,8 +928,20 @@ private:
         phaseUnits = at + static_cast<std::uint64_t>(m - j) * du;
         advanceCorrections(m);
         if (startsAfter != 0)
+        {
             queueCrossings(phaseOf(startsAfter - du), phaseOf(startsAfter));
+            steady = steadyAfterCrossing();
+        }
         return static_cast<size_t>(m);
+    }
+
+    /** @brief The rest of a block from the sample where the waveform became
+     *         steady: as a sum of harmonics. */
+    DSPARK_NOINLINE void goHarmonic(T* out, size_t n, std::uint64_t phaseUnits) noexcept
+    {
+        phase_ = phaseOf(phaseUnits);
+        enterHarmonic();
+        renderHarmonic(out, n);
     }
 
     /** @brief The falling edge in units of the phase grid, rounded up: a
@@ -1211,7 +1301,261 @@ private:
         forEachCrossing(old, phase_, samplesPerCycle(),
                         [this, slot](T jump, Phase frac) noexcept { scheduleMinBlepAt(slot, jump, frac); });
         if (phase_ >= 1.0) phase_ -= 1.0;
+        if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
     }
+
+    // ---- A steady waveform as the sum of its harmonics ---------------------
+
+    /// Harmonics a steady waveform is summed from at most: a note with more
+    /// of them below kHarmonicEnd stays on the correction table. Up to
+    /// kMaxHarmonics where the sum runs on fused multiply-adds, up to
+    /// kPlainHarmonics where it does not (see harmonicLimit()): beyond them
+    /// the corrections cost less.
+    static constexpr int kMaxHarmonics = 16;
+    static constexpr int kPlainHarmonics = 6;
+    /// Where the sum stops, in cycles per sample: the end of the correction
+    /// kernel's transition band (what lies beyond it is below -127 dB).
+    static constexpr Phase kHarmonicEnd = 0.54;
+    /// Samples a pitch and a pulse width hold before the waveform counts as
+    /// steady: far beyond the kernel's span and the triangle integrator's
+    /// memory, and long enough that a pitch changed every few blocks never
+    /// pays for going back and forth.
+    static constexpr Phase kHarmonicSettle = 4096.0;
+    static constexpr int kHarmonicGroup = simd::kHarmonicGroup;
+    static constexpr int kNeverSteady = 0x7fffffff;
+
+    /** @brief Whether the waveform as set can be written as a sum of at most
+     *         kMaxHarmonics harmonics. */
+    [[nodiscard]] bool harmonicFits() const noexcept
+    {
+        return antiAliasing_ == AntiAliasing::MinBLEP && !syncOn_ && waveform_ != Waveform::Sine
+            && phaseInc_ * static_cast<Phase>(harmonicLimit() + 1) > kHarmonicEnd;
+    }
+
+    /** @brief The most harmonics the sum is worth on the kernels in use. */
+    [[nodiscard]] static int harmonicLimit() noexcept
+    {
+#if defined(DSPARK_SIMD_FMA) || defined(DSPARK_SIMD_NEON)
+        return kMaxHarmonics;
+#elif defined(DSPARK_SIMD_DISPATCH_AVX2)
+        return simd::isRuntimeDispatchActive() ? kMaxHarmonics : kPlainHarmonics;
+#else
+        return kPlainHarmonics;
+#endif
+    }
+
+    /** @brief Samples with a discontinuity to count before the waveform is
+     *         taken for steady, from a stream just primed or after a change. */
+    [[nodiscard]] int steadyCount(bool primed) const noexcept
+    {
+        if (!harmonicFits()) return kNeverSteady;
+        // A primed store is the steady state already, but the triangle's
+        // integrator is only seeded near it.
+        if (primed && waveform_ != Waveform::Triangle) return 1;
+        return static_cast<int>(kHarmonicSettle * phaseInc_ * (waveform_ == Waveform::Saw ? 1.0 : 2.0)) + 2;
+    }
+
+    /** @brief After reset(), setPhase() and the setters that rebuild the
+     *         store as the steady stream would have it. */
+    void markPrimed() noexcept
+    {
+        steadyInc_ = phaseInc_;
+        steadyWidth_ = pulseWidth_;
+        steadyCrossings_ = 0;
+        steadyNeed_ = steadyCount(true);
+    }
+
+    /**
+     * @brief Counts a sample whose interval held a discontinuity; true when
+     *        the waveform goes on as a sum of harmonics from the next one.
+     *
+     * getNextSample() and processBlock() both count here, once per such
+     * sample, so they change over at the same sample. A pitch or a width
+     * that has changed since the last count starts it again.
+     */
+    [[nodiscard]] bool steadyAfterCrossing() noexcept
+    {
+        if (phaseInc_ != steadyInc_ || pulseWidth_ != steadyWidth_) [[unlikely]]
+        {
+            steadyInc_ = phaseInc_;
+            steadyWidth_ = pulseWidth_;
+            steadyCrossings_ = 0;
+            steadyNeed_ = steadyCount(false);
+        }
+        if (steadyNeed_ == kNeverSteady) return false;
+        return ++steadyCrossings_ >= steadyNeed_;
+    }
+
+    /**
+     * @brief From the next sample on the waveform is written as the sum of
+     *        its harmonics.
+     *
+     * A discontinuity corrected with the table is the ideal step through a
+     * low-pass filter (MinBlepTable::response()), so a waveform that has
+     * held its pitch and width is exactly a sum of harmonics: the ideal
+     * waveform's, each times the filter's response at its frequency, up to
+     * the end of the filter's transition band (the triangle's times its
+     * integrator's response too). With a dozen of them or fewer the sum
+     * costs less than the corrections it replaces, which come every few
+     * samples at those pitches, and it has no aliasing at all where the
+     * table leaves its stopband's. The two agree to that stopband, so
+     * nothing is heard at the change.
+     *
+     * The harmonics are summed kHarmonicGroup samples at a time on the
+     * vector kernels; getNextSample() takes its samples from such a group,
+     * so both paths return the same values.
+     */
+    DSPARK_NOINLINE void enterHarmonic() noexcept
+    {
+        const auto& table = MinBlepTable<T>::instance();
+        const Phase inc = phaseInc_;
+        const int count = std::min(static_cast<int>(kHarmonicEnd / inc), kMaxHarmonics);
+        const Phase width = fallingEdge();
+        for (int k = count; k >= 1; --k)
+        {
+            double hr = 0.0, hi = 0.0;
+            table.response(static_cast<double>(k) * inc, hr, hi);
+            double dr = -hr, di = -hi;   // the saw: one fall of 2 per cycle
+            if (waveform_ != Waveform::Saw)
+            {
+                // A rise of 2 at the wrap and a fall of 2 at the falling
+                // edge: the response times 1 - e^(-j 2 pi k width).
+                const double turn = twoPi<double> * static_cast<double>(k) * width;
+                const double cr = 1.0 - std::cos(turn), ci = std::sin(turn);
+                dr = hr * cr - hi * ci;
+                di = hr * ci + hi * cr;
+                if (waveform_ == Waveform::Triangle)
+                {
+                    // Through the leaky integrator, inc / (1 - (1 - inc) e^(-j theta)),
+                    // and its normalization.
+                    const double theta = twoPi<double> * static_cast<double>(k) * inc;
+                    const double qr = 1.0 - (1.0 - inc) * std::cos(theta), qi = (1.0 - inc) * std::sin(theta);
+                    const double gain = inc * static_cast<double>(triNorm_) / (qr * qr + qi * qi);
+                    const double gr = gain * qr, gi = -gain * qi;
+                    const double tr = dr * gr - di * gi;
+                    di = dr * gi + di * gr;
+                    dr = tr;
+                }
+            }
+            const double scale = (2.0 / pi<double>) / static_cast<double>(k);
+            harmCoef_[static_cast<size_t>(count - k)] = static_cast<T>(dr * scale);
+            harmCoef_[static_cast<size_t>(kMaxHarmonics + count - k)] = static_cast<T>(di * scale);
+        }
+        harmCount_ = count;
+
+        // The fundamental's phasor at the next sample, and what it turns by
+        // from one sample of a group to the next and from group to group.
+        const double angle = twoPi<double> * phase_;
+        harmZr_ = std::cos(angle);
+        harmZi_ = std::sin(angle);
+        const double step = twoPi<double> * inc;
+        const double wr = std::cos(step), wi = std::sin(step);
+        double lr = 1.0, li = 0.0;
+        for (int j = 0; j < kHarmonicGroup; ++j)
+        {
+            harmLanes_[static_cast<size_t>(j)] = static_cast<T>(lr);
+            harmLanes_[static_cast<size_t>(kHarmonicGroup + j)] = static_cast<T>(li);
+            const double next = lr * wr - li * wi;
+            li = lr * wi + li * wr;
+            lr = next;
+        }
+        harmTurnR_ = lr;
+        harmTurnI_ = li;
+
+        // No group written yet; the last sample out is the stream's so far
+        // (the triangle's integrator, for leaveHarmonic()).
+        harmPos_ = kHarmonicGroup;
+        harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)] = static_cast<T>(triState_) * triNorm_;
+        clearCorrections();
+        harmonic_ = true;
+        special_ = true;
+    }
+
+    /**
+     * @brief Back to the correction table, as the stream that held
+     *        @p heldInc as its increment would have it now: the store primed
+     *        with the tails of its last discontinuities, the triangle's
+     *        integrator at its last sample.
+     */
+    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept
+    {
+        harmonic_ = false;
+        special_ = syncOn_;
+        if (waveform_ == Waveform::Triangle)
+        {
+            const T last = (harmPos_ > 0) ? harmBuf_[static_cast<size_t>(harmPos_ - 1)] : harmLast_;
+            triState_ = static_cast<double>(last) / static_cast<double>(triNorm_);
+        }
+        const Phase now = phaseInc_;
+        phaseInc_ = heldInc;
+        primeMinBlep();
+        phaseInc_ = now;
+        steadyInc_ = -1.0;   // counts again from the next discontinuity
+    }
+
+    /** @brief The next group of the sum into @p dst, and the phasor on to
+     *         the group after it. */
+    void renderHarmonicGroup(T* dst) noexcept
+    {
+        detail::harmonicGroup(dst, static_cast<T>(harmZr_), static_cast<T>(harmZi_), harmLanes_.data(),
+                              harmLanes_.data() + kHarmonicGroup, harmCoef_.data(), harmCoef_.data() + kMaxHarmonics,
+                              harmCount_);
+        const double zr = harmZr_ * harmTurnR_ - harmZi_ * harmTurnI_;
+        harmZi_ = harmZr_ * harmTurnI_ + harmZi_ * harmTurnR_;
+        harmZr_ = zr;
+    }
+
+    /** @brief getNextSample() while the waveform is a sum of harmonics. */
+    [[nodiscard]] DSPARK_NOINLINE T nextHarmonicSample() noexcept
+    {
+        if (harmPos_ == kHarmonicGroup)
+        {
+            harmLast_ = harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)];
+            renderHarmonicGroup(harmBuf_.data());
+            harmPos_ = 0;
+        }
+        const T out = harmBuf_[static_cast<size_t>(harmPos_++)];
+        Phase next = phase_ + phaseInc_;
+        if (next >= 1.0) next -= 1.0;
+        phase_ = next;
+        return out;
+    }
+
+    /** @brief processBlock() while the waveform is a sum of harmonics: what
+     *         is left of the group in hand, whole groups straight into the
+     *         buffer, and the start of one more. */
+    void renderHarmonic(T* out, size_t n) noexcept
+    {
+        size_t i = 0;
+        while (i < n)
+        {
+            if (harmPos_ < kHarmonicGroup)
+            {
+                const size_t take = std::min(n - i, static_cast<size_t>(kHarmonicGroup - harmPos_));
+                std::copy_n(harmBuf_.data() + harmPos_, take, out + i);
+                harmPos_ += static_cast<int>(take);
+                i += take;
+            }
+            else if (n - i >= static_cast<size_t>(kHarmonicGroup))
+            {
+                renderHarmonicGroup(out + i);
+                // The group counts as taken from the buffer: its last sample
+                // is the stream's last.
+                harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)] = out[i + static_cast<size_t>(kHarmonicGroup - 1)];
+                i += static_cast<size_t>(kHarmonicGroup);
+            }
+            else
+            {
+                harmLast_ = harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)];
+                renderHarmonicGroup(harmBuf_.data());
+                harmPos_ = 0;
+            }
+        }
+        phase_ = phaseOf((unitsOf(phase_) + static_cast<std::uint64_t>(n) * unitsOf(phaseInc_)) & (kCycleUnits - 1));
+    }
+
+    /** @brief getNextSample() under hard sync or as a sum of harmonics. */
+    [[nodiscard]] T nextSpecialSample() noexcept { return harmonic_ ? nextHarmonicSample() : nextSyncSample(); }
 
     /**
      * @brief One sample of the hard-synced slave with table-minBLEP correction.
@@ -1387,20 +1731,20 @@ private:
      */
     DSPARK_NOINLINE void settleCorrections() noexcept
     {
+        // Whole groups, as the kernels wrote them.
+        constexpr int kGroup = kCorrMargin;
         T* const base = corrBase();
         const int left = corrEnd_ - corrHead_;
         if (left > 0)
         {
-            const int shift = corrHead_ & ~(kCorrMargin - 1);
-            const auto live = static_cast<size_t>(corrEnd_ - shift);
-            std::copy_n(base + shift, live, base);
-            std::fill_n(base + live, static_cast<size_t>(shift), T(0));
+            const int shift = corrHead_ & ~(kGroup - 1);
+            detail::moveBackBlepStore(base, shift, (corrEnd_ - shift + kGroup - 1) & ~(kGroup - 1));
             corrHead_ -= shift;
             corrEnd_ -= shift;
         }
         else
         {
-            std::fill_n(base, static_cast<size_t>(std::max(corrEnd_, 0)), T(0));
+            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
             corrHead_ = 0;
             corrEnd_ = 0;
         }
@@ -1409,7 +1753,7 @@ private:
     void clearCorrections() noexcept
     {
         if (corrEnd_ != 0)
-            std::fill_n(corrBase(), static_cast<size_t>(corrEnd_), T(0));
+            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));
         corrHead_ = 0;
         corrEnd_ = 0;
     }
@@ -1507,15 +1851,18 @@ private:
         // T-cast Nyquist bound may round up by an ulp; polyBlep() and the
         // sync event logic both assume inc <= 0.5. The increment is kept on
         // the phase grid (see toGrid()), which makes the accumulator exact.
+        const Phase held = phaseInc_;
         phaseInc_ = toGrid(std::min(static_cast<Phase>(frequency_) * invSampleRate_, 0.5));
         // The saw's ramp delay (see nextMinBlepSample()), ready for both
         // render paths.
         sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
         // The slave's values are only read under sync and are worked out,
         // out of line, when it is asked for: without it (the usual case) a
-        // pitch that changes every sample pays for none of that.
+        // pitch that changes every sample pays for none of that. Likewise
+        // what ends with the pitch (sync that is no longer asked for, the
+        // sum of harmonics of the pitch held so far).
         if (syncRatio_ > T(1.001)) updateSync();
-        else syncOn_ = false;
+        else if (special_) [[unlikely]] endSpecial(held);
 
         // Only the Triangle reads the normalization, and its solution would
         // otherwise run on every frequency change of every waveform: a voice
@@ -1527,10 +1874,28 @@ private:
 
     /** @brief The slave's increment, the synced square's DC and the sync state
      *         for the current increment and ratio (see setSyncRatio()). */
+    /** @brief updatePhaseInc() without sync asked for, while the samples
+     *         come from nextSpecialSample(): sync ends, and so does the sum
+     *         of harmonics when the increment is no longer the one it held
+     *         (@p held). */
+    DSPARK_NOINLINE void endSpecial(Phase held) noexcept
+    {
+        if (syncOn_)
+        {
+            syncOn_ = false;
+            special_ = false;
+        }
+        else if (harmonic_ && phaseInc_ != held)
+        {
+            leaveHarmonic(held);
+        }
+    }
+
     DSPARK_NOINLINE void updateSync() noexcept
     {
         const bool wasOn = syncOn_;
         syncOn_ = phaseInc_ > 0.0;
+        special_ = syncOn_;
         // Clamp the slave below Nyquist like any oscillator frequency.
         slaveInc_ = std::min(phaseInc_ * static_cast<Phase>(syncRatio_), 0.5);
 
@@ -1621,6 +1986,7 @@ private:
     int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
+    bool     special_    = false;    ///< syncOn_ or harmonic_: getNextSample() takes nextSpecialSample().
     bool     syncOn_     = false;
 
     // Set up by prepare() and the setters.
@@ -1639,6 +2005,21 @@ private:
     std::uint64_t blockUnits_ = 0;   ///< The phase in grid units as the last block left it.
     Phase    blockPhase_ = 0.0;      ///< The phase blockUnits_ stands for (its key).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
+
+    // A steady waveform as the sum of its harmonics (see enterHarmonic()).
+    bool     harmonic_   = false;
+    int      harmCount_  = 0;        ///< Harmonics summed.
+    int      harmPos_    = 0;        ///< Next sample of harmBuf_ (kHarmonicGroup: none left).
+    int      steadyCrossings_ = 0;   ///< Samples with a discontinuity since the pitch and width last changed.
+    int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
+    Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.
+    T        steadyWidth_ = T(-1);
+    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harmBuf_.
+    double   harmZr_ = 1.0, harmZi_ = 0.0;         ///< The fundamental's phasor at the next group's first sample.
+    double   harmTurnR_ = 1.0, harmTurnI_ = 0.0;   ///< What it turns by from group to group.
+    std::array<T, simd::kHarmonicGroup> harmBuf_{};        ///< The group getNextSample() reads from.
+    std::array<T, 2 * simd::kHarmonicGroup> harmLanes_{};  ///< Cosines, then sines, of a group's samples' turns.
+    std::array<T, 2 * kMaxHarmonics> harmCoef_{};          ///< Real, then imaginary, parts; highest harmonic first.
 
     // Hard sync (slave) and minBLEP correction state.
     static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;

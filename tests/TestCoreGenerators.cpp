@@ -2461,6 +2461,72 @@ DSPARK_TEST(Oscillator_processBlock_matches_getNextSample_bit_for_bit)
     simd::setRuntimeDispatch(dispatch);
 }
 
+// A waveform that has held its pitch is written as the sum of its harmonics
+// (Oscillator::enterHarmonic()), each the ideal waveform's times the
+// correction kernel's response: the same samples as the correction table
+// gives, to that table's stopband. A pitch with a whole number of samples to
+// a few cycles repeats exactly, so the samples on either side of the
+// change-over are compared one period apart, sample by sample and in blocks.
+DSPARK_TEST(Oscillator_steady_waveform_as_harmonics_continues_the_table)
+{
+    using Osc = Oscillator<double>;
+    using WF = Osc::Waveform;
+    struct Pitch
+    {
+        int cycles;
+        int samples;   // `cycles` cycles take this many samples
+    };
+    static constexpr Pitch kPitches[] = { { 1, 29 }, { 1, 22 }, { 3, 64 }, { 1, 20 }, { 1, 16 }, { 3, 32 },
+                                          { 1, 8 },  { 2, 9 },  { 1, 5 },  { 5, 12 } };
+    double worst = 0.0;
+    for (const WF wave : { WF::Saw, WF::Square, WF::Triangle })
+        for (const double width : { 0.5, 0.3, 0.93 })
+        {
+            if (width != 0.5 && wave != WF::Square) continue;
+            for (const Pitch& pitch : kPitches)
+                for (const bool blocks : { false, true })
+                {
+                    Osc osc;
+                    osc.prepare(48000.0);
+                    osc.setWaveform(wave);
+                    osc.setPulseWidth(width);
+                    osc.reset();
+                    // After the reset: the waveform then has to hold this
+                    // pitch for a while before it counts as steady.
+                    osc.setFrequency(48000.0 * pitch.cycles / pitch.samples);
+                    std::vector<double> y(12288);
+                    if (blocks)
+                        for (size_t at = 0; at < y.size(); at += 96) osc.processBlock(y.data() + at, 96);
+                    else
+                        for (auto& v : y) v = osc.getNextSample();
+                    const auto period = static_cast<size_t>(pitch.samples);
+                    for (size_t n = 2048; n + period < y.size(); ++n)
+                        worst = std::max(worst, std::abs(y[n + period] - y[n]));
+                }
+        }
+    std::cout << "  table to harmonics, one period apart: " << worst << "\n";
+    // The table's stopband, about -127 dB under each harmonic it leaves out.
+    EXPECT_LT(worst, 2e-6);
+}
+
+// The sum of harmonics has nothing above the kernel's transition band to fold
+// back, where the table leaves its stopband: a steady high saw's worst
+// inharmonic component, -149 dB through the table at 10 and 14 kHz, goes down
+// to what the analysis window resolves.
+DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
+{
+    using WF = Oscillator<double>::Waveform;
+    double worst = -400.0;
+    for (const double fs : { 44100.0, 48000.0 })
+        for (const double hz : { 5000.0, 9000.0, 10000.0, 14000.0 })
+        {
+            worst = std::max(worst, oscillatorFloorDb(WF::Saw, hz, fs));
+            worst = std::max(worst, oscillatorFloorDb(WF::Square, hz, fs, 0.25));
+        }
+    std::cout << "  worst steady high saw/pulse floor " << worst << " dB\n";
+    EXPECT_LT(worst, -158.0);
+}
+
 // MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted
 // from the store's slot 0: whatever slot it starts at, the kTaps slots must
 // receive jump * residual(j + frac) and the slots around them must keep their

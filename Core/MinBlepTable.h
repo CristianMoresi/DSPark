@@ -154,6 +154,21 @@ inline void levelOverBlepStore(T* out, const T* store, int n, T level, T off, in
     DSPARK_BLEP_CALL(blepLevelOver, out, store, n, level, off, lead);
 }
 
+/// The store moved back by `shift` slots, `live` of them, and cleared
+/// behind them; and its first `slots` slots cleared (whole groups: see
+/// blepMoveBack() and blepClear()).
+template <typename T>
+inline void moveBackBlepStore(T* store, int shift, int live) noexcept
+{
+    DSPARK_BLEP_CALL(blepMoveBack, store, shift, live);
+}
+
+template <typename T>
+inline void clearBlepStore(T* store, int slots) noexcept
+{
+    DSPARK_BLEP_CALL(blepClear, store, slots);
+}
+
 /// out[j] = T(v0 + j * dv) - off for j < n, on a grid where every sum is exact.
 template <typename T>
 inline void rampMinusOffset(T* out, int n, double v0, double dv, T off) noexcept
@@ -249,6 +264,9 @@ public:
     /// Slots addStepAt() may rewrite beyond the last one of a correction
     /// (see addStepAt()).
     static constexpr int kStoreMargin = 8;
+    /// Highest frequency response() covers, in cycles per sample: beyond
+    /// the end of the kernel's transition band.
+    static constexpr double kResponseEnd = 0.5625;
 
     /** @brief A correction ready to be added: where its rows are and their
      *         weights (see prepareStep()). */
@@ -256,7 +274,7 @@ public:
     {
         const T* rows;    ///< Tap 0 of the first of the four rows around the position.
         int quadFirst;    ///< First of the three rows of the middle stretch.
-        T w[12];          ///< Row weights of the three stretches (see detail::addBlepTapered()).
+        T w[9];           ///< Row weights of the three stretches (see detail::addBlepTapered()).
     };
 
     /**
@@ -287,8 +305,15 @@ public:
         const auto whole = static_cast<int>(t);
         const Step step = prepare(rows_, T(1), static_cast<double>(t) - static_cast<double>(whole));
         const T* row = step.rows + whole;
-        const T* w = step.w + (whole < detail::kBlepCubicEnd ? 0 : whole < detail::kBlepQuadEnd ? 4 : 8);
-        return ((w[0] * row[0] + w[1] * row[kStride]) + w[2] * row[2 * kStride]) + w[3] * row[3 * kStride];
+        const T* w = step.w;
+        if (whole < detail::kBlepCubicEnd)
+            return ((w[0] * row[0] + w[1] * row[kStride]) + w[2] * row[2 * kStride]) + w[3] * row[3 * kStride];
+        if (whole < detail::kBlepQuadEnd)
+        {
+            row += step.quadFirst * kStride;
+            return (w[4] * row[0] + w[5] * row[kStride]) + w[6] * row[2 * kStride];
+        }
+        return w[7] * row[kStride] + w[8] * row[2 * kStride];
     }
 
     /**
@@ -409,6 +434,37 @@ public:
     }
 
     /**
+     * @brief The kernel as a filter: its response at @p f cycles per sample.
+     *
+     * A discontinuity corrected with this table is the ideal step through a
+     * minimum-phase low-pass filter, and this is that filter. A steady train
+     * of such steps, one every P samples, is therefore a sum of harmonics,
+     * the k-th being the ideal train's times response(k / P): Oscillator
+     * writes a steady note with few harmonics that way.
+     *
+     * @param f  Frequency in cycles per sample, 0 .. kResponseEnd (clamped).
+     * @param re Real part of the response (1 at 0).
+     * @param im Imaginary part.
+     */
+    void response(double f, double& re, double& im) const noexcept
+    {
+        // The six tabulated points around f, through their polynomial.
+        const double pos = std::min(std::max(f, 0.0), kResponseEnd) * kResponseGrid;
+        const int first = std::min(std::max(static_cast<int>(pos) - 2, 0), kResponseBins - 6);
+        const double x = pos - static_cast<double>(first);
+        re = 0.0;
+        im = 0.0;
+        for (int m = 0; m < 6; ++m)
+        {
+            double w = 1.0;
+            for (int n = 0; n < 6; ++n)
+                if (n != m) w *= (x - static_cast<double>(n)) / static_cast<double>(m - n);
+            re += w * response_[static_cast<size_t>(2 * (first + m))];
+            im += w * response_[static_cast<size_t>(2 * (first + m) + 1)];
+        }
+    }
+
+    /**
      * @brief Low-frequency delay of the minimum-phase step, in samples.
      *
      * Equals minus the integral of the residual: the band-limited step
@@ -424,6 +480,9 @@ public:
 private:
     /// Positions per sample of the grid the minimum-phase step is built on.
     static constexpr int kCoarse = 64;
+    /// Points of response() per cycle per sample, and how many are kept.
+    static constexpr int kResponseGrid = 2048;
+    static constexpr int kResponseBins = 1152 + 6;
     /// Kaiser window shape: about -127 dB of stopband.
     static constexpr double kBeta = 13.0;
     /// Zeros kept before the first tap of every row (and after the last
@@ -446,9 +505,9 @@ private:
      * - w[0 .. 3]: the 3rd-order Lagrange weights for the points -1, 0, 1
      *   and 2, each a product of two factors that are ready together (the
      *   kernel waits for them);
-     * - w[4 .. 7]: the parabola through the three rows around the nearer
-     *   one, from row quadFirst on (the fourth weight is zero);
-     * - w[8 .. 11]: the line between rows 0 and 1 (the outer weights zero).
+     * - w[4 .. 6]: the parabola through the three rows around the nearer
+     *   one, from row quadFirst on;
+     * - w[7], w[8]: the line between the two middle rows.
      */
     [[nodiscard]] DSPARK_NOINLINE static Step prepare(const std::vector<T>& rows, T jump, double part) noexcept
     {
@@ -468,19 +527,13 @@ private:
 
         const bool upper = x >= T(0.5);
         const T t = upper ? above : x;   // from the nearer row
-        const T qa = (t * (t - T(1))) * half;
-        const T qb = (T(1) - t * t) * jump;
-        const T qc = (t * (t + T(1))) * half;
-        step.w[4] = upper ? T(0) : qa;
-        step.w[5] = upper ? qa : qb;
-        step.w[6] = upper ? qb : qc;
-        step.w[7] = upper ? qc : T(0);
+        step.w[4] = (t * (t - T(1))) * half;
+        step.w[5] = (T(1) - t * t) * jump;
+        step.w[6] = (t * (t + T(1))) * half;
         step.quadFirst = upper ? 1 : 0;
 
-        step.w[8] = T(0);
-        step.w[9] = (T(1) - x) * jump;
-        step.w[10] = x * jump;
-        step.w[11] = T(0);
+        step.w[7] = (T(1) - x) * jump;
+        step.w[8] = x * jump;
         // Row q - 1 is the table's row q.
         step.rows = rows.data() + (static_cast<size_t>(q) * kStride + kPad);
         return step;
@@ -609,6 +662,50 @@ private:
             return coarse[static_cast<size_t>(i)];
         };
 
+        // -- 5b. The kernel as a filter (see response()): the transform of
+        //       the step's derivative. The coarse step's differences are x,
+        //       normalised; their transform times
+        //       j theta / (1 - e^(-j theta)), theta the angle per coarse
+        //       point, is the derivative's, and the refinement of step 6
+        //       multiplies it by the transform of what it puts at the rows'
+        //       positions for one coarse sample.
+        static_assert(fftSize / kCoarse == static_cast<size_t>(kResponseGrid), "response grid");
+        constexpr int refined = kPhases / kCoarse;
+        std::fill(cep.begin(), cep.end(), 0.0);
+        for (int i = 0; i < n; ++i)
+            cep[static_cast<size_t>(i)] = x[static_cast<size_t>(i)] / settle;
+        fft.forward(cep.data(), spec.data());
+        double piece[6][refined];
+        for (int p = 0; p < 6; ++p)
+        {
+            double unit[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            unit[p] = 1.0;
+            for (int s = 0; s < refined; ++s)
+                piece[p][s] = refine(unit, static_cast<double>(s) / refined);
+        }
+        response_.assign(static_cast<size_t>(2 * kResponseBins), 0.0);
+        for (int k = 0; k < kResponseBins; ++k)
+        {
+            const double theta = 2.0 * pi * static_cast<double>(k) / static_cast<double>(fftSize);
+            // Sample p of the six is p - 2 coarse points from the interval's
+            // start, and its weight lands s / refined of a point into it.
+            double kr = 0.0, ki = 0.0;
+            for (int p = 0; p < 6; ++p)
+                for (int s = 0; s < refined; ++s)
+                {
+                    const double angle = -theta * (static_cast<double>(s) / refined - static_cast<double>(p - 2));
+                    kr += piece[p][s] * std::cos(angle) / refined;
+                    ki += piece[p][s] * std::sin(angle) / refined;
+                }
+            const double half = 0.5 * theta;
+            const double gain = (k == 0) ? 1.0 : half / std::sin(half);
+            const double dr = gain * std::cos(half), di = gain * std::sin(half);
+            const double xr = spec[static_cast<size_t>(2 * k)], xi = spec[static_cast<size_t>(2 * k + 1)];
+            const double ar = xr * dr - xi * di, ai = xr * di + xi * dr;
+            response_[static_cast<size_t>(2 * k)] = ar * kr - ai * ki;
+            response_[static_cast<size_t>(2 * k + 1)] = ar * ki + ai * kr;
+        }
+
         // -- 6. The residual at the rows' positions: step[f + 1] holds it at
         //       point f of the grid of kPhases to the sample, for f from -1
         //       to two beyond the kernel, refined from the coarse grid.
@@ -728,6 +825,7 @@ private:
 
     std::vector<T> rows_;       ///< kRows rows of kPad zeros and kTaps step residuals.
     std::vector<T> rampRows_;   ///< The same for the ramp residual plus dcDelay.
+    std::vector<double> response_;   ///< The kernel's response, (real, imaginary) per point of its grid.
     T dcDelay_ = T(0);
 };
 

@@ -156,11 +156,10 @@ struct BlepRow
  * the correction's sub-sample position, offset so that a[0] is what the
  * first slot of the first group takes: the correction's first tap, or the
  * zeros kept before it when it starts inside a group. w holds three sets of
- * row weights: w[0 .. 3] for the groups below kBlepCubicEnd, w[4 .. 7] for
- * those below kBlepQuadEnd (three rows from row quadFirst on; the weight of
- * the fourth is zero and it is not read) and w[9], w[10] for the rest (the
- * two middle rows). A group's sum is its products added in row order, then
- * added to the store.
+ * row weights: w[0 .. 3] for the groups below kBlepCubicEnd, w[4 .. 6] for
+ * those below kBlepQuadEnd (the three rows from row quadFirst on) and w[7],
+ * w[8] for the rest (the two middle rows). A group's sum is its products
+ * added in row order, then added to the store.
  */
 template <typename S>
 inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int quadFirst, S* r, int groups) noexcept
@@ -188,7 +187,7 @@ inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int qu
         const S* const p0 = a + quadFirst * stride;
         const S* const p1 = p0 + stride;
         const S* const p2 = p1 + stride;
-        const V w0 = L::set1(w[4 + quadFirst]), w1 = L::set1(w[5 + quadFirst]), w2 = L::set1(w[6 + quadFirst]);
+        const V w0 = L::set1(w[4]), w1 = L::set1(w[5]), w2 = L::set1(w[6]);
         for (; k < kBlepQuadEnd; k += kWidth)
         {
             V s = L::mul(w0, L::load(p0 + k));
@@ -198,7 +197,7 @@ inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int qu
         }
     }
     {
-        const V w1 = L::set1(w[9]), w2 = L::set1(w[10]);
+        const V w1 = L::set1(w[7]), w2 = L::set1(w[8]);
         for (; k < kGroup * groups; k += kWidth)
         {
             V s = L::mul(w1, L::load(b + k));
@@ -206,6 +205,31 @@ inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* w, int qu
             L::store(r + k, L::add(L::load(r + k), s));
         }
     }
+}
+
+/// The store brought back to its start: r[k] = r[k + shift] for k < live,
+/// then zeros over the `shift` slots after those. Whole groups: shift and
+/// live are multiples of a group's slots, as the corrections were added.
+template <typename S>
+inline void blepMoveBack(S* r, int shift, int live) noexcept
+{
+    using L = BlepRow<S>;
+    int k = 0;
+    for (; k < live; k += L::kWidth)
+        L::store(r + k, L::load(r + k + shift));
+    const typename L::V zero = L::set1(S(0));
+    for (; k < live + shift; k += L::kWidth)
+        L::store(r + k, zero);
+}
+
+/// Zeros over the first `slots` slots of the store (a multiple of a group's).
+template <typename S>
+inline void blepClear(S* r, int slots) noexcept
+{
+    using L = BlepRow<S>;
+    const typename L::V zero = L::set1(S(0));
+    for (int k = 0; k < slots; k += L::kWidth)
+        L::store(r + k, zero);
 }
 
 /// One cycle in units of the phase grid, and the mask that wraps a phase.

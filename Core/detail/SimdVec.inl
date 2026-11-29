@@ -35,6 +35,7 @@ struct Vec<T, 1>
     static V mulAdd(V a, V b, V c, V d) noexcept { return a * b + c * d; }
     static V madd(V a, V b, V c) noexcept { return a * b + c; }
     static V nmadd(V a, V b, V c) noexcept { return c - a * b; }
+    static V msub(V a, V b, V c) noexcept { return a * b - c; }
     static void transpose(V*) noexcept {}
     static V reverse(V v) noexcept { return v; }
     static void loadDeinterleave(const T* p, V& re, V& im) noexcept { re = p[0]; im = p[1]; }
@@ -77,11 +78,13 @@ struct Vec<float, 4>
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm_fmadd_ps(a, b, _mm_mul_ps(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm_fmadd_ps(a, b, c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm_fnmadd_ps(a, b, c); }
+    static V msub(V a, V b, V c) noexcept { return _mm_fmsub_ps(a, b, c); }
 #else
     static V mulSub(V a, V b, V c, V d) noexcept { return _mm_sub_ps(_mm_mul_ps(a, b), _mm_mul_ps(c, d)); }
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm_add_ps(_mm_mul_ps(a, b), _mm_mul_ps(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm_add_ps(_mm_mul_ps(a, b), c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm_sub_ps(c, _mm_mul_ps(a, b)); }
+    static V msub(V a, V b, V c) noexcept { return _mm_sub_ps(_mm_mul_ps(a, b), c); }
 #endif
     /// Comparisons give a mask M (all bits of a lane set where it holds; false
     /// where an operand is not a number); both() and either() combine two,
@@ -159,11 +162,13 @@ struct Vec<double, 2>
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm_fmadd_pd(a, b, _mm_mul_pd(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm_fmadd_pd(a, b, c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm_fnmadd_pd(a, b, c); }
+    static V msub(V a, V b, V c) noexcept { return _mm_fmsub_pd(a, b, c); }
 #else
     static V mulSub(V a, V b, V c, V d) noexcept { return _mm_sub_pd(_mm_mul_pd(a, b), _mm_mul_pd(c, d)); }
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm_add_pd(_mm_mul_pd(a, b), _mm_mul_pd(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm_add_pd(_mm_mul_pd(a, b), c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm_sub_pd(c, _mm_mul_pd(a, b)); }
+    static V msub(V a, V b, V c) noexcept { return _mm_sub_pd(_mm_mul_pd(a, b), c); }
 #endif
     /// Masks, select() and maxOf() as in Vec<float, 4>.
     using M = __m128d;
@@ -253,6 +258,7 @@ struct Vec<float, 4>
     // GCC otherwise contracts their multiply/add expressions differently.
     static V madd(V a, V b, V c) noexcept { return vfmaq_f32(c, a, b); }
     static V nmadd(V a, V b, V c) noexcept { return vfmsq_f32(c, a, b); }
+    static V msub(V a, V b, V c) noexcept { return vfmaq_f32(vnegq_f32(c), a, b); }
     /// Comparisons give a mask M (all bits of a lane set where it holds; false
     /// where an operand is not a number); both() and either() combine two,
     /// any() tells whether a lane is set and select() takes a where the mask
@@ -327,6 +333,7 @@ struct Vec<double, 2>
     static V mulAdd(V a, V b, V c, V d) noexcept { return vfmaq_f64(vmulq_f64(a, b), c, d); }
     static V madd(V a, V b, V c) noexcept { return vfmaq_f64(c, a, b); }
     static V nmadd(V a, V b, V c) noexcept { return vfmsq_f64(c, a, b); }
+    static V msub(V a, V b, V c) noexcept { return vfmaq_f64(vnegq_f64(c), a, b); }
     /// Masks, select() and maxOf() as in Vec<float, 4>.
     using M = uint64x2_t;
     static V abs(V v) noexcept { return vabsq_f64(v); }
@@ -414,11 +421,13 @@ struct Vec<float, 8>
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm256_fmadd_ps(a, b, _mm256_mul_ps(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm256_fmadd_ps(a, b, c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm256_fnmadd_ps(a, b, c); }
+    static V msub(V a, V b, V c) noexcept { return _mm256_fmsub_ps(a, b, c); }
 #else
     static V mulSub(V a, V b, V c, V d) noexcept { return _mm256_sub_ps(_mm256_mul_ps(a, b), _mm256_mul_ps(c, d)); }
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm256_add_ps(_mm256_mul_ps(a, b), _mm256_mul_ps(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm256_add_ps(_mm256_mul_ps(a, b), c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm256_sub_ps(c, _mm256_mul_ps(a, b)); }
+    static V msub(V a, V b, V c) noexcept { return _mm256_sub_ps(_mm256_mul_ps(a, b), c); }
 #endif
     /// Masks, select() and maxOf() as in Vec<float, 4>.
     using M = __m256;
@@ -590,11 +599,13 @@ struct Vec<double, 4>
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm256_fmadd_pd(a, b, _mm256_mul_pd(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm256_fmadd_pd(a, b, c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm256_fnmadd_pd(a, b, c); }
+    static V msub(V a, V b, V c) noexcept { return _mm256_fmsub_pd(a, b, c); }
 #else
     static V mulSub(V a, V b, V c, V d) noexcept { return _mm256_sub_pd(_mm256_mul_pd(a, b), _mm256_mul_pd(c, d)); }
     static V mulAdd(V a, V b, V c, V d) noexcept { return _mm256_add_pd(_mm256_mul_pd(a, b), _mm256_mul_pd(c, d)); }
     static V madd(V a, V b, V c) noexcept { return _mm256_add_pd(_mm256_mul_pd(a, b), c); }
     static V nmadd(V a, V b, V c) noexcept { return _mm256_sub_pd(c, _mm256_mul_pd(a, b)); }
+    static V msub(V a, V b, V c) noexcept { return _mm256_sub_pd(_mm256_mul_pd(a, b), c); }
 #endif
     /// The sum of the lanes, (l0 + l2) + (l1 + l3); sumLanes4() writes four
     /// of them in the same order.

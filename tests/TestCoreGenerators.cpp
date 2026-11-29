@@ -2067,9 +2067,12 @@ double binPitch(double hz, double fs)
 }
 
 /** Worst inharmonic component below min(20 kHz, fs/2) relative to the
- *  strongest harmonic, in dB, after a 4096-sample warm-up. */
+ *  strongest harmonic, in dB, after a 4096-sample warm-up. With totalDb,
+ *  also everything that is not a harmonic added up: what a floor of rounding
+ *  noise is measured by (its largest component is a draw). */
 template <typename Gen>
-double inharmonicFloorDb(Gen&& gen, double f0, double fs, double guardHz = 0.0, bool periodicWindow = false)
+double inharmonicFloorDb(Gen&& gen, double f0, double fs, double guardHz = 0.0, bool periodicWindow = false,
+                         double* totalDb = nullptr)
 {
     // The symmetric window leaves the harmonics' own skirts some 165 dB
     // under them; the periodic one, on a pitch that is a whole number of
@@ -2082,14 +2085,22 @@ double inharmonicFloorDb(Gen&& gen, double f0, double fs, double guardHz = 0.0, 
     fft.forward(t.data(), f.data());
     const double bin = fs / static_cast<double>(kFloorFft);
     const double guard = std::max(guardHz, 8.0 * bin);
-    double top = 0.0, worst = 0.0;
+    double top = 0.0, worst = 0.0, all = 0.0;
     for (size_t k = 16; k <= static_cast<size_t>(std::min(20000.0, 0.5 * fs) / bin); ++k)
     {
         const double p = f[2 * k] * f[2 * k] + f[2 * k + 1] * f[2 * k + 1];
         const double h = static_cast<double>(k) * bin / f0;
-        if (std::abs(h - std::round(h)) * f0 <= guard) top = std::max(top, p);
-        else worst = std::max(worst, p);
+        if (std::abs(h - std::round(h)) * f0 <= guard)
+        {
+            top = std::max(top, p);
+        }
+        else
+        {
+            worst = std::max(worst, p);
+            all += p;
+        }
     }
+    if (totalDb != nullptr) *totalDb = 10.0 * std::log10((all + 1e-300) / (top + 1e-300));
     return 10.0 * std::log10((worst + 1e-300) / (top + 1e-300));
 }
 
@@ -2532,6 +2543,44 @@ DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
     EXPECT_LT(worst, -158.0);
 }
 
+// The sum of harmonics is taken in double precision whatever the sample
+// type, so a float sample of it carries the rounding of its own conversion
+// and nothing else. Taken in float, the rounding of the phasor that every
+// step multiplies by left a noise that grew with the number of terms: all
+// that is not a harmonic, added up, lay 5 to 8 dB above what the correction
+// table leaves at the same pitch.
+DSPARK_TEST(Oscillator_steady_float_notes_carry_only_their_own_rounding)
+{
+    using Osc = Oscillator<float>;
+    using WF = Osc::Waveform;
+    const auto noiseOf = [](WF wave, float width, double hz, double fs) {
+        const double f0 = binPitch(hz, fs);
+        Osc osc;
+        osc.prepare(fs);
+        osc.setWaveform(wave);
+        osc.setPulseWidth(width);
+        osc.setFrequency(static_cast<float>(f0));
+        osc.reset();
+        double total = 0.0;
+        (void) inharmonicFloorDb([&] { return static_cast<double>(osc.getNextSample()); }, f0, fs, 0.0, true, &total);
+        return total;
+    };
+    double saw = -400.0, square = -400.0, pulse = -400.0, triangle = -400.0;
+    for (const double fs : { 44100.0, 48000.0 })
+    {
+        const double hz = 1760.0 * fs / 48000.0;
+        saw = std::max(saw, noiseOf(WF::Saw, 0.5f, hz, fs));
+        square = std::max(square, noiseOf(WF::Square, 0.5f, hz, fs));
+        pulse = std::max(pulse, noiseOf(WF::Square, 0.1f, hz, fs));
+        triangle = std::max(triangle, noiseOf(WF::Triangle, 0.5f, hz, fs));
+    }
+    std::cout << "  float steady notes, all that is not a harmonic: saw " << saw << " square " << square << " pulse "
+              << pulse << " triangle " << triangle << " dB\n";
+    EXPECT_LT(saw, -137.0);
+    EXPECT_LT(square, -140.0);
+    EXPECT_LT(pulse, -130.5);
+}
+
 // The taps of the residual at a sub-sample position add up to the area
 // between the band-limited step and the ideal one, which moves by exactly
 // the position: a constant plus it. The kernel as designed misses that by up
@@ -2558,8 +2607,9 @@ DSPARK_TEST(MinBlepTable_corrections_add_up_to_their_total_when_asked)
         asDesigned = std::max(asDesigned, std::abs(totalAt(position, false) - (plain + position)));
     }
     std::cout << "  worst error of a correction's total: " << worst << " (as designed " << asDesigned << ")\n";
-    // What is left: each correction takes the addition of its nearest row.
-    EXPECT_LT(worst, 5e-9);
+    // What is left: each correction takes the addition of its nearest row,
+    // and the totals as designed move by up to this much within a row.
+    EXPECT_LT(worst, 1e-8);
     // And the kernel as designed is what it was: nothing added to it.
     EXPECT_GT(asDesigned, 5e-8);
 }
@@ -2681,9 +2731,9 @@ DSPARK_TEST(Oscillator_float_waveforms_keep_their_floor_at_low_pitch)
     const double saw = std::max(floorOf(WF::Saw, 109.9, 48000.0), floorOf(WF::Saw, 440.2, 48000.0));
     const double square = std::max(floorOf(WF::Square, 109.9, 48000.0), floorOf(WF::Square, 440.2, 48000.0));
     std::cout << "  float floors at low pitch: triangle " << triangle << " saw " << saw << " square " << square << " dB\n";
-    EXPECT_LT(triangle, -150.0);
-    EXPECT_LT(saw, -150.0);
-    EXPECT_LT(square, -150.0);
+    EXPECT_LT(triangle, -166.0);
+    EXPECT_LT(saw, -167.0);
+    EXPECT_LT(square, -168.0);
 }
 
 // The kernels that write a stretch of samples over the correction store step

@@ -149,17 +149,17 @@ namespace detail {
 /// harmonicGroupKernel() in detail/HarmonicKernels.inl), on the kernel set
 /// in use.
 template <typename T>
-inline void harmonicGroup(T* out, T zr, T zi, const T* laneCos, const T* laneSin, const T* coefRe, const T* coefIm,
-                          int count, bool odd) noexcept
+inline void harmonicGroup(T* out, double zr, double zi, const double* laneCos, const double* laneSin,
+                          const double* negCos, const double* negSin, int count, bool odd) noexcept
 {
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::isRuntimeDispatchActive())
     {
-        simd::avx2::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count, odd);
+        simd::avx2::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, negCos, negSin, count, odd);
         return;
     }
 #endif
-    simd::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, coefRe, coefIm, count, odd);
+    simd::harmonicGroupKernel(out, zr, zi, laneCos, laneSin, negCos, negSin, count, odd);
 }
 
 } // namespace detail
@@ -1471,6 +1471,7 @@ private:
     /// pays for going back and forth.
     static constexpr Phase kHarmonicSettle = 4096.0;
     static constexpr int kHarmonicGroup = simd::kHarmonicGroup;
+    static constexpr int kHarmonicCopies = simd::kHarmonicCopies;
     static constexpr int kNeverSteady = 0x7fffffff;
 
     /** @brief Whether the waveform as set is worth writing as a sum of
@@ -1503,11 +1504,12 @@ private:
      */
     [[nodiscard]] int harmonicLimit() const noexcept
     {
-        // Saw, pulse, square of half width, triangle: with eight samples to
-        // a register, with fewer, and with no vector registers at all.
+        // Saw, pulse, square of half width, triangle: with four samples to
+        // a register (the sum is taken in double precision), with two, and
+        // with no vector registers at all.
         static constexpr int kLimits[3][4] = { { 14, 20, 13, kMaxHarmonics }, { 12, 15, 13, 13 }, { 6, 8, 6, 7 } };
         const int lanes = harmonicLanes();
-        const int* const limits = kLimits[lanes >= 8 ? 0 : lanes >= 2 ? 1 : 2];
+        const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? 1 : 2];
         switch (waveform_)
         {
             case Waveform::Saw:      return limits[0];
@@ -1522,9 +1524,9 @@ private:
     [[nodiscard]] static int harmonicLanes() noexcept
     {
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
-        if (simd::isRuntimeDispatchActive()) return simd::avx2::kVecWidth<T>;
+        if (simd::isRuntimeDispatchActive()) return simd::avx2::kVecWidth<double>;
 #endif
-        return simd::kVecWidth<T>;
+        return simd::kVecWidth<double>;
     }
 
     /** @brief Samples with a discontinuity to count before the waveform is
@@ -1585,10 +1587,12 @@ private:
      * nothing is heard at the change.
      *
      * The harmonics are summed kHarmonicGroup samples at a time on the
-     * vector kernels, as a polynomial of the fundamental's phasor; the
-     * triangle and the square of half width, which have no even harmonics,
-     * as one of its square, in half the steps. getNextSample() takes its
-     * samples from such a group, so both paths return the same values.
+     * vector kernels, in double precision whatever the sample type: their
+     * sines and their cosines with the recurrence of the multiples of an
+     * angle; the triangle and the square of half width, which have no even
+     * harmonics, in half the steps. No sample carries more than the
+     * rounding of its own type. getNextSample() takes its samples from
+     * such a group, so both paths return the same values.
      */
     DSPARK_NOINLINE void enterHarmonic() noexcept
     {
@@ -1627,9 +1631,16 @@ private:
                     dr = tr;
                 }
             }
+            // The term is the imaginary part of (dr + j di) e^(j k theta):
+            // di cos(k theta) + dr sin(k theta). Negated and repeated, as
+            // the kernel reads them.
             const double scale = (2.0 / pi<double>) / static_cast<double>(k);
-            harmCoef_[static_cast<size_t>(count - n)] = static_cast<T>(dr * scale);
-            harmCoef_[static_cast<size_t>(kMaxHarmonics + count - n)] = static_cast<T>(di * scale);
+            const auto at = static_cast<size_t>(kHarmonicCopies * (count - n));
+            for (size_t copy = 0; copy < static_cast<size_t>(kHarmonicCopies); ++copy)
+            {
+                harmCoef_[at + copy] = -(di * scale);
+                harmCoef_[static_cast<size_t>(kHarmonicCopies * kMaxHarmonics) + at + copy] = -(dr * scale);
+            }
         }
         harmCount_ = count;
         harmOdd_ = odd;
@@ -1644,8 +1655,8 @@ private:
         double lr = 1.0, li = 0.0;
         for (int j = 0; j < kHarmonicGroup; ++j)
         {
-            harmLanes_[static_cast<size_t>(j)] = static_cast<T>(lr);
-            harmLanes_[static_cast<size_t>(kHarmonicGroup + j)] = static_cast<T>(li);
+            harmLanes_[static_cast<size_t>(j)] = lr;
+            harmLanes_[static_cast<size_t>(kHarmonicGroup + j)] = li;
             const double next = lr * wr - li * wi;
             li = lr * wi + li * wr;
             lr = next;
@@ -1688,9 +1699,9 @@ private:
      *         the group after it. */
     void renderHarmonicGroup(T* dst) noexcept
     {
-        detail::harmonicGroup(dst, static_cast<T>(harmZr_), static_cast<T>(harmZi_), harmLanes_.data(),
-                              harmLanes_.data() + kHarmonicGroup, harmCoef_.data(), harmCoef_.data() + kMaxHarmonics,
-                              harmCount_, harmOdd_);
+        detail::harmonicGroup(dst, harmZr_, harmZi_, harmLanes_.data(), harmLanes_.data() + kHarmonicGroup,
+                              harmCoef_.data(), harmCoef_.data() + kHarmonicCopies * kMaxHarmonics, harmCount_,
+                              harmOdd_);
         const double zr = harmZr_ * harmTurnR_ - harmZi_ * harmTurnI_;
         harmZi_ = harmZr_ * harmTurnI_ + harmZi_ * harmTurnR_;
         harmZr_ = zr;
@@ -2215,8 +2226,10 @@ private:
     double   harmZr_ = 1.0, harmZi_ = 0.0;         ///< The fundamental's phasor at the next group's first sample.
     double   harmTurnR_ = 1.0, harmTurnI_ = 0.0;   ///< What it turns by from group to group.
     std::array<T, simd::kHarmonicGroup> harmBuf_{};        ///< The group getNextSample() reads from.
-    std::array<T, 2 * simd::kHarmonicGroup> harmLanes_{};  ///< Cosines, then sines, of a group's samples' turns.
-    std::array<T, 2 * kMaxHarmonics> harmCoef_{};          ///< Real, then imaginary, parts; highest term first.
+    std::array<double, 2 * simd::kHarmonicGroup> harmLanes_{};   ///< Cosines, then sines, of a group's samples' turns.
+    /// The cosines' coefficients, then the sines': negated, highest term
+    /// first, kHarmonicCopies of each (see harmonicGroupKernel()).
+    std::array<double, 2 * simd::kHarmonicCopies * kMaxHarmonics> harmCoef_{};
 
     // Hard sync (slave) and minBLEP correction state.
     static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;

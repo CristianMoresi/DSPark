@@ -736,7 +736,7 @@ private:
             if (corrEnd_ != 0)
             {
                 const int head = corrHead_;
-                const size_t span = std::min(n - i, static_cast<size_t>(std::min(corrEnd_, kCorrLen) - head));
+                const size_t span = std::min(n - i, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - head));
                 if (u + static_cast<std::uint64_t>(span) * du < limit) [[likely]]
                 {
                     // No discontinuity in these samples' intervals.
@@ -916,7 +916,7 @@ private:
         T* const store = corrBase();
 
         const int head = corrHead_;
-        const int reach = static_cast<int>(std::min<size_t>(room, static_cast<size_t>(kCorrLen - head)));
+        const int reach = static_cast<int>(std::min<size_t>(room, static_cast<size_t>(kCorrHeadEnd - head)));
         int m = std::min(reach, corrEnd_ - head);
         std::uint64_t at = u;
         int j = 0;
@@ -1926,7 +1926,7 @@ private:
     DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept
     {
         corrHead_ += count;
-        if (corrHead_ >= std::min(corrEnd_, kCorrLen)) [[unlikely]] settleCorrections();
+        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();
     }
 
     /**
@@ -2245,6 +2245,11 @@ private:
     /// Slots kept free beyond the store's last one: a correction is added
     /// in whole groups of 32 bytes counted from slot 0.
     static constexpr int kCorrMargin = MinBlepTable<T>::kStoreMargin;
+    /// Where the head stops and the store is brought back to its start.
+    /// While corrections are always pending that is a move of the pending
+    /// ones and a clearing of the slots read: three kernels' lengths apart
+    /// the move costs a third of what it costs every kernel's length.
+    static constexpr int kCorrHeadEnd = 3 * kCorrLen;
     /// Pending causal minBLEP corrections, linear from the head: the one
     /// for the sample j ahead is slot corrHead_ + j, j < kCorrLen, so a
     /// discontinuity adds its whole kernel as one contiguous run. The
@@ -2252,13 +2257,14 @@ private:
     /// zero; the slots behind the head keep what was read from them until
     /// the store is brought back to its start. With none pending both are
     /// 0, every slot is zero and nothing is read. The head stays below
-    /// kCorrLen (see settleCorrections()), and a correction may start one
-    /// stretch ahead of it, at slot kCorrLen at most. On a 32-byte boundary,
-    /// like the groups the kernels read and write it in. getNextSample() and
-    /// processBlock() keep the same slot for the same sample, and so the
-    /// same place of every correction in its groups: the taps a group
-    /// interpolates between fewer rows are the same ones on both paths.
-    alignas(32) std::array<T, 2 * kCorrLen + kCorrMargin> corr_{};
+    /// kCorrHeadEnd (see settleCorrections()), and a correction may start
+    /// one stretch ahead of it, at slot kCorrHeadEnd at most. On a 32-byte
+    /// boundary, like the groups the kernels read and write it in.
+    /// getNextSample() and processBlock() keep the same slot for the same
+    /// sample, and so the same place of every correction in its groups: the
+    /// taps a group moves along their row's slope alone are the same ones
+    /// on both paths.
+    alignas(32) std::array<T, kCorrHeadEnd + kCorrLen + kCorrMargin> corr_{};
 };
 
 } // namespace dspark

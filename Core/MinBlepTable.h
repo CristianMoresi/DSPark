@@ -143,10 +143,10 @@ inline constexpr int kBlepSpan = blep_narrow::kBlepSpan;
 /// One correction into the store, over the kBlepSpan slots from r (see
 /// blepAddTapered() in BlepKernels.inl).
 template <typename T>
-inline void addBlepTapered(const T* a, std::ptrdiff_t stride, const T* low, T jump, const T* w, int lineFirst,
-                           T* r) noexcept
+inline void addBlepTapered(const T* a, std::ptrdiff_t stride, const T* low, T jump, T weightA, T weightC, T weightX,
+                           int lineFirst, T* r) noexcept
 {
-    DSPARK_BLEP_CALL(blepAddTapered, a, stride, low, jump, w, lineFirst, r);
+    DSPARK_BLEP_CALL(blepAddTapered, a, stride, low, jump, weightA, weightC, weightX, lineFirst, r);
 }
 
 /// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
@@ -159,6 +159,19 @@ inline void sawOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, st
                              const std::uint64_t* steps, T off, int lead) noexcept
 {
     DSPARK_BLEP_CALL(blepSawOver, out, store, n, u0, du, steps, off, lead);
+}
+
+/// out[k] = (level(k) + store[k]) - off for k < n, the pulse across its
+/// discontinuities: the level is 1 while the phase, u0 + k * du in units of
+/// the grid and wrapped, is below `edgeUnits`, and -1 from there on. The
+/// rest as in sawOverBlepStore().
+template <typename T>
+inline void pulseOverBlepStore(T* out, const T* store, int n, std::uint64_t u0, std::uint64_t du,
+                               const std::uint64_t* steps, std::uint64_t edgeUnits, T off, int lead) noexcept
+{
+    // A phase in units is the mantissa of the double 2 + 2 * phase.
+    const std::uint64_t edge = edgeUnits | blep_narrow::kBlepTwoBits;
+    DSPARK_BLEP_CALL(blepPulseOver, out, store, n, u0, du, steps, edge, off, lead);
 }
 
 /// out[k] = (level + store[k]) - off for k < n: the pulse between two of
@@ -430,8 +443,8 @@ public:
     {
         const int lead = slot & (detail::kBlepGroup<T> - 1);
         detail::addBlepTapered(step.rows - lead, static_cast<std::ptrdiff_t>(kStride),
-                               step.low != nullptr ? step.low - lead : nullptr, step.jump, step.w, step.lineFirst,
-                               store + (slot - lead));
+                               step.low != nullptr ? step.low - lead : nullptr, step.jump, step.w[0], step.w[1],
+                               step.w[2], step.lineFirst, store + (slot - lead));
     }
 
     /**

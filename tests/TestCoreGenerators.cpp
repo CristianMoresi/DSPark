@@ -2069,10 +2069,13 @@ double binPitch(double hz, double fs)
 /** Worst inharmonic component below min(20 kHz, fs/2) relative to the
  *  strongest harmonic, in dB, after a 4096-sample warm-up. */
 template <typename Gen>
-double inharmonicFloorDb(Gen&& gen, double f0, double fs, double guardHz = 0.0)
+double inharmonicFloorDb(Gen&& gen, double f0, double fs, double guardHz = 0.0, bool periodicWindow = false)
 {
+    // The symmetric window leaves the harmonics' own skirts some 165 dB
+    // under them; the periodic one, on a pitch that is a whole number of
+    // bins, leaves nothing.
     std::vector<double> win(kFloorFft), t(kFloorFft), f(kFloorFft + 2);
-    WindowFunctions<double>::blackmanHarris(win.data(), static_cast<int>(kFloorFft), false);
+    WindowFunctions<double>::blackmanHarris(win.data(), static_cast<int>(kFloorFft), periodicWindow);
     for (int i = 0; i < 4096; ++i) (void)gen();
     for (size_t i = 0; i < kFloorFft; ++i) t[i] = static_cast<double>(gen()) * win[i];
     FFTReal<double> fft(kFloorFft);
@@ -2566,12 +2569,21 @@ DSPARK_TEST(MinBlepTable_rows_add_up_to_their_total)
 // totals it is 11 to 24 dB lower.
 DSPARK_TEST(Oscillator_triangle_has_no_component_at_the_rate_of_its_edge_positions)
 {
-    using WF = Oscillator<double>::Waveform;
+    using Osc = Oscillator<double>;
     double worst = -400.0;
     for (const double hz : { 233.08, 330.0, 404.4, 440.2, 587.33 })
         for (const double fs : { 44100.0, 48000.0 })
-            worst = std::max(worst, oscillatorFloorDb(WF::Triangle, hz, fs));
-    std::cout << "  worst triangle floor " << worst << " dB\n";
+        {
+            const double f0 = binPitch(hz, fs);
+            Osc osc;
+            osc.prepare(fs);
+            osc.setWaveform(Osc::Waveform::Triangle);
+            osc.setFrequency(f0);
+            osc.reset();
+            const double floor = inharmonicFloorDb([&] { return osc.getNextSample(); }, f0, fs, 0.0, true);
+            std::cout << "  triangle " << hz << " Hz at " << fs << ": " << floor << " dB\n";
+            worst = std::max(worst, floor);
+        }
     EXPECT_LT(worst, -176.0);
 }
 

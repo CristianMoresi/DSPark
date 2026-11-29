@@ -40,6 +40,11 @@
  * - processBlock() writes the stretches between discontinuities in closed
  *   form with vector kernels and returns what getNextSample() returns, bit
  *   for bit.
+ * - A table-minBLEP note that holds its pitch and width, with few enough
+ *   harmonics below the end of the correction kernel's transition band, is
+ *   written as the sum of them: the samples the corrections give, to their
+ *   stopband, for less than they cost at those pitches and with no aliasing
+ *   left. It goes back to the corrections at the first change.
  * - Pitch can change every sample: setFrequency() is cheap for every
  *   waveform (the triangle's normalization follows its increment by a
  *   first-order update, re-solved exactly beyond 0.1% of change).
@@ -505,11 +510,14 @@ public:
      * can be mixed freely. Between two discontinuities the waveform is a
      * closed form of the phase: those stretches are written by vector
      * kernels (the ramp, the pending minBLEP corrections and the pulse
-     * level, several samples at a time), and only the sample whose interval
-     * holds a discontinuity goes through the per-sample path. Hard sync, the
-     * sine and pitches whose stretches are a few samples long (above a
-     * sixteenth of the sample rate, an eighth for the saw) are rendered
-     * sample by sample: there the closed form saves nothing.
+     * level, several samples at a time). With the table minBLEP a stretch
+     * that holds several discontinuities has their corrections worked out
+     * and added first and its samples written across them, and a note that
+     * has held its pitch and width is written as the sum of its harmonics
+     * where that costs less (see enterHarmonic()). Hard sync and the sine
+     * are rendered sample by sample, and so are PolyBLEP pitches whose
+     * stretches are a few samples long (above a sixteenth of the sample
+     * rate, an eighth for the saw): there the closed form saves nothing.
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -682,6 +690,9 @@ private:
     /// Discontinuities renderOverStore() takes in one stretch, and the
     /// corrections it works out before it adds them.
     static constexpr int kQueueLen = 16;
+    /// Samples to a run between a pulse's discontinuities from which it is
+    /// written as a level, run by run (see renderOverStore()).
+    static constexpr int kLevelRun = 32;
 
     /**
      * @brief processBlock() for the table-minBLEP Saw, Square and Triangle.
@@ -879,6 +890,10 @@ private:
         const Phase perCycle = samplesPerCycle();   // brings laneSteps_ up to date too
         const Phase perUnit = perCycle * (1.0 / kGridUnits);
         const std::uint64_t u = phaseUnits;
+        const bool saw = waveform_ == Waveform::Saw;
+        // Nothing to count towards a steady waveform while this pitch and
+        // width cannot be one (see steadyAfterCrossing()).
+        const bool counted = !(phaseInc_ == steadyInc_ && pulseWidth_ == steadyWidth_ && steadyNeed_ == kNeverSteady);
         // The phase a discontinuity is next met at: the wrap for the saw,
         // the falling edge and then the wrap for the pulse.
         const auto limitFrom = [edgeUnits](std::uint64_t at) noexcept {
@@ -942,7 +957,20 @@ private:
             const int slot = head + j;
             T jumps[3] = {};
             Phase fracs[3] = {};
-            const int found = crossings(phaseOf(next - du), phaseOf(next), perCycle, jumps, fracs);
+            int found = 1;
+            if (saw)
+            {
+                // One fall, at the wrap: the time from it to the next sample
+                // is the phase past the cycle over the increment, here from
+                // the units (the same double as crossings() works out: the
+                // grid's scale is a power of two).
+                jumps[0] = T(-2);
+                fracs[0] = static_cast<Phase>(static_cast<std::int64_t>(next - kCycleUnits)) * perUnit;
+            }
+            else
+            {
+                found = crossings(phaseOf(next - du), phaseOf(next), perCycle, jumps, fracs);
+            }
             for (int c = 0; c < found; ++c)
             {
                 if (!(fracs[c] < 1.0)) [[unlikely]]
@@ -967,7 +995,7 @@ private:
             // The stretch ends here when the waveform is steady from the
             // next sample on, and when there is no room left for the next
             // interval's corrections (it holds up to three).
-            steady = steadyAfterCrossing();
+            if (counted) steady = steadyAfterCrossing();
             if (steady || queued > kQueueLen - 3 || cuts == kQueueLen)
             {
                 m = j;
@@ -980,28 +1008,6 @@ private:
         // Corrections just added are read back in the store's own groups.
         const T* const slots = store + head;
         const bool added = cuts != 0;
-        // The pulse: a level from one discontinuity to the next. Where each
-        // run ends, and its level.
-        int ends[kQueueLen + 1];
-        T levels[kQueueLen + 1];
-        int runs = 0;
-        if (waveform_ == Waveform::Square)
-        {
-            std::uint64_t from = u;
-            int begun = 0;
-            for (int c = 0; c <= cuts; ++c)
-            {
-                const int to = (c < cuts) ? cut[c] : m;
-                if (to > begun)
-                {
-                    ends[runs] = to;
-                    levels[runs] = from < edgeUnits ? T(1) : T(-1);
-                    ++runs;
-                    begun = to;
-                }
-                if (c < cuts) from = cutUnits[c];
-            }
-        }
         switch (waveform_)
         {
             case Waveform::Saw:
@@ -1010,12 +1016,28 @@ private:
                 break;
             case Waveform::Square:
             {
-                int from = 0;
-                for (int r = 0; r < runs; ++r)
+                // Short runs between discontinuities: one pass, the level of
+                // every sample from its phase. Long ones: a level from one
+                // discontinuity to the next, which costs less per sample and
+                // more per run.
+                if (m < kLevelRun * (cuts + 1))
                 {
-                    detail::levelOverBlepStore(out + from, slots + from, ends[r] - from, levels[r], pulseDc_,
-                                               added ? (head + from) & (kGroup - 1) : 0);
-                    from = ends[r];
+                    detail::pulseOverBlepStore(out, slots, m, u, du, laneSteps_.data(), edgeUnits, pulseDc_,
+                                               added ? head & (kGroup - 1) : 0);
+                    break;
+                }
+                std::uint64_t from = u;
+                int begun = 0;
+                for (int c = 0; c <= cuts; ++c)
+                {
+                    const int to = (c < cuts) ? cut[c] : m;
+                    if (to > begun)
+                    {
+                        detail::levelOverBlepStore(out + begun, slots + begun, to - begun, from < edgeUnits ? T(1) : T(-1),
+                                                   pulseDc_, added ? (head + begun) & (kGroup - 1) : 0);
+                        begun = to;
+                    }
+                    if (c < cuts) from = cutUnits[c];
                 }
                 break;
             }
@@ -1542,15 +1564,17 @@ private:
      * held its pitch and width is exactly a sum of harmonics: the ideal
      * waveform's, each times the filter's response at its frequency, up to
      * the end of the filter's transition band (the triangle's times its
-     * integrator's response too). With a dozen of them or fewer the sum
-     * costs less than the corrections it replaces, which come every few
-     * samples at those pitches, and it has no aliasing at all where the
+     * integrator's response too). With few enough of them (harmonicLimit())
+     * the sum costs less than the corrections it replaces, which come every
+     * few samples at those pitches, and it has no aliasing at all where the
      * table leaves its stopband's. The two agree to that stopband, so
      * nothing is heard at the change.
      *
      * The harmonics are summed kHarmonicGroup samples at a time on the
-     * vector kernels; getNextSample() takes its samples from such a group,
-     * so both paths return the same values.
+     * vector kernels, as a polynomial of the fundamental's phasor; the
+     * triangle and the square of half width, which have no even harmonics,
+     * as one of its square, in half the steps. getNextSample() takes its
+     * samples from such a group, so both paths return the same values.
      */
     DSPARK_NOINLINE void enterHarmonic() noexcept
     {

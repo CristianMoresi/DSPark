@@ -51,26 +51,33 @@ void harmonicGroupKernel(T* out, T zr, T zi, const T* laneCos, const T* laneSin,
     constexpr int kWidth = kVecWidth<T>;
     using L = Vec<T, kWidth>;
     using V = typename L::V;
-    // The phasor of every sample of the group, and what the sum is a
-    // polynomial of: the phasor, or its square.
+    // The phasor of every sample of the group.
     alignas(64) T zc[kHarmonicGroup];
     alignas(64) T zs[kHarmonicGroup];
-    alignas(64) T wc[kHarmonicGroup];
-    alignas(64) T ws[kHarmonicGroup];
     const V vr = L::set1(zr), vi = L::set1(zi);
     for (int j = 0; j < kHarmonicGroup; j += kWidth)
     {
         const V lc = L::load(laneCos + j), ls = L::load(laneSin + j);
-        const V c = L::mulSub(vr, lc, vi, ls);
-        const V s = L::mulAdd(vr, ls, vi, lc);
-        const V cross = L::mul(c, s);
-        L::store(zc + j, c);
-        L::store(zs + j, s);
-        L::store(wc + j, L::mulSub(c, c, s, s));
-        L::store(ws + j, L::add(cross, cross));
+        L::store(zc + j, L::mulSub(vr, lc, vi, ls));
+        L::store(zs + j, L::mulAdd(vr, ls, vi, lc));
     }
-    const T* const pc = odd ? wc : zc;
-    const T* const ps = odd ? ws : zs;
+    // What the sum is a polynomial of: the phasor, or its square.
+    alignas(64) T wc[kHarmonicGroup];
+    alignas(64) T ws[kHarmonicGroup];
+    const T* pc = zc;
+    const T* ps = zs;
+    if (odd)
+    {
+        for (int j = 0; j < kHarmonicGroup; j += kWidth)
+        {
+            const V c = L::load(zc + j), s = L::load(zs + j);
+            const V cross = L::mul(c, s);
+            L::store(wc + j, L::mulSub(c, c, s, s));
+            L::store(ws + j, L::add(cross, cross));
+        }
+        pc = wc;
+        ps = ws;
+    }
     for (int j = 0; j < kHarmonicGroup; j += 4 * kWidth)
     {
         const T* const c = pc + j;

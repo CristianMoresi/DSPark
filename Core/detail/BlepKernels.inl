@@ -22,20 +22,20 @@
 // recursion reaches. This file includes nothing.
 
 /// The slots of a correction's groups: those whose taps also take the low
-/// parts of their rows where the table keeps them (below kBlepLowEnd), those
+/// part of their row where the table keeps it (below kBlepLowEnd), those
 /// interpolated between three rows (below kBlepQuadEnd) and between two (the
 /// rest), and the slots one correction is added over (kBlepSpan): the
 /// kernel's taps and a group more, whatever slot of its group the correction
 /// starts at. Multiples of a group's slots. See MinBlepTable.
 inline constexpr int kBlepLowEnd = 16;
-inline constexpr int kBlepQuadEnd = 96;
+inline constexpr int kBlepQuadEnd = 80;
 inline constexpr int kBlepSpan = 136;
 
 /**
  * The lane operations of the correction kernel for rows and a store of S:
- * kWidth lanes to a register. madd(w, x, s) is s + w * x, fused where the
- * copy has a fused multiply-add. The pulse's level over the store uses them
- * too.
+ * kWidth lanes to a register. madd(w, x, s) is s + w * x and nmadd(w, x, s)
+ * is s - w * x, fused where the copy has a fused multiply-add. The pulse's
+ * level over the store uses them too.
  */
 template <typename S> struct BlepRow;
 
@@ -53,8 +53,10 @@ struct BlepRow<float>
     static V sub(V a, V b) noexcept { return _mm256_sub_ps(a, b); }
 #if defined(DSPARK_BLEP_FMA)
     static V madd(V w, V x, V s) noexcept { return _mm256_fmadd_ps(w, x, s); }
+    static V nmadd(V w, V x, V s) noexcept { return _mm256_fnmadd_ps(w, x, s); }
 #else
     static V madd(V w, V x, V s) noexcept { return _mm256_add_ps(s, _mm256_mul_ps(w, x)); }
+    static V nmadd(V w, V x, V s) noexcept { return _mm256_sub_ps(s, _mm256_mul_ps(w, x)); }
 #endif
 };
 
@@ -71,8 +73,10 @@ struct BlepRow<double>
     static V sub(V a, V b) noexcept { return _mm256_sub_pd(a, b); }
 #if defined(DSPARK_BLEP_FMA)
     static V madd(V w, V x, V s) noexcept { return _mm256_fmadd_pd(w, x, s); }
+    static V nmadd(V w, V x, V s) noexcept { return _mm256_fnmadd_pd(w, x, s); }
 #else
     static V madd(V w, V x, V s) noexcept { return _mm256_add_pd(s, _mm256_mul_pd(w, x)); }
+    static V nmadd(V w, V x, V s) noexcept { return _mm256_sub_pd(s, _mm256_mul_pd(w, x)); }
 #endif
 };
 #elif defined(DSPARK_BLEP_SSE2)
@@ -88,6 +92,7 @@ struct BlepRow<float>
     static V add(V a, V b) noexcept { return _mm_add_ps(a, b); }
     static V sub(V a, V b) noexcept { return _mm_sub_ps(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_ps(s, _mm_mul_ps(w, x)); }
+    static V nmadd(V w, V x, V s) noexcept { return _mm_sub_ps(s, _mm_mul_ps(w, x)); }
 };
 
 template <>
@@ -102,6 +107,7 @@ struct BlepRow<double>
     static V add(V a, V b) noexcept { return _mm_add_pd(a, b); }
     static V sub(V a, V b) noexcept { return _mm_sub_pd(a, b); }
     static V madd(V w, V x, V s) noexcept { return _mm_add_pd(s, _mm_mul_pd(w, x)); }
+    static V nmadd(V w, V x, V s) noexcept { return _mm_sub_pd(s, _mm_mul_pd(w, x)); }
 };
 #elif defined(DSPARK_BLEP_NEON)
 template <>
@@ -116,6 +122,7 @@ struct BlepRow<float>
     static V add(V a, V b) noexcept { return vaddq_f32(a, b); }
     static V sub(V a, V b) noexcept { return vsubq_f32(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f32(s, w, x); }
+    static V nmadd(V w, V x, V s) noexcept { return vfmsq_f32(s, w, x); }
 };
 
 template <>
@@ -130,6 +137,7 @@ struct BlepRow<double>
     static V add(V a, V b) noexcept { return vaddq_f64(a, b); }
     static V sub(V a, V b) noexcept { return vsubq_f64(a, b); }
     static V madd(V w, V x, V s) noexcept { return vfmaq_f64(s, w, x); }
+    static V nmadd(V w, V x, V s) noexcept { return vfmsq_f64(s, w, x); }
 };
 #else
 template <typename S>
@@ -150,44 +158,49 @@ struct BlepRow
         s += w * x;
         return s;
     }
+    static V nmadd(V w, V x, V s) noexcept
+    {
+        s -= w * x;
+        return s;
+    }
 };
 #endif
 
 /// One register of a correction's taps between three rows, added to the
-/// store: r += w0 a + w2 c + w1 b, the nearest row's product last.
+/// store. The nearest row's taps, b, go in with the whole amplitude, and
+/// what the parabola through the three takes from them comes off:
+/// r = (r + jump * b) - (wa * (b - a) + wc * (b - c)).
 template <typename S>
-inline void blepQuadTaps(const S* a, const S* b, const S* c, S* r, typename BlepRow<S>::V w0, typename BlepRow<S>::V w1,
-                         typename BlepRow<S>::V w2) noexcept
+inline void blepQuadTaps(const S* a, const S* b, const S* c, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V wa,
+                         typename BlepRow<S>::V wc) noexcept
 {
     using L = BlepRow<S>;
-    typename L::V s = L::mul(w0, L::load(a));
-    s = L::madd(w2, L::load(c), s);
-    s = L::madd(w1, L::load(b), s);
-    L::store(r, L::add(L::load(r), s));
+    const typename L::V mid = L::load(b);
+    const typename L::V part = L::madd(wc, L::sub(mid, L::load(c)), L::mul(wa, L::sub(mid, L::load(a))));
+    L::store(r, L::sub(L::madd(jump, mid, L::load(r)), part));
 }
 
-/// The same with the low parts of the three rows (la, lb, lc) taken first.
+/// The same where the table keeps the low part of the nearest row (lb): it
+/// goes in with the small terms, before the two sums that round.
 template <typename S>
-inline void blepQuadTapsLow(const S* a, const S* b, const S* c, const S* la, const S* lb, const S* lc, S* r,
-                            typename BlepRow<S>::V w0, typename BlepRow<S>::V w1, typename BlepRow<S>::V w2) noexcept
+inline void blepQuadTapsLow(const S* a, const S* b, const S* c, const S* lb, S* r, typename BlepRow<S>::V jump,
+                            typename BlepRow<S>::V wa, typename BlepRow<S>::V wc) noexcept
 {
     using L = BlepRow<S>;
-    typename L::V s = L::mul(w0, L::load(la));
-    s = L::madd(w2, L::load(lc), s);
-    s = L::madd(w1, L::load(lb), s);
-    s = L::madd(w0, L::load(a), s);
-    s = L::madd(w2, L::load(c), s);
-    s = L::madd(w1, L::load(b), s);
-    L::store(r, L::add(L::load(r), s));
+    const typename L::V mid = L::load(b);
+    typename L::V part = L::madd(wc, L::sub(mid, L::load(c)), L::mul(wa, L::sub(mid, L::load(a))));
+    part = L::nmadd(jump, L::load(lb), part);
+    L::store(r, L::sub(L::madd(jump, mid, L::load(r)), part));
 }
 
-/// One register of a correction's taps between two rows: r += w4 q + w3 p.
+/// One register of a correction's taps between two rows:
+/// r = (r + jump * p) - wx * (p - q).
 template <typename S>
-inline void blepLineTaps(const S* p, const S* q, S* r, typename BlepRow<S>::V w3, typename BlepRow<S>::V w4) noexcept
+inline void blepLineTaps(const S* p, const S* q, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V wx) noexcept
 {
     using L = BlepRow<S>;
-    const typename L::V s = L::madd(w3, L::load(p), L::mul(w4, L::load(q)));
-    L::store(r, L::add(L::load(r), s));
+    const typename L::V first = L::load(p);
+    L::store(r, L::nmadd(wx, L::sub(first, L::load(q)), L::madd(jump, first, L::load(r))));
 }
 
 /**
@@ -200,50 +213,49 @@ inline void blepLineTaps(const S* p, const S* q, S* r, typename BlepRow<S>::V w3
  * first slot of the first group takes: the correction's first tap, or the
  * zeros kept before it when it starts inside a group (the zeros after its
  * last tap fill the span). Below kBlepQuadEnd a tap is the parabola through
- * the three, with the weights w[0 .. 2]; from there on the line between the
- * two rows from row lineFirst on, with w[3] and w[4]. Where the table keeps
- * the low parts of its rows (`low` not null: three rows `lowStride` apart,
- * offset like a) the taps below kBlepLowEnd take them too, before the rows
- * themselves.
+ * the three: the nearest row's tap times `jump`, less the differences to
+ * the other two with the weights w[0] and w[1]. From there on it is the
+ * line between the two rows from row lineFirst on: the first one's tap
+ * times `jump`, less its difference to the second with the weight w[2].
+ * Where the table keeps the low part of its rows (`low` not null: the
+ * nearest row's, offset like a) the taps below kBlepLowEnd take it too.
  *
- * The weights of each set add up to the discontinuity's amplitude exactly
- * (see MinBlepTable): a correction then has that amplitude whatever its
- * sub-sample position rounds to.
+ * Written from differences, a correction has the amplitude of its
+ * discontinuity exactly: the row itself is scaled by the jump and by
+ * nothing rounded, and what is rounded is the small part. And the weights
+ * are ready a product after the position is known, which is what a sample
+ * read straight after the discontinuity waits for.
  */
 template <typename S>
-inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* low, std::ptrdiff_t lowStride, const S* w,
-                           int lineFirst, S* r) noexcept
+inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* low, S jump, const S* w, int lineFirst,
+                           S* r) noexcept
 {
     using L = BlepRow<S>;
     using V = typename L::V;
     constexpr int kWidth = L::kWidth;
     const S* const b = a + stride;
     const S* const c = b + stride;
-    const V w0 = L::set1(w[0]), w1 = L::set1(w[1]), w2 = L::set1(w[2]);
+    const V scale = L::set1(jump), wa = L::set1(w[0]), wc = L::set1(w[1]);
     int k = 0;
     if (low != nullptr)
-    {
-        const S* const lb = low + lowStride;
-        const S* const lc = lb + lowStride;
         for (; k < kBlepLowEnd; k += kWidth)
-            blepQuadTapsLow<S>(a + k, b + k, c + k, low + k, lb + k, lc + k, r + k, w0, w1, w2);
-    }
+            blepQuadTapsLow<S>(a + k, b + k, c + k, low + k, r + k, scale, wa, wc);
     // Two registers to a turn.
     for (; k < kBlepQuadEnd; k += 2 * kWidth)
     {
-        blepQuadTaps<S>(a + k, b + k, c + k, r + k, w0, w1, w2);
-        blepQuadTaps<S>(a + k + kWidth, b + k + kWidth, c + k + kWidth, r + k + kWidth, w0, w1, w2);
+        blepQuadTaps<S>(a + k, b + k, c + k, r + k, scale, wa, wc);
+        blepQuadTaps<S>(a + k + kWidth, b + k + kWidth, c + k + kWidth, r + k + kWidth, scale, wa, wc);
     }
     const S* const p = a + lineFirst * stride;
     const S* const q = p + stride;
-    const V w3 = L::set1(w[3]), w4 = L::set1(w[4]);
+    const V wx = L::set1(w[2]);
     for (; k + 2 * kWidth <= kBlepSpan; k += 2 * kWidth)
     {
-        blepLineTaps<S>(p + k, q + k, r + k, w3, w4);
-        blepLineTaps<S>(p + k + kWidth, q + k + kWidth, r + k + kWidth, w3, w4);
+        blepLineTaps<S>(p + k, q + k, r + k, scale, wx);
+        blepLineTaps<S>(p + k + kWidth, q + k + kWidth, r + k + kWidth, scale, wx);
     }
     for (; k < kBlepSpan; k += kWidth)
-        blepLineTaps<S>(p + k, q + k, r + k, w3, w4);
+        blepLineTaps<S>(p + k, q + k, r + k, scale, wx);
 }
 
 /// The store brought back to its start: r[k] = r[k + shift] for k < live,

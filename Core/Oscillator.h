@@ -693,10 +693,13 @@ private:
      * no discontinuity before they or the block end, the same closed form
      * plus each sample's slot of the store. Otherwise the stretch finds its
      * discontinuities and adds their corrections first (renderOverStore()).
-     * The triangle is the exception to the last: its samples come out of an
+     * That pays where a stretch holds several discontinuities. Where it
+     * holds one, the samples before it are read over the store and the
+     * sample whose interval holds it is the per-sample path's, corrections
+     * and all: the least there is to do around a single discontinuity. The
+     * triangle always goes that way, because its samples come out of an
      * integrator one after the other, which takes longer than anything a
-     * discontinuity needs, so the sample whose interval holds one is the
-     * per-sample path's and the least is done around it.
+     * discontinuity needs.
      *
      * The phase is carried through the block as an integer, in units of the
      * phase grid: the same values as the doubles of the per-sample path,
@@ -733,13 +736,21 @@ private:
                     advanceCorrections(static_cast<int>(span));
                     continue;
                 }
+                // What is read here was written by this block or it was not.
+                const int lead = written ? head & (kGroup - 1) : 0;
                 written = true;
-                if (waveform_ == Waveform::Triangle)
+                // The samples before the discontinuity, the phase after its
+                // sample, and whether the stretch holds another one.
+                const size_t before = quietUnits(u, du, samplesPerCycle() * (1.0 / kGridUnits), limit, span);
+                const std::uint64_t reached = u + static_cast<std::uint64_t>(before + 1) * du;
+                const std::uint64_t past = (reached >= kCycleUnits) ? reached - kCycleUnits : reached;
+                const std::uint64_t pastLimit = (past < edgeUnits) ? edgeUnits : kCycleUnits;
+                const bool single = past + static_cast<std::uint64_t>(span - before - 1) * du < pastLimit;
+                if (single || waveform_ == Waveform::Triangle)
                 {
-                    const size_t before = quietUnits(u, du, samplesPerCycle() * (1.0 / kGridUnits), limit, span);
                     if (before != 0)
                     {
-                        writeOverStore(out + i, corrBase() + head, static_cast<int>(before), u, du, u < edgeUnits, 0);
+                        writeOverStore(out + i, corrBase() + head, static_cast<int>(before), u, du, u < edgeUnits, lead);
                         u += static_cast<std::uint64_t>(before) * du;
                         i += before;
                         advanceCorrections(static_cast<int>(before));
@@ -1458,7 +1469,7 @@ private:
     {
         // Saw, pulse, square of half width, triangle: with eight samples to
         // a register, with fewer, and with no vector registers at all.
-        static constexpr int kLimits[3][4] = { { 14, 20, 13, kMaxHarmonics }, { 12, 18, 13, 16 }, { 6, 9, 6, 8 } };
+        static constexpr int kLimits[3][4] = { { 14, 20, 13, kMaxHarmonics }, { 12, 15, 13, 13 }, { 6, 8, 6, 7 } };
         const int lanes = harmonicLanes();
         const int* const limits = kLimits[lanes >= 8 ? 0 : lanes >= 2 ? 1 : 2];
         switch (waveform_)

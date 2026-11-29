@@ -2529,6 +2529,52 @@ DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
     EXPECT_LT(worst, -158.0);
 }
 
+// The taps of the residual at a sub-sample position add up to the area
+// between the band-limited step and the ideal one, which moves by exactly
+// the position: a constant plus it. The kernel as designed misses that by up
+// to 1.3e-7, differently at every position, and the table's rows are brought
+// to their totals when it is built (MinBlepTable, class description). At the
+// rows' own positions and half way between them, where the totals are
+// interpolated.
+DSPARK_TEST(MinBlepTable_rows_add_up_to_their_total)
+{
+    using Tab = MinBlepTable<double>;
+    const auto& tab = Tab::instance();
+    const auto totalAt = [&](double position) {
+        double sum = 0.0;
+        for (int j = 0; j < Tab::kTaps; ++j) sum += tab.residual(static_cast<double>(j) + position);
+        return sum;
+    };
+    const double first = totalAt(0.0);
+    double worst = 0.0;
+    for (int half = 1; half < 2 * Tab::kPhases; ++half)
+    {
+        const double position = 0.5 * half / Tab::kPhases;
+        worst = std::max(worst, std::abs(totalAt(position) - (first + position)));
+    }
+    std::cout << "  worst error of a correction's total: " << worst << "\n";
+    // What is left is the line between two rows over the kernel's last 48
+    // taps, 2e-9 at most.
+    EXPECT_LT(worst, 5e-9);
+}
+
+// A waveform that integrates its discontinuities turns what their corrections'
+// totals are off by into a component at the rate the sub-sample positions
+// cycle at, a few Hz to a few hundred below the fundamental: the triangle's
+// worst inharmonic component at pitches whose periods are a few hundredths
+// of a sample off a whole number, and at others. With the rows at their
+// totals it is 11 to 24 dB lower.
+DSPARK_TEST(Oscillator_triangle_has_no_component_at_the_rate_of_its_edge_positions)
+{
+    using WF = Oscillator<double>::Waveform;
+    double worst = -400.0;
+    for (const double hz : { 233.08, 330.0, 404.4, 440.2, 587.33 })
+        for (const double fs : { 44100.0, 48000.0 })
+            worst = std::max(worst, oscillatorFloorDb(WF::Triangle, hz, fs));
+    std::cout << "  worst triangle floor " << worst << " dB\n";
+    EXPECT_LT(worst, -176.0);
+}
+
 // MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted
 // from the store's slot 0, as many for every correction: whatever slot it
 // starts at, the kTaps slots must receive jump * residual(j + frac) and the

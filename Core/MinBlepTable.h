@@ -43,6 +43,17 @@
   #endif
 #endif
 
+// Marks a double as rounded where it stands (an empty statement on its
+// register), so that a sum and the difference that undoes it are both carried
+// out whatever the arithmetic mode: MinBlepTable rounds a position to a whole
+// number that way, which is ready sooner than a conversion to an integer and
+// back. Where there is no such statement the position is converted instead.
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && defined(__x86_64__) && defined(__SSE2__)
+  #define DSPARK_BLEP_ROUNDED(value) __asm__ volatile("" : "+x"(value))
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && defined(__aarch64__)
+  #define DSPARK_BLEP_ROUNDED(value) __asm__ volatile("" : "+w"(value))
+#endif
+
 // The block kernels (detail/BlepKernels.inl), once per instruction set: the
 // build's baseline (SSE2, NEON or scalar) and, in x86-64 builds, AVX2 with
 // FMA, selected at run time in baseline builds. The two copies round the sum
@@ -121,8 +132,8 @@ namespace detail {
 /// rewritten in (see BlepKernels.inl).
 template <typename T> inline constexpr int kBlepGroup = static_cast<int>(32 / sizeof(T));
 
-/// The slots of a correction's groups whose taps take the low parts of
-/// their rows too (those below kBlepLowEnd), those interpolated between
+/// The slots of a correction's groups whose taps take the low part of
+/// their row too (those below kBlepLowEnd), those interpolated between
 /// three rows (below kBlepQuadEnd) and between two (the rest), and the slots
 /// a correction is added over.
 inline constexpr int kBlepLowEnd = blep_narrow::kBlepLowEnd;
@@ -132,10 +143,10 @@ inline constexpr int kBlepSpan = blep_narrow::kBlepSpan;
 /// One correction into the store, over the kBlepSpan slots from r (see
 /// blepAddTapered() in BlepKernels.inl).
 template <typename T>
-inline void addBlepTapered(const T* a, std::ptrdiff_t stride, const T* low, std::ptrdiff_t lowStride, const T* w,
-                           int lineFirst, T* r) noexcept
+inline void addBlepTapered(const T* a, std::ptrdiff_t stride, const T* low, T jump, const T* w, int lineFirst,
+                           T* r) noexcept
 {
-    DSPARK_BLEP_CALL(blepAddTapered, a, stride, low, lowStride, w, lineFirst, r);
+    DSPARK_BLEP_CALL(blepAddTapered, a, stride, low, jump, w, lineFirst, r);
 }
 
 /// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
@@ -240,20 +251,30 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
  *   around the nearest leaves less error than the 2048 linearly
  *   interpolated rows it replaces while the table is 7 times smaller. The
  *   residual decays along the kernel, and with it what an interpolation of
- *   lower order leaves: past the first 96 slots a correction is added to it
+ *   lower order leaves: past the first 80 slots a correction is added to it
  *   takes the line between two rows, inside the same error.
- * - **Corrections of exactly the discontinuity's amplitude.** The weights of
- *   the rows add up to the jump to the last bit (the two smaller ones are
- *   rounded to the jump's own grid, and the nearest row takes what is left),
- *   so no correction is scaled by a rounding of its own: that would be a
- *   gain changing from one discontinuity to the next, noise under a float
- *   waveform and most of all under an integrated one.
+ * - **Corrections of exactly the discontinuity's amplitude.** A tap is the
+ *   nearest row's value times the jump, less the differences to its
+ *   neighbours with the interpolation's weights: no correction is scaled by
+ *   a rounding of its own, which would be a gain changing from one
+ *   discontinuity to the next (noise under a float waveform, and most of
+ *   all under an integrated one).
+ * - **Rows whose taps add up to what they should.** The taps of a row add up
+ *   to the area between the band-limited step and the ideal one, which
+ *   moves by exactly the row's position. The kernel as designed misses that
+ *   by up to 1.3e-7, by more at some sub-sample positions than at others,
+ *   and a waveform that integrates its discontinuities (the triangle) turns
+ *   the difference into a component at the rate those positions cycle at.
+ *   Every row is brought to its total with a correction of that size over
+ *   its first 16 taps, smooth enough to leave everything above the low band
+ *   as it was: 11 to 24 dB off the triangle's worst inharmonic component,
+ *   nothing moved under the saw or the pulse.
  * - **Float rows that are not 256 roundings.** A row of float is the value
  *   rounded to 24 bits, the same rounding for every discontinuity that
  *   lands on it: with 256 rows instead of 2048, that error would gather in
  *   an eighth of the components. The first eight taps of every row, where
  *   the residual is large, keep what the rounding left out in a second
- *   float, and a correction adds it through the same interpolation.
+ *   float, and a correction adds the nearest row's.
  * - **A table that stays in the cache.** 166 KB in float (282 KB in
  *   double): a discontinuity reads three contiguous rows of it whatever its
  *   sub-sample position. The megabyte of the 2048-row table only stayed in
@@ -302,9 +323,10 @@ public:
     struct Step
     {
         const T* rows;   ///< Tap 0 of the first of the three rows around the one nearest the position.
-        const T* low;    ///< The same of the rows' low parts (null where the table keeps none).
+        const T* low;    ///< Tap 0 of the nearest row's low part (null where the table keeps none).
         int lineFirst;   ///< First of the two rows of the kernel's later stretch (0 or 1).
-        T w[5];          ///< Row weights of the two stretches (see detail::addBlepTapered()).
+        T jump;          ///< The discontinuity's amplitude.
+        T w[3];          ///< Weights of the differences between rows (see detail::addBlepTapered()).
     };
 
     /**
@@ -335,24 +357,16 @@ public:
         const auto whole = static_cast<int>(t);
         const Step step = prepare(stepRows(), T(1), static_cast<double>(t) - static_cast<double>(whole));
         const T* row = step.rows + whole;
-        const T* w = step.w;
         if (whole < detail::kBlepQuadEnd)
         {
-            T s = T(0);
-            if (step.low != nullptr && whole < detail::kBlepLowEnd)
-            {
-                const T* fine = step.low + whole;
-                s = w[0] * fine[0];
-                s += w[2] * fine[2 * kLowStride];
-                s += w[1] * fine[kLowStride];
-            }
-            s += w[0] * row[0];
-            s += w[2] * row[2 * kStride];
-            s += w[1] * row[kStride];
-            return s;
+            const T mid = row[kStride];
+            T part = step.w[0] * (mid - row[0]);
+            part += step.w[1] * (mid - row[2 * kStride]);
+            if (step.low != nullptr && whole < detail::kBlepLowEnd) part -= step.low[whole];
+            return mid - part;
         }
         row += step.lineFirst * kStride;
-        return w[4] * row[kStride] + w[3] * row[0];
+        return row[0] - step.w[2] * (row[0] - row[kStride]);
     }
 
     /**
@@ -416,8 +430,8 @@ public:
     {
         const int lead = slot & (detail::kBlepGroup<T> - 1);
         detail::addBlepTapered(step.rows - lead, static_cast<std::ptrdiff_t>(kStride),
-                               step.low != nullptr ? step.low - lead : nullptr, static_cast<std::ptrdiff_t>(kLowStride),
-                               step.w, step.lineFirst, store + (slot - lead));
+                               step.low != nullptr ? step.low - lead : nullptr, step.jump, step.w, step.lineFirst,
+                               store + (slot - lead));
     }
 
     /**
@@ -552,70 +566,58 @@ private:
     }
     [[nodiscard]] Rows rampRows() const noexcept { return { rampRows_.data() + kPad, nullptr }; }
 
-    /**
-     * `value` as a T on the grid of the last bit of `key`, for weights whose
-     * sum has to come out exact: `anchor` times the power of two at or below
-     * |key| is added and taken away again, and what is left has only the
-     * bits of that power's own grid (1.5 for values below half of it, 3 for
-     * values up to twice it). In double the grid is far below anything that
-     * matters, and the value is taken as it is.
-     */
-    [[nodiscard]] static T onGridOf(T key, double value, float anchor) noexcept
+    /** The row nearest the position `pos` (0 .. kPhases, in rows) and, in
+     *  `t`, the position from it (-0.5 .. 0.5). */
+    [[nodiscard]] static int nearestRow(double pos, double& t) noexcept
     {
-        if constexpr (sizeof(T) == sizeof(float))
-        {
-            const float power = std::bit_cast<float>(std::bit_cast<std::uint32_t>(static_cast<float>(key)) & 0x7f800000u);
-            const float held = power * anchor;
-            const float sum = static_cast<float>(value) + held;
-            return static_cast<T>(sum - held);
-        }
-        else
-        {
-            (void) key;
-            (void) anchor;
-            return static_cast<T>(value);
-        }
+#if defined(DSPARK_BLEP_ROUNDED)
+        // 1.5 * 2^52 leaves a double no room for a fraction: the sum is the
+        // nearest whole number, and the difference takes it back.
+        double whole = pos + 6755399441055744.0;
+        DSPARK_BLEP_ROUNDED(whole);
+        whole -= 6755399441055744.0;
+        t = pos - whole;
+        return static_cast<int>(whole);
+#else
+        const int nearest = static_cast<int>(pos + 0.5);
+        t = pos - static_cast<double>(nearest);
+        return nearest;
+#endif
     }
 
     /**
      * The correction of an event `part` of a sample old (0 <= part < 1) and
      * amplitude `jump`: the first of the three rows around the one nearest
      * its sub-sample position (known before anything else, so that their
-     * loads wait for nothing) and the weights of the rows for each stretch
-     * of the kernel (see detail::addBlepTapered()):
+     * loads wait for nothing) and the weights of the differences between
+     * rows for each stretch of the kernel (see detail::addBlepTapered()):
      *
-     * - w[0 .. 2]: the parabola through the three rows;
-     * - w[3], w[4]: the line between the two rows the position lies
-     *   between, which are the first two of the three or the last two
-     *   (lineFirst).
+     * - w[0], w[1]: the parabola through the three rows, for the nearest
+     *   row's differences to the one before it and the one after it;
+     * - w[2]: the line between the two rows the position lies between,
+     *   which are the first two of the three or the last two (lineFirst).
      *
-     * The weights of each set add up to `jump` exactly: the smaller ones
-     * are sums of two values on the grid of the jump's own last bit, and the
-     * larger one is what they leave of it.
+     * All three carry the jump. Every one is a product of sums, with no
+     * product inside a sum for a compiler to fuse: the same rounding in
+     * every caller.
      */
     [[nodiscard]] static Step prepare(const Rows& rows, T jump, double part) noexcept
     {
         Step step;
-        const double pos = part * kPhases;
-        const int nearest = static_cast<int>(pos + 0.5);
-        const double t = pos - static_cast<double>(nearest);   // from the nearest row: -0.5 .. 0.5
+        double t = 0.0;
+        const int nearest = nearestRow(part * kPhases, t);
         const double amount = static_cast<double>(jump);
-        // The parabola's weights are jump * (t * t -+ t) / 2 for the rows on
-        // either side and jump * (1 - t * t) for the nearest.
-        const T even = onGridOf(jump, (0.5 * amount) * (t * t), 1.5f);
-        const T odd = onGridOf(jump, (0.5 * amount) * t, 1.5f);
-        step.w[0] = even - odd;
-        step.w[1] = jump - (even + even);
-        step.w[2] = even + odd;
+        const double half = (0.5 * amount) * t;
+        step.w[0] = static_cast<T>(half * (t - 1.0));
+        step.w[1] = static_cast<T>(half * (t + 1.0));
         // The line: from the row before the position to the one after it.
         const bool before = t < 0.0;
-        const T later = onGridOf(jump, amount * (before ? t + 1.0 : t), 3.0f);
-        step.w[3] = jump - later;
-        step.w[4] = later;
+        step.w[2] = static_cast<T>(amount * (before ? t + 1.0 : t));
+        step.jump = jump;
         step.lineFirst = before ? 0 : 1;
         // The row of position p is the table's row p + 1.
         step.rows = rows.taps + static_cast<std::ptrdiff_t>(nearest) * kStride;
-        step.low = rows.low != nullptr ? rows.low + static_cast<std::ptrdiff_t>(nearest) * kLowStride : nullptr;
+        step.low = rows.low != nullptr ? rows.low + static_cast<std::ptrdiff_t>(nearest + 1) * kLowStride : nullptr;
         return step;
     }
 
@@ -830,31 +832,60 @@ private:
         dcDelay_ = static_cast<T>(delay);
 
         // -- 8. Polyphase rows: row q + 1, tap j holds the value at
-        //       j + q / kPhases, after kPad zeros.
+        //       j + q / kPhases, after kPad zeros. Each row is first brought
+        //       to its total (see the class description): the taps of the
+        //       residual at a position add up to a constant plus the
+        //       position, and what a row is off by comes out of its first
+        //       taps with a smooth shape, a fall of 12 taps through the
+        //       binomial of 5.
+        constexpr int kShapeTaps = 16;
+        double shape[kShapeTaps] = {};
+        {
+            static constexpr double kBinomial[5] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
+            double sum = 0.0;
+            for (int i = 0; i < 12; ++i)
+            {
+                const double fall = std::cos(0.5 * pi * i / 12.0);
+                for (int b = 0; b < 5; ++b)
+                {
+                    shape[i + b] += fall * fall * kBinomial[b];
+                    sum += fall * fall * kBinomial[b];
+                }
+            }
+            for (double& s : shape) s /= sum;
+        }
+        double total[kRows];
+        double level = 0.0;
+        for (int q = -1; q <= kPhases + 1; ++q)
+        {
+            double sum = 0.0;
+            for (int j = 0; j < kTaps; ++j)
+                sum += step[static_cast<size_t>(j * kPhases + q + 1)];
+            total[q + 1] = sum;
+            if (q >= 0 && q < kPhases) level += sum - static_cast<double>(q) / kPhases;
+        }
+        level /= kPhases;
+
         rows_.assign(static_cast<size_t>(kRows) * kStride + kPad, T(0));
         rampRows_.assign(static_cast<size_t>(kRows) * kStride + kPad, T(0));
+        if constexpr (sizeof(T) == sizeof(float))
+            lowRows_.assign(static_cast<size_t>(kRows) * kLowStride + kPad, T(0));
         for (int q = -1; q <= kPhases + 1; ++q)
+        {
+            const double off = total[q + 1] - (level + static_cast<double>(q) / kPhases);
             for (int j = 0; j < kTaps; ++j)
             {
                 const auto point = static_cast<size_t>(j * kPhases + q + 1);
                 const auto at = static_cast<size_t>(q + 1) * kStride + kPad + static_cast<size_t>(j);
-                rows_[at] = static_cast<T>(step[point]);
+                const double value = step[point] - (j < kShapeTaps ? off * shape[j] : 0.0);
+                rows_[at] = static_cast<T>(value);
                 rampRows_[at] = static_cast<T>(ramp[point]);
+                // What a row of float leaves out of its first taps.
+                if constexpr (sizeof(T) == sizeof(float))
+                    if (j < kLowTaps)
+                        lowRows_[static_cast<size_t>(q + 1) * kLowStride + kPad + static_cast<size_t>(j)]
+                            = static_cast<T>(value - static_cast<double>(static_cast<T>(value)));
             }
-
-        // -- 9. What a row of float leaves out of its first taps (see the
-        //       class description): the same rows, kPad zeros on either
-        //       side of each one's kLowTaps taps.
-        if constexpr (sizeof(T) == sizeof(float))
-        {
-            lowRows_.assign(static_cast<size_t>(kRows) * kLowStride + kPad, T(0));
-            for (int q = -1; q <= kPhases + 1; ++q)
-                for (int j = 0; j < kLowTaps; ++j)
-                {
-                    const double exact = step[static_cast<size_t>(j * kPhases + q + 1)];
-                    const auto at = static_cast<size_t>(q + 1) * kLowStride + kPad + static_cast<size_t>(j);
-                    lowRows_[at] = static_cast<T>(exact - static_cast<double>(static_cast<T>(exact)));
-                }
         }
     }
 
@@ -925,3 +956,5 @@ private:
 };
 
 } // namespace dspark
+
+#undef DSPARK_BLEP_ROUNDED

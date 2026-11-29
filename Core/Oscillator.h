@@ -1891,7 +1891,9 @@ private:
     DSPARK_NOINLINE void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept
     {
         // The store is linear from its head (see corr_): one contiguous run.
-        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac);
+        // The triangle integrates its discontinuities, so their corrections
+        // add up to their totals exactly (see MinBlepTable::addStepAt()).
+        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);
         corrEnd_ = slot + kCorrLen;
     }
 

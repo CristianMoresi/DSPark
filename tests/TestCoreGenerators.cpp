@@ -2535,30 +2535,33 @@ DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
 // The taps of the residual at a sub-sample position add up to the area
 // between the band-limited step and the ideal one, which moves by exactly
 // the position: a constant plus it. The kernel as designed misses that by up
-// to 1.3e-7, differently at every position, and the table's rows are brought
-// to their totals when it is built (MinBlepTable, class description). At the
-// rows' own positions and half way between them, where the totals are
-// interpolated.
-DSPARK_TEST(MinBlepTable_rows_add_up_to_their_total)
+// to 1.3e-7, differently at every position, and MinBlepTable::addStepAt()
+// adds what brings a correction to its total when asked to (exactTotal: for
+// a waveform that integrates). At the rows' own positions and between them.
+DSPARK_TEST(MinBlepTable_corrections_add_up_to_their_total_when_asked)
 {
     using Tab = MinBlepTable<double>;
     const auto& tab = Tab::instance();
-    const auto totalAt = [&](double position) {
+    const auto totalAt = [&](double position, bool exactTotal) {
+        std::vector<double> store(static_cast<size_t>(Tab::kTaps + Tab::kStoreMargin), 0.0);
+        tab.addStepAt(store.data(), 0, 1.0, position, exactTotal);
         double sum = 0.0;
-        for (int j = 0; j < Tab::kTaps; ++j) sum += tab.residual(static_cast<double>(j) + position);
+        for (int j = 0; j < Tab::kTaps; ++j) sum += store[static_cast<size_t>(j)];
         return sum;
     };
-    const double first = totalAt(0.0);
-    double worst = 0.0;
-    for (int half = 1; half < 2 * Tab::kPhases; ++half)
+    const double first = totalAt(0.0, true), plain = totalAt(0.0, false);
+    double worst = 0.0, asDesigned = 0.0;
+    for (int quarter = 1; quarter < 4 * Tab::kPhases; ++quarter)
     {
-        const double position = 0.5 * half / Tab::kPhases;
-        worst = std::max(worst, std::abs(totalAt(position) - (first + position)));
+        const double position = 0.25 * quarter / Tab::kPhases;
+        worst = std::max(worst, std::abs(totalAt(position, true) - (first + position)));
+        asDesigned = std::max(asDesigned, std::abs(totalAt(position, false) - (plain + position)));
     }
-    std::cout << "  worst error of a correction's total: " << worst << "\n";
-    // What is left is the line between two rows over the kernel's last 32
-    // taps.
+    std::cout << "  worst error of a correction's total: " << worst << " (as designed " << asDesigned << ")\n";
+    // What is left: each correction takes the addition of its nearest row.
     EXPECT_LT(worst, 5e-9);
+    // And the kernel as designed is what it was: nothing added to it.
+    EXPECT_GT(asDesigned, 5e-8);
 }
 
 // A waveform that integrates its discontinuities turns what their corrections'
@@ -2653,9 +2656,9 @@ DSPARK_TEST(MinBlepTable_addStepAt_adds_the_residual_at_every_slot)
     EXPECT_LT(apart, 4e-7);
 }
 
-// A correction is written from the differences between the rows of the
-// table, around the nearest row's own value, so that it has the amplitude of
-// its discontinuity exactly. Weights applied to the rows themselves would
+// A correction is written around its row's own value (the row's slope and
+// curvature come on top with the position's weights), so that it has the
+// amplitude of its discontinuity exactly. Weights applied to rows would
 // scale every correction by a rounding of their own, a gain that changes
 // from one discontinuity to the next: noise under the float waveforms, most
 // of all under the triangle, whose integrator keeps it. The float waveforms'

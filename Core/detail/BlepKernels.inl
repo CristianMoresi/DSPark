@@ -21,13 +21,13 @@
 // exact and wraps by itself, so a lane holds exactly the phase the per-sample
 // recursion reaches. This file includes nothing.
 
-/// The slots of a correction's groups: those whose taps also take the low
-/// part of their row where the table keeps it (below kBlepLowEnd), those
-/// interpolated between three rows (below kBlepQuadEnd) and between two (the
-/// rest), and the slots one correction is added over (kBlepSpan): the
+/// The slots of a correction's groups: those whose taps also take the fine
+/// part of their row where the table keeps one (below kBlepFineEnd), those
+/// that follow the row's curvature (below kBlepQuadEnd; the rest follow its
+/// slope alone), and the slots one correction is added over (kBlepSpan): the
 /// kernel's taps and a group more, whatever slot of its group the correction
 /// starts at. Multiples of a group's slots. See MinBlepTable.
-inline constexpr int kBlepLowEnd = 16;
+inline constexpr int kBlepFineEnd = 24;
 inline constexpr int kBlepQuadEnd = 96;
 inline constexpr int kBlepSpan = 136;
 
@@ -166,41 +166,39 @@ struct BlepRow
 };
 #endif
 
-/// One register of a correction's taps between three rows, added to the
-/// store. The nearest row's taps, b, go in with the whole amplitude, and
-/// what the parabola through the three takes from them comes off:
-/// r = (r + jump * b) - (wa * (b - a) + wc * (b - c)).
+/// One register of a correction's taps where the row's curvature counts,
+/// added to the store. The row's taps, b, go in with the whole amplitude,
+/// and what the position's distance from the row moves them by comes on
+/// top: r = (r + jump * b) + w * (d1 + t * d2), d1 the row's slope and d2 its
+/// curvature, t the distance and w the distance times the jump.
 template <typename S>
-inline void blepQuadTaps(const S* a, const S* b, const S* c, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V wa,
-                         typename BlepRow<S>::V wc) noexcept
+inline void blepCurveTaps(const S* b, const S* d1, const S* d2, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V w,
+                          typename BlepRow<S>::V t) noexcept
 {
     using L = BlepRow<S>;
-    const typename L::V mid = L::load(b);
-    const typename L::V part = L::madd(wc, L::sub(mid, L::load(c)), L::mul(wa, L::sub(mid, L::load(a))));
-    L::store(r, L::sub(L::madd(jump, mid, L::load(r)), part));
+    const typename L::V slope = L::madd(t, L::load(d2), L::load(d1));
+    L::store(r, L::madd(w, slope, L::madd(jump, L::load(b), L::load(r))));
 }
 
-/// The same where the table keeps the low part of the nearest row (lb): it
-/// goes in with the small terms, before the two sums that round.
+/// The same where the table keeps a fine part of the row (f): it goes in
+/// with the small term, before the sum that rounds.
 template <typename S>
-inline void blepQuadTapsLow(const S* a, const S* b, const S* c, const S* lb, S* r, typename BlepRow<S>::V jump,
-                            typename BlepRow<S>::V wa, typename BlepRow<S>::V wc) noexcept
+inline void blepFineTaps(const S* b, const S* d1, const S* d2, const S* f, S* r, typename BlepRow<S>::V jump,
+                         typename BlepRow<S>::V w, typename BlepRow<S>::V t) noexcept
 {
     using L = BlepRow<S>;
-    const typename L::V mid = L::load(b);
-    typename L::V part = L::madd(wc, L::sub(mid, L::load(c)), L::mul(wa, L::sub(mid, L::load(a))));
-    part = L::nmadd(jump, L::load(lb), part);
-    L::store(r, L::sub(L::madd(jump, mid, L::load(r)), part));
+    const typename L::V slope = L::madd(t, L::load(d2), L::load(d1));
+    const typename L::V minor = L::madd(jump, L::load(f), L::mul(w, slope));
+    L::store(r, L::add(L::madd(jump, L::load(b), L::load(r)), minor));
 }
 
-/// One register of a correction's taps between two rows:
-/// r = (r + jump * p) - wx * (p - q).
+/// One register of a correction's taps where the row's slope is enough:
+/// r = (r + jump * b) + w * d1.
 template <typename S>
-inline void blepLineTaps(const S* p, const S* q, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V wx) noexcept
+inline void blepSlopeTaps(const S* b, const S* d1, S* r, typename BlepRow<S>::V jump, typename BlepRow<S>::V w) noexcept
 {
     using L = BlepRow<S>;
-    const typename L::V first = L::load(p);
-    L::store(r, L::nmadd(wx, L::sub(first, L::load(q)), L::madd(jump, first, L::load(r))));
+    L::store(r, L::madd(w, L::load(d1), L::madd(jump, L::load(b), L::load(r))));
 }
 
 /**
@@ -208,54 +206,53 @@ inline void blepLineTaps(const S* p, const S* q, S* r, typename BlepRow<S>::V ju
  * 32-byte groups, as many of them for every correction, so that the loops
  * below have nothing to mispredict.
  *
- * The rows a, a + stride and a + 2 stride are the three around the nearest
- * to the correction's sub-sample position, offset so that a[0] is what the
- * first slot of the first group takes: the correction's first tap, or the
- * zeros kept before it when it starts inside a group (the zeros after its
- * last tap fill the span). Below kBlepQuadEnd a tap is the parabola through
- * the three: the nearest row's tap times `jump`, less the differences to
- * the other two with the weights wa and wc. From there on it is the line
- * between the two rows from row lineFirst on: the first one's tap times
- * `jump`, less its difference to the second with the weight wx.
- * Where the table keeps the low part of its rows (`low` not null: the
- * nearest row's, offset like a) the taps below kBlepLowEnd take it too.
+ * b is the row nearest the correction's sub-sample position, offset so that
+ * b[0] is what the first slot of the first group takes: the correction's
+ * first tap, or the zeros kept before it when it starts inside a group (the
+ * zeros after its last tap fill the span). The row's slopes are slopeAt
+ * slots further on and its curvatures curveAt, offset the same way. A tap
+ * is the row's times `jump`, plus what the position's distance from the row
+ * (`offset`, in rows; `weight` is that distance times the jump) moves it by:
+ * along the row's slope and curvature below kBlepQuadEnd, along its slope
+ * from there on. Where the table keeps a fine part of its rows (`fine` not
+ * null, offset like b) the taps below kBlepFineEnd take it too.
  *
- * Written from differences, a correction has the amplitude of its
- * discontinuity exactly: the row itself is scaled by the jump and by
- * nothing rounded, and what is rounded is the small part. And the weights
- * are ready a product after the position is known, which is what a sample
- * read straight after the discontinuity waits for.
+ * Nothing here depends on which side of the row the position lies, so a
+ * correction is the same instructions wherever it falls. The row itself is
+ * scaled by the jump and by nothing rounded: a correction has the amplitude
+ * of its discontinuity exactly, and what is rounded is the small part. And
+ * the weight is ready a product after the position is known, which is what
+ * a sample read straight after the discontinuity waits for.
  */
 template <typename S>
-inline void blepAddTapered(const S* a, std::ptrdiff_t stride, const S* low, S jump, S weightA, S weightC, S weightX,
-                           int lineFirst, S* r) noexcept
+inline void blepAddTapered(const S* b, std::ptrdiff_t slopeAt, std::ptrdiff_t curveAt, const S* fine, S jump, S weight,
+                           S offset, S* r) noexcept
 {
     using L = BlepRow<S>;
     using V = typename L::V;
     constexpr int kWidth = L::kWidth;
-    const S* const b = a + stride;
-    const S* const c = b + stride;
-    const V scale = L::set1(jump), wa = L::set1(weightA), wc = L::set1(weightC);
+    const S* const d1 = b + slopeAt;
+    const S* const d2 = b + curveAt;
+    const V scale = L::set1(jump), w = L::set1(weight), t = L::set1(offset);
     int k = 0;
-    if (low != nullptr)
-        for (; k < kBlepLowEnd; k += kWidth)
-            blepQuadTapsLow<S>(a + k, b + k, c + k, low + k, r + k, scale, wa, wc);
+    if (fine != nullptr)
+        for (; k < kBlepFineEnd; k += kWidth)
+            blepFineTaps<S>(b + k, d1 + k, d2 + k, fine + k, r + k, scale, w, t);
     // Two registers to a turn.
-    for (; k < kBlepQuadEnd; k += 2 * kWidth)
+    for (; k + 2 * kWidth <= kBlepQuadEnd; k += 2 * kWidth)
     {
-        blepQuadTaps<S>(a + k, b + k, c + k, r + k, scale, wa, wc);
-        blepQuadTaps<S>(a + k + kWidth, b + k + kWidth, c + k + kWidth, r + k + kWidth, scale, wa, wc);
+        blepCurveTaps<S>(b + k, d1 + k, d2 + k, r + k, scale, w, t);
+        blepCurveTaps<S>(b + k + kWidth, d1 + k + kWidth, d2 + k + kWidth, r + k + kWidth, scale, w, t);
     }
-    const S* const p = a + lineFirst * stride;
-    const S* const q = p + stride;
-    const V wx = L::set1(weightX);
+    for (; k < kBlepQuadEnd; k += kWidth)
+        blepCurveTaps<S>(b + k, d1 + k, d2 + k, r + k, scale, w, t);
     for (; k + 2 * kWidth <= kBlepSpan; k += 2 * kWidth)
     {
-        blepLineTaps<S>(p + k, q + k, r + k, scale, wx);
-        blepLineTaps<S>(p + k + kWidth, q + k + kWidth, r + k + kWidth, scale, wx);
+        blepSlopeTaps<S>(b + k, d1 + k, r + k, scale, w);
+        blepSlopeTaps<S>(b + k + kWidth, d1 + k + kWidth, r + k + kWidth, scale, w);
     }
     for (; k < kBlepSpan; k += kWidth)
-        blepLineTaps<S>(p + k, q + k, r + k, scale, wx);
+        blepSlopeTaps<S>(b + k, d1 + k, r + k, scale, w);
 }
 
 /// The store brought back to its start: r[k] = r[k + shift] for k < live,

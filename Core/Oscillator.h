@@ -65,6 +65,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <type_traits>
 
 // Keeps the per-sample loop of processBlock() out of line, so that
@@ -144,6 +146,42 @@ DSPARK_SIMD_AVX2_END
 
 namespace dspark {
 namespace detail {
+
+/**
+ * A value kept on the heap, made on request, that copies with its owner.
+ * It may be absent: before make(), or when the allocation did not succeed
+ * (make() and a copy never throw; an owner copied without it finds none).
+ */
+template <typename X>
+class Boxed
+{
+public:
+    Boxed() noexcept = default;
+    Boxed(const Boxed& other) noexcept : value_(other.value_ ? new (std::nothrow) X(*other.value_) : nullptr) {}
+    Boxed(Boxed&&) noexcept = default;
+    Boxed& operator=(const Boxed& other) noexcept
+    {
+        if (this == &other) return *this;
+        if (!other.value_) value_.reset();
+        else if (value_) *value_ = *other.value_;
+        else value_.reset(new (std::nothrow) X(*other.value_));
+        return *this;
+    }
+    Boxed& operator=(Boxed&&) noexcept = default;
+
+    /** @brief Allocates the value if there is none; false if it could not. */
+    bool make() noexcept
+    {
+        if (!value_) value_.reset(new (std::nothrow) X());
+        return value_ != nullptr;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return value_ != nullptr; }
+    [[nodiscard]] X* operator->() noexcept { return value_.get(); }
+    [[nodiscard]] const X* operator->() const noexcept { return value_.get(); }
+
+private:
+    std::unique_ptr<X> value_;
+};
 
 /// simd::kHarmonicGroup samples of a sum of harmonics (see
 /// harmonicGroupKernel() in detail/HarmonicKernels.inl), on the kernel set
@@ -234,6 +272,10 @@ public:
         // Touch the shared minBLEP table here so its one-time FFT build runs
         // on the control thread, never inside the audio callback.
         blepDelay_ = static_cast<Phase>(MinBlepTable<T>::instance().dcDelay());
+        // What the sum of harmonics keeps, for an oscillator that may come
+        // to it (see HarmonicBank). Without it the waveform stays on the
+        // correction table.
+        if (antiAliasing_ == AntiAliasing::MinBLEP) (void) harm_.make();
         setFrequency(frequency_);
         if (!syncOn_) primeMinBlep();
         markPrimed();
@@ -526,8 +568,9 @@ public:
     {
         if (special_)
         {
-            if (harmonic_) renderHarmonic(buffer, numSamples);
-            else renderSamples(buffer, numSamples);
+            if (!harmonic_) renderSamples(buffer, numSamples);
+            else if (harmonicKept()) renderHarmonic(buffer, numSamples);
+            else renderMinBlepBlock(buffer, numSamples);
             return;
         }
         if (waveform_ == Waveform::Sine)
@@ -1488,17 +1531,47 @@ private:
     /// one within a rounding of it repeats its samples and is kept as them.
     static constexpr double kHarmonicSlowBand = 1.0 / 512.0;
     static constexpr double kHarmonicExact = 0x1p-50;
-    /// harmTermSlot_: the term is kept in the second form (and the slot
+    /// harm_->termSlot: the term is kept in the second form (and the slot
     /// follows), or as the samples it repeats (and bit 0 is its sign).
     static constexpr unsigned kTermSlow = 0x40u;
     static constexpr unsigned kTermStill = 0x80u;
+
+    /**
+     * What the sum of harmonics keeps (see enterHarmonic()). On the heap,
+     * made by prepare() for an oscillator in MinBLEP mode: one that never
+     * sums its harmonics (an LFO, a PolyBLEP voice) does not carry its
+     * 3.5 kilobytes, and an object that holds many oscillators stays as
+     * small as they are.
+     */
+    struct HarmonicBank
+    {
+        /// The kernel's state: for every slot, the harmonic's samples of a
+        /// step and those of the step before, four doubles each (see
+        /// harmonicGroupKernel()), and what each multiplies by at every
+        /// step, four times.
+        alignas(32) std::array<double, 8 * kMaxHarmonics> state{};
+        alignas(32) std::array<double, 4 * kMaxHarmonics> turns{};
+        /// The same for the harmonics kept in the second form: their
+        /// samples and what they differ by, and their two factors.
+        alignas(32) std::array<double, 8 * simd::kHarmonicSlowPass> slowState{};
+        alignas(32) std::array<double, 8 * simd::kHarmonicSlowPass> slowFactors{};
+        /// The sum of the harmonics that repeat their samples: on the even
+        /// steps, and on the odd ones.
+        alignas(32) std::array<double, 2 * simd::kHarmonicStep> still{};
+        /// The terms' coefficients, real and imaginary part, from the first
+        /// harmonic up, and where each term is kept (see kTermSlow).
+        std::array<double, 2 * kMaxHarmonics> coef{};
+        std::array<std::uint8_t, kMaxHarmonics> termSlot{};
+        /// The group getNextSample() reads from.
+        std::array<T, simd::kHarmonicGroup> buf{};
+    };
     static constexpr int kNeverSteady = 0x7fffffff;
 
     /** @brief Whether the waveform as set is worth writing as a sum of
      *         harmonics. */
     [[nodiscard]] bool harmonicFits() const noexcept
     {
-        if (antiAliasing_ != AntiAliasing::MinBLEP || syncOn_ || waveform_ == Waveform::Sine) return false;
+        if (antiAliasing_ != AntiAliasing::MinBLEP || syncOn_ || waveform_ == Waveform::Sine || !harm_) return false;
         // The harmonics below kHarmonicEnd, and the terms they take.
         const int most = harmonicLimit() * (harmonicOdd() ? 2 : 1);
         return phaseInc_ * static_cast<Phase>(most + 1) > kHarmonicEnd;
@@ -1655,11 +1728,11 @@ private:
                 ++fastCount;
             }
         }
-        harmState_.fill(0.0);
-        harmTurns_.fill(0.0);
-        harmSlowState_.fill(0.0);
-        harmSlowFactors_.fill(0.0);
-        harmTermSlot_.fill(std::uint8_t(0));
+        harm_->state.fill(0.0);
+        harm_->turns.fill(0.0);
+        harm_->slowState.fill(0.0);
+        harm_->slowFactors.fill(0.0);
+        harm_->termSlot.fill(std::uint8_t(0));
         int fastAt = 0, plusAt = 0, minusAt = 0;
         for (int n = 1; n <= count; ++n)
         {
@@ -1692,8 +1765,8 @@ private:
             // theta the fundamental's angle at the sample.
             const double scale = (2.0 / pi<double>) / static_cast<double>(k);
             const auto term = static_cast<size_t>(n - 1);
-            harmCoef_[2 * term] = dr * scale;
-            harmCoef_[2 * term + 1] = di * scale;
+            harm_->coef[2 * term] = dr * scale;
+            harm_->coef[2 * term + 1] = di * scale;
 
             // What the kernel multiplies by at every step, and where the
             // term is kept.
@@ -1703,9 +1776,9 @@ private:
             if (kind[term] == 0)
             {
                 const auto slot = static_cast<size_t>(fastAt++);
-                harmTermSlot_[term] = static_cast<std::uint8_t>(slot);
+                harm_->termSlot[term] = static_cast<std::uint8_t>(slot);
                 const double factor = 2.0 * std::cos(pi<double> * halfTurns);
-                for (size_t copy = 0; copy < 4; ++copy) harmTurns_[4 * slot + copy] = factor;
+                for (size_t copy = 0; copy < 4; ++copy) harm_->turns[4 * slot + copy] = factor;
             }
             else if (kind[term] == 1)
             {
@@ -1714,16 +1787,16 @@ private:
                 const double half = std::sin(0.5 * pi<double> * (halfTurns - whole));
                 const double kappa = 4.0 * half * half;
                 const auto slot = static_cast<size_t>(minus ? kHarmonicSlowPass / 2 + minusAt++ : plusAt++);
-                harmTermSlot_[term] = static_cast<std::uint8_t>(kTermSlow | slot);
+                harm_->termSlot[term] = static_cast<std::uint8_t>(kTermSlow | slot);
                 for (size_t copy = 0; copy < 4; ++copy)
                 {
-                    harmSlowFactors_[8 * slot + copy] = 1.0 - kappa;
-                    harmSlowFactors_[8 * slot + 4 + copy] = kappa;
+                    harm_->slowFactors[8 * slot + copy] = 1.0 - kappa;
+                    harm_->slowFactors[8 * slot + 4 + copy] = kappa;
                 }
             }
             else
             {
-                harmTermSlot_[term] = static_cast<std::uint8_t>(kTermStill | (minus ? 1u : 0u));
+                harm_->termSlot[term] = static_cast<std::uint8_t>(kTermStill | (minus ? 1u : 0u));
             }
         }
         harmCount_ = count;
@@ -1736,7 +1809,7 @@ private:
         // No group written yet; the last sample out is the stream's so far
         // (the triangle's integrator, for leaveHarmonic()).
         harmPos_ = kHarmonicGroup;
-        harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)] = static_cast<T>(triState_) * triNorm_;
+        harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)] = static_cast<T>(triState_) * triNorm_;
         clearCorrections();
         harmonic_ = true;
         special_ = true;
@@ -1766,14 +1839,14 @@ private:
         const double wgr = odd ? wr * wr - wi * wi : wr, wgi = odd ? 2.0 * wr * wi : wi;
         double kr = zr, ki = zi;      // the fundamental's phasor to the harmonic's number
         double ur = wr, ui = wi;      // the harmonic's turn from one sample to the next
-        harmStill_.fill(0.0);
+        harm_->still.fill(0.0);
         for (int n = 1; n <= harmCount_; ++n)
         {
             const auto term = static_cast<size_t>(n - 1);
             // The harmonic at the group's first sample, and one, two, three
             // and four samples on: e w^l.
-            const double er = harmCoef_[2 * term] * kr - harmCoef_[2 * term + 1] * ki;
-            const double ei = harmCoef_[2 * term] * ki + harmCoef_[2 * term + 1] * kr;
+            const double er = harm_->coef[2 * term] * kr - harm_->coef[2 * term + 1] * ki;
+            const double ei = harm_->coef[2 * term] * ki + harm_->coef[2 * term + 1] * kr;
             const double u2r = ur * ur - ui * ui, u2i = 2.0 * ur * ui;
             const double u3r = u2r * ur - u2i * ui, u3i = u2r * ui + u2i * ur;
             const double u4r = u2r * u2r - u2i * u2i, u4i = 2.0 * u2r * u2i;
@@ -1781,7 +1854,7 @@ private:
             double first[4];
             for (size_t l = 0; l < 4; ++l)
                 first[l] = er * li[l] + ei * lr[l];
-            const unsigned place = harmTermSlot_[term];
+            const unsigned place = harm_->termSlot[term];
             if ((place & kTermStill) != 0)
             {
                 // The same four samples at every step, with the sign of its
@@ -1789,8 +1862,8 @@ private:
                 const double sign = ((place & 1u) != 0) ? -1.0 : 1.0;
                 for (size_t l = 0; l < 4; ++l)
                 {
-                    harmStill_[l] += first[l];
-                    harmStill_[4 + l] += sign * first[l];
+                    harm_->still[l] += first[l];
+                    harm_->still[4 + l] += sign * first[l];
                 }
             }
             else if ((place & kTermSlow) != 0)
@@ -1798,7 +1871,7 @@ private:
                 // What the step differs by from the one before, with the
                 // sign of its half turns taken out: e w^l (1 - e^(-j eta)),
                 // eta what the advance is off the half turns by.
-                double* const state = harmSlowState_.data() + 8 * static_cast<size_t>(place & 0x3fu);
+                double* const state = harm_->slowState.data() + 8 * static_cast<size_t>(place & 0x3fu);
                 const double halfTurns = 8.0 * static_cast<double>(odd ? 2 * n - 1 : n) * phaseInc_;
                 const double eta = pi<double> * (halfTurns - std::floor(halfTurns + 0.5));
                 const double half = std::sin(0.5 * eta);
@@ -1813,7 +1886,7 @@ private:
             else
             {
                 // The step before: four samples back, e w^(l - 4).
-                double* const state = harmState_.data() + 8 * static_cast<size_t>(place);
+                double* const state = harm_->state.data() + 8 * static_cast<size_t>(place);
                 const double br = er * u4r + ei * u4i, bi = ei * u4r - er * u4i;
                 for (size_t l = 0; l < 4; ++l)
                 {
@@ -1840,9 +1913,9 @@ private:
     {
         harmonic_ = false;
         special_ = syncOn_;
-        if (waveform_ == Waveform::Triangle)
+        if (waveform_ == Waveform::Triangle && harm_)
         {
-            const T last = (harmPos_ > 0) ? harmBuf_[static_cast<size_t>(harmPos_ - 1)] : harmLast_;
+            const T last = (harmPos_ > 0) ? harm_->buf[static_cast<size_t>(harmPos_ - 1)] : harmLast_;
             triState_ = static_cast<double>(last) / static_cast<double>(triNorm_);
         }
         const Phase now = phaseInc_;
@@ -1862,8 +1935,8 @@ private:
             harmGroups_ = 0;
         }
         ++harmGroups_;
-        detail::harmonicGroup(dst, harmState_.data(), harmTurns_.data(), harmSlowState_.data(), harmSlowFactors_.data(),
-                              harmStill_.data(), harmFastSlots_, harmSlowPass_);
+        detail::harmonicGroup(dst, harm_->state.data(), harm_->turns.data(), harm_->slowState.data(), harm_->slowFactors.data(),
+                              harm_->still.data(), harmFastSlots_, harmSlowPass_);
     }
 
     /** @brief getNextSample() while the waveform is a sum of harmonics. */
@@ -1871,11 +1944,11 @@ private:
     {
         if (harmPos_ == kHarmonicGroup)
         {
-            harmLast_ = harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)];
-            renderHarmonicGroup(harmBuf_.data(), phase_);
+            harmLast_ = harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)];
+            renderHarmonicGroup(harm_->buf.data(), phase_);
             harmPos_ = 0;
         }
-        const T out = harmBuf_[static_cast<size_t>(harmPos_++)];
+        const T out = harm_->buf[static_cast<size_t>(harmPos_++)];
         Phase next = phase_ + phaseInc_;
         if (next >= 1.0) next -= 1.0;
         phase_ = next;
@@ -1901,7 +1974,7 @@ private:
                 const size_t take = std::min(n - i, static_cast<size_t>(kHarmonicGroup - harmPos_));
                 // With this copy's registers: a wider copy waiting here for
                 // the group's samples would hold the kernels back.
-                detail::copyBlep(out + i, harmBuf_.data() + harmPos_, static_cast<int>(take));
+                detail::copyBlep(out + i, harm_->buf.data() + harmPos_, static_cast<int>(take));
                 harmPos_ += static_cast<int>(take);
                 i += take;
             }
@@ -1910,13 +1983,13 @@ private:
                 renderHarmonicGroup(out + i, phaseAt(i));
                 // The group counts as taken from the buffer: its last sample
                 // is the stream's last.
-                harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)] = out[i + static_cast<size_t>(kHarmonicGroup - 1)];
+                harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)] = out[i + static_cast<size_t>(kHarmonicGroup - 1)];
                 i += static_cast<size_t>(kHarmonicGroup);
             }
             else
             {
-                harmLast_ = harmBuf_[static_cast<size_t>(kHarmonicGroup - 1)];
-                renderHarmonicGroup(harmBuf_.data(), phaseAt(i));
+                harmLast_ = harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)];
+                renderHarmonicGroup(harm_->buf.data(), phaseAt(i));
                 harmPos_ = 0;
             }
         }
@@ -1924,7 +1997,29 @@ private:
     }
 
     /** @brief getNextSample() under hard sync or as a sum of harmonics. */
-    [[nodiscard]] T nextSpecialSample() noexcept { return harmonic_ ? nextHarmonicSample() : nextSyncSample(); }
+    [[nodiscard]] T nextSpecialSample() noexcept
+    {
+        if (!harmonic_) return nextSyncSample();
+        // Back on the correction table: the sum is only ever entered from
+        // it, with no sync.
+        if (!harmonicKept()) [[unlikely]] return nextMinBlepSample();
+        return nextHarmonicSample();
+    }
+
+    /**
+     * @brief Whether the sum's state is there. An oscillator copied while it
+     *        summed its harmonics, whose copy of the state could not be
+     *        allocated, goes back to the correction table here.
+     */
+    [[nodiscard]] bool harmonicKept() noexcept
+    {
+        if (harm_) [[likely]] return true;
+        harmonic_ = false;
+        special_ = syncOn_;
+        if (!syncOn_) primeMinBlep();
+        markPrimed();
+        return false;
+    }
 
     /**
      * @brief One sample of the hard-synced slave with table-minBLEP correction.
@@ -2387,33 +2482,16 @@ private:
     bool     harmonic_   = false;
     int      harmCount_  = 0;        ///< Terms summed.
     bool     harmOdd_    = false;    ///< They are the odd harmonics (see harmonicOdd()).
-    int      harmPos_    = 0;        ///< Next sample of harmBuf_ (kHarmonicGroup: none left).
+    int      harmPos_    = 0;        ///< Next sample of harm_->buf (kHarmonicGroup: none left).
     int      steadyCrossings_ = 0;   ///< Samples with a discontinuity since the pitch and width last changed.
     int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
     Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.
     T        steadyWidth_ = T(-1);
-    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harmBuf_.
+    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.
     int      harmFastSlots_ = 0;     ///< Slots of the plain recurrence in use (whole passes).
     bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
     int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
-    std::array<T, simd::kHarmonicGroup> harmBuf_{};        ///< The group getNextSample() reads from.
-    /// The kernel's state: for every slot, the harmonic's samples of a step
-    /// and those of the step before, four doubles each (see
-    /// harmonicGroupKernel()), and what each multiplies by at every step,
-    /// four times.
-    alignas(32) std::array<double, 8 * kMaxHarmonics> harmState_{};
-    alignas(32) std::array<double, 4 * kMaxHarmonics> harmTurns_{};
-    /// The same for the harmonics kept in the second form: their samples
-    /// and what they differ by, and their two factors.
-    alignas(32) std::array<double, 8 * simd::kHarmonicSlowPass> harmSlowState_{};
-    alignas(32) std::array<double, 8 * simd::kHarmonicSlowPass> harmSlowFactors_{};
-    /// The sum of the harmonics that repeat their samples: on the even
-    /// steps, and on the odd ones.
-    alignas(32) std::array<double, 2 * simd::kHarmonicStep> harmStill_{};
-    /// The terms' coefficients, real and imaginary part, from the first
-    /// harmonic up, and where each term is kept (see kTermSlow).
-    std::array<double, 2 * kMaxHarmonics> harmCoef_{};
-    std::array<std::uint8_t, kMaxHarmonics> harmTermSlot_{};
+    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.
 
     // Hard sync (slave) and minBLEP correction state.
     static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;
@@ -2428,11 +2506,9 @@ private:
     /// Slots kept free beyond the store's last one: a correction is added
     /// in whole groups of 32 bytes counted from slot 0.
     static constexpr int kCorrMargin = MinBlepTable<T>::kStoreMargin;
-    /// Where the head stops and the store is brought back to its start.
-    /// While corrections are always pending that is a move of the pending
-    /// ones and a clearing of the slots read: three kernels' lengths apart
-    /// the move costs a third of what it costs every kernel's length.
-    static constexpr int kCorrHeadEnd = 3 * kCorrLen;
+    /// Where the head stops and the store is brought back to its start: a
+    /// kernel's length on, so that the store stays as long as two of them.
+    static constexpr int kCorrHeadEnd = kCorrLen;
     /// Pending causal minBLEP corrections, linear from the head: the one
     /// for the sample j ahead is slot corrHead_ + j, j < kCorrLen, so a
     /// discontinuity adds its whole kernel as one contiguous run. The

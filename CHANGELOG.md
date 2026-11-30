@@ -61,10 +61,9 @@ All notable user-facing changes to DSPark are documented here.
   440 Hz. The saw and the pulse keep the kernel as designed.
 - `Oscillator::processBlock()` on the correction table: a stretch that holds
   several discontinuities queues their corrections, adds them and writes
-  its samples in one pass, the pulse's level from the phase of every sample;
-  a stretch with none pending is written in closed form up to its
-  discontinuity; and the store of pending corrections is brought back to
-  its start a third as often. Blocks of 64, ns per sample before and after
+  its samples in one pass, the pulse's level from the phase of every sample,
+  and a stretch with none pending is written in closed form up to its
+  discontinuity. Blocks of 64, ns per sample before and after
   (GCC -O2, 48 kHz): saw 0.88 -> 0.74 at 880 Hz and 1.38 -> 0.97 at 1245 Hz,
   square 1.44 -> 1.10 at 880 Hz, 10 % pulse 1.54 -> 1.10; blocks of 512: saw
   0.85 -> 0.53 and 1.41 -> 0.75, square 1.45 -> 0.91; sixteen saws a minor
@@ -72,6 +71,12 @@ All notable user-facing changes to DSPark are documented here.
   1.47 -> 0.79.
 - `simd::Vec`: `msub()`, a product less a value, fused where the kernels
   have a fused multiply-add.
+- `Oscillator`: what the sum of harmonics keeps (3.5 KB) lives on the heap
+  and is made by `prepare()` for an oscillator in MinBLEP mode; an oscillator
+  itself takes about 70 bytes more than before. One switched to MinBLEP mode
+  after `prepare()` stays on the correction table until the next
+  `prepare()`. `Chorus` and `Phaser` set their LFOs to PolyBLEP before
+  preparing them, so those keep nothing for it.
 - `Oscillator::processBlock()` writes the stretches between discontinuities in
   closed form on vector kernels (SSE2 and NEON, AVX2 selected at run time) and
   sends only the sample whose interval holds a discontinuity through the

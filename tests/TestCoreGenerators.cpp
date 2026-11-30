@@ -2525,6 +2525,40 @@ DSPARK_TEST(Oscillator_steady_waveform_as_harmonics_continues_the_table)
     EXPECT_LT(worst, 2e-6);
 }
 
+// An oscillator is a member of larger objects, by the dozen in an effect
+// with one LFO per voice and channel, and those live wherever their owner
+// puts them, the stack included. What the sum of harmonics keeps (3.5 KB)
+// is therefore on the heap, made by prepare() for an oscillator in MinBLEP
+// mode, and the store of pending corrections is two kernels long: with both
+// inside it, an oscillator of doubles took 8 KB and two choruses on a
+// thread's stack no longer fitted in a megabyte.
+DSPARK_TEST(Oscillator_instances_stay_small)
+{
+    EXPECT_LE(sizeof(Oscillator<float>), size_t(1536));
+    EXPECT_LE(sizeof(Oscillator<double>), size_t(2624));
+    std::cout << "  an oscillator takes " << sizeof(Oscillator<float>) << " bytes in float and "
+              << sizeof(Oscillator<double>) << " in double\n";
+    // One that never sees MinBLEP mode keeps nothing more, and still plays;
+    // one prepared in it sums its harmonics.
+    Oscillator<double> lfo, voice;
+    lfo.setAntiAliasing(Oscillator<double>::AntiAliasing::PolyBLEP);
+    for (Oscillator<double>* osc : { &lfo, &voice })
+    {
+        osc->prepare(48000.0);
+        osc->setWaveform(Oscillator<double>::Waveform::Saw);
+        osc->setFrequency(6000.0);
+        osc->reset();
+    }
+    // Back in MinBLEP mode without a prepare(): on the correction table.
+    lfo.setAntiAliasing(Oscillator<double>::AntiAliasing::MinBLEP);
+    double apart = 0.0;
+    for (int i = 0; i < 4096; ++i)
+        apart = std::max(apart, std::abs(lfo.getNextSample() - voice.getNextSample()));
+    // The table against the sum: the table's stopband.
+    EXPECT_GT(apart, 1e-12);
+    EXPECT_LT(apart, 2e-6);
+}
+
 // The sum of harmonics has nothing above the kernel's transition band to fold
 // back, where the table leaves its stopband: a steady high saw's worst
 // inharmonic component, -149 dB through the table at 10 and 14 kHz, goes down

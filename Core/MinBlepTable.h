@@ -182,19 +182,50 @@ inline void levelOverBlepStore(T* out, const T* store, int n, T level, T off, in
     DSPARK_BLEP_CALL(blepLevelOver, out, store, n, level, off, lead);
 }
 
+/// Whether the wide kernels are the ones in use: always in AVX2 builds, by
+/// the run-time check in x86-64 baseline builds, never elsewhere.
+[[nodiscard]] inline bool blepKernelsWide() noexcept
+{
+#if defined(DSPARK_BLEP_WIDE)
+    return true;
+#elif defined(DSPARK_BLEP_WIDE_DISPATCHED)
+    return simd::isRuntimeDispatchActive();
+#else
+    return false;
+#endif
+}
+
 /// The store moved back by `shift` slots, `live` of them, and cleared
 /// behind them; and its first `slots` slots cleared (whole groups: see
-/// blepMoveBack() and blepClear()).
+/// blepMoveBack() and blepClear()). With the wide kernels' own registers
+/// where those are in use (a library copy with wider ones, waiting for the
+/// slots just written, holds them back); with the library's copy and fill
+/// elsewhere, which there cost less than a loop of narrow registers.
 template <typename T>
 inline void moveBackBlepStore(T* store, int shift, int live) noexcept
 {
-    DSPARK_BLEP_CALL(blepMoveBack, store, shift, live);
+#if defined(DSPARK_BLEP_WIDE) || defined(DSPARK_BLEP_WIDE_DISPATCHED)
+    if (blepKernelsWide())
+    {
+        blep_avx2::blepMoveBack(store, shift, live);
+        return;
+    }
+#endif
+    std::copy_n(store + shift, static_cast<size_t>(live), store);
+    std::fill_n(store + live, static_cast<size_t>(shift), T(0));
 }
 
 template <typename T>
 inline void clearBlepStore(T* store, int slots) noexcept
 {
-    DSPARK_BLEP_CALL(blepClear, store, slots);
+#if defined(DSPARK_BLEP_WIDE) || defined(DSPARK_BLEP_WIDE_DISPATCHED)
+    if (blepKernelsWide())
+    {
+        blep_avx2::blepClear(store, slots);
+        return;
+    }
+#endif
+    std::fill_n(store, static_cast<size_t>(slots), T(0));
 }
 
 /// out[k] = value for k < n.

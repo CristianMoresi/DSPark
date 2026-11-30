@@ -164,6 +164,32 @@ void operator delete[](void* p, std::align_val_t a) noexcept { ::operator delete
 void operator delete(void* p, std::size_t, std::align_val_t a) noexcept { ::operator delete(p, a); }
 void operator delete[](void* p, std::size_t, std::align_val_t a) noexcept { ::operator delete(p, a); }
 
+// The non-throwing forms, as the standard defines them: the throwing form,
+// and null where it throws. Replaced with the others so that a block they
+// hand out goes back through the matching release above, and so that a
+// failure injected at their turn reaches the code that asked without
+// throwing.
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept
+{
+    try { return ::operator new[](size); } catch (...) { return nullptr; }
+}
+void* operator new(std::size_t size, std::align_val_t a, const std::nothrow_t&) noexcept
+{
+    try { return ::operator new(size, a); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, std::align_val_t a, const std::nothrow_t&) noexcept
+{
+    try { return ::operator new[](size, a); } catch (...) { return nullptr; }
+}
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete[](p); }
+void operator delete(void* p, std::align_val_t a, const std::nothrow_t&) noexcept { ::operator delete(p, a); }
+void operator delete[](void* p, std::align_val_t a, const std::nothrow_t&) noexcept { ::operator delete[](p, a); }
+
 DSPARK_TEST(SpectrumAnalyzer_recovers_after_failed_prepare_allocation)
 {
     namespace fa = dspark_test_failing_alloc;

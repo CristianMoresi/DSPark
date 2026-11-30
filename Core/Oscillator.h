@@ -95,14 +95,18 @@
 // MSVC decides about getNextSample() by its size and leaves polyBlep() as a
 // call (two per sample of a PolyBLEP pulse or triangle). There both are
 // forced into their callers, and the minBLEP path stays a function of its
-// own so that what is inlined into a caller's loop remains small. The other
-// compilers already inline all three.
+// own so that what is inlined into a caller's loop remains small. GCC and
+// Clang inline all three by themselves until the code grows past their
+// limits, and then leave a call in every sample: there getNextSample() and
+// the minBLEP path are forced into their callers (DSPARK_OSC_GNU_INLINE).
 #if defined(_MSC_VER) && !defined(__clang__)
   #define DSPARK_OSC_OUTLINE DSPARK_NOINLINE
   #define DSPARK_OSC_MSVC_INLINE __forceinline
+  #define DSPARK_OSC_GNU_INLINE
 #else
   #define DSPARK_OSC_OUTLINE
   #define DSPARK_OSC_MSVC_INLINE inline
+  #define DSPARK_OSC_GNU_INLINE __attribute__((always_inline))
 #endif
 
 // Marks a value as rounded here: the compiler may not fuse the product that
@@ -483,16 +487,22 @@ public:
      *         minBLEP edges (the default, and hard sync) ring to ~1.45x full
      *         scale -- Gibbs, see setAntiAliasing().
      */
-    [[nodiscard]] DSPARK_OSC_MSVC_INLINE T getNextSample() noexcept
+    [[nodiscard]] DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE T getNextSample() noexcept
     {
-        // The branches taken once or twice a cycle (a correction, a wrap) are
-        // marked unlikely here and in polyBlep(): the compiler then lays the
-        // run of every other sample out straight, wherever this is inlined.
-        if (special_) [[unlikely]]
-            return nextSpecialSample();
-        if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
-            return nextMinBlepSample();
-        return nextPlainSample();
+        // One byte holds the whole decision, kept with the settings (see
+        // refreshBlockPath()): a single jump to the code of the waveform and
+        // the correction as set, not a test of each setting every sample.
+        switch (samplePath_)
+        {
+            case kSampleTable + 1: return tableSample<Waveform::Saw>();
+            case kSampleTable + 2: return tableSample<Waveform::Square>();
+            case kSampleTable + 3: return tableSample<Waveform::Triangle>();
+            case kSamplePlain + 0: return plainSample<Waveform::Sine>();
+            case kSamplePlain + 1: return plainSample<Waveform::Saw>();
+            case kSamplePlain + 2: return plainSample<Waveform::Square>();
+            case kSamplePlain + 3: return plainSample<Waveform::Triangle>();
+            default:               return nextSpecialSample();
+        }
     }
 
     /**
@@ -501,6 +511,20 @@ public:
      *        needs one at a time.
      */
     [[nodiscard]] DSPARK_OSC_INLINE T nextPlainSample() noexcept
+    {
+        switch (waveform_)
+        {
+            case Waveform::Sine:     return plainSample<Waveform::Sine>();
+            case Waveform::Saw:      return plainSample<Waveform::Saw>();
+            case Waveform::Square:   return plainSample<Waveform::Square>();
+            case Waveform::Triangle: return plainSample<Waveform::Triangle>();
+        }
+        return T(0);
+    }
+
+    /** @brief nextPlainSample() for the waveform @p W. */
+    template <Waveform W>
+    [[nodiscard]] DSPARK_OSC_INLINE T plainSample() noexcept
     {
         // The phase is advanced and stored first, and the waveform is worked
         // out from the value it had: the next sample's read of the phase then
@@ -512,46 +536,43 @@ public:
         if (next >= 1.0) [[unlikely]] next -= 1.0;
         phase_ = next;
 
-        switch (waveform_)
+        if constexpr (W == Waveform::Sine)
         {
-            case Waveform::Sine:
-                // fastSin: minimax error ~2e-7 in float / 4e-9 in double
-                // (-135 / -168 dB), 3-6x faster than std::sin.
-                return static_cast<T>(fastSin(ph * twoPi<Phase>));
-
-            case Waveform::Saw:
-                return static_cast<T>(2.0 * ph - 1.0 - polyBlep(ph, inc));
-
-            case Waveform::Square:
-            {
-                Phase raw = (ph < pulseWidth_) ? 1.0 : -1.0;
-                raw += polyBlep(ph, inc);
-
-                // Phase relative to the falling edge at pulseWidth_ (optimized
-                // shift without std::fmod; 0.5 for the symmetric square).
-                Phase halfPhase = ph + (1.0 - static_cast<Phase>(pulseWidth_));
-                if (halfPhase >= 1.0) halfPhase -= 1.0;
-
-                raw -= polyBlep(halfPhase, inc);
-                return static_cast<T>(raw - static_cast<Phase>(pulseDc_));
-            }
-
-            case Waveform::Triangle:
-            {
-                Phase raw = (ph < 0.5) ? 1.0 : -1.0;
-                raw += polyBlep(ph, inc);
-
-                Phase halfPhase = ph + 0.5;
-                if (halfPhase >= 1.0) halfPhase -= 1.0;
-                raw -= polyBlep(halfPhase, inc);
-
-                // Leaky integration for analog-style triangle. The recursion
-                // runs in double (framework rule for recursive state): with a
-                // float accumulator, slow LFO rates quantise near the peaks.
-                return static_cast<T>(tri_.step(inc, 1.0 - inc, raw)) * triNorm_;
-            }
+            // fastSin: minimax error ~2e-7 in float / 4e-9 in double
+            // (-135 / -168 dB), 3-6x faster than std::sin.
+            return static_cast<T>(fastSin(ph * twoPi<Phase>));
         }
-        return T(0);
+        else if constexpr (W == Waveform::Saw)
+        {
+            return static_cast<T>(2.0 * ph - 1.0 - polyBlep(ph, inc));
+        }
+        else if constexpr (W == Waveform::Square)
+        {
+            Phase raw = (ph < pulseWidth_) ? 1.0 : -1.0;
+            raw += polyBlep(ph, inc);
+
+            // Phase relative to the falling edge at pulseWidth_ (optimized
+            // shift without std::fmod; 0.5 for the symmetric square).
+            Phase halfPhase = ph + (1.0 - static_cast<Phase>(pulseWidth_));
+            if (halfPhase >= 1.0) halfPhase -= 1.0;
+
+            raw -= polyBlep(halfPhase, inc);
+            return static_cast<T>(raw - static_cast<Phase>(pulseDc_));
+        }
+        else
+        {
+            Phase raw = (ph < 0.5) ? 1.0 : -1.0;
+            raw += polyBlep(ph, inc);
+
+            Phase halfPhase = ph + 0.5;
+            if (halfPhase >= 1.0) halfPhase -= 1.0;
+            raw -= polyBlep(halfPhase, inc);
+
+            // Leaky integration for analog-style triangle. The recursion
+            // runs in double (framework rule for recursive state): with a
+            // float accumulator, slow LFO rates quantise near the peaks.
+            return static_cast<T>(tri_.step(inc, 1.0 - inc, raw)) * triNorm_;
+        }
     }
 
     /**
@@ -592,7 +613,7 @@ public:
                 i += renderQuiet(buffer + i, numSamples - i);
                 // The samples next to a discontinuity, one at a time, here:
                 // what getNextSample() returns for them.
-                if (i < numSamples) buffer[i++] = nextPlainSample();
+                if (i < numSamples) buffer[i++] = nextPlainEdge();
             }
             return;
         }
@@ -666,13 +687,30 @@ private:
      * bit for bit on targets with a fused multiply-add too. (Left to itself
      * a compiler fuses whichever product it meets first, and that changes
      * with the code around the expression.)
+     *
+     * Two layouts of the same state. In the object (TriangleState) every
+     * value has 16 bytes of its own: getNextSample() stores them every
+     * sample, and a compiler that pairs two adjacent stores into one 16-byte
+     * store leaves the next sample loading half of it, which processors
+     * forward from the store late; on GCC the triangle's sample cost an
+     * eighth more that way. A block's loop works on a compact copy
+     * (TriangleRun) that stays in registers.
      */
-    struct TriangleState
+    template <bool Apart>
+    struct TriangleStateOf
     {
-        double last = 0.0;     ///< y[n-1], the integrator's output.
-        double before = 0.0;   ///< y[n-2].
-        double carry = 0.0;    ///< inc[n-1] x[n-1].
-        double leak = 1.0;     ///< a[n-1].
+        static constexpr std::size_t kSlot = Apart ? 16 : alignof(double);
+        alignas(kSlot) double last = 0.0;     ///< y[n-1], the integrator's output.
+        alignas(kSlot) double before = 0.0;   ///< y[n-2].
+        alignas(kSlot) double carry = 0.0;    ///< inc[n-1] x[n-1].
+        alignas(kSlot) double leak = 1.0;     ///< a[n-1].
+
+        TriangleStateOf() = default;
+        template <bool Other>
+        explicit TriangleStateOf(const TriangleStateOf<Other>& s) noexcept
+            : last(s.last), before(s.before), carry(s.carry), leak(s.leak)
+        {
+        }
 
         /** @brief The next output for the increment @p inc, its leak @p leakNow
          *         (1 - inc) and the drive @p x. */
@@ -709,6 +747,11 @@ private:
             before = last / leak;
         }
     };
+    using TriangleState = TriangleStateOf<true>;
+    using TriangleRun = TriangleStateOf<false>;
+
+    /** @brief nextPlainSample() for processBlock(): out of line on MSVC. */
+    [[nodiscard]] DSPARK_OSC_OUTLINE T nextPlainEdge() noexcept { return nextPlainSample(); }
 
     /** @brief The decay steady() takes for the leak @p leakNow. */
     [[nodiscard]] static DSPARK_OSC_INLINE double triangleDecay(double leakNow) noexcept
@@ -795,14 +838,29 @@ private:
     static constexpr std::uint8_t kPathTable = 0;
     static constexpr std::uint8_t kPathPoly = 1;
     static constexpr std::uint8_t kPathOther = 2;
+    /// Which way getNextSample() takes (samplePath_): the table's code for
+    /// the waveform w at kSampleTable + w, the PolyBLEP's or the sine's at
+    /// kSamplePlain + w, nextSpecialSample() at kSampleSpecial (w the
+    /// Waveform's value).
+    static constexpr std::uint8_t kSampleTable = 0;
+    static constexpr std::uint8_t kSamplePlain = 4;
+    static constexpr std::uint8_t kSampleSpecial = 8;
 
-    /** @brief blockPath_ and polyLimit_ for the settings as they are: after
-     *         every change of the waveform, the correction or special_. */
+    /** @brief blockPath_, samplePath_ and polyLimit_ for the settings as
+     *         they are: after every change of the waveform, the correction
+     *         or special_. */
     void refreshBlockPath() noexcept
     {
         if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
         else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
         polyLimit_ = (waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
+        static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
+                      "samplePath_ counts on the order of the waveforms");
+        const auto w = static_cast<std::uint8_t>(waveform_);
+        if (special_) samplePath_ = kSampleSpecial;
+        else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
+            samplePath_ = static_cast<std::uint8_t>(kSampleTable + w);
+        else samplePath_ = static_cast<std::uint8_t>(kSamplePlain + w);
     }
 
     /// Samples to a run between a pulse's discontinuities from which it is
@@ -953,7 +1011,7 @@ private:
             case Waveform::Triangle:
             {
                 if (n <= 0) break;
-                TriangleState tri = tri_;
+                TriangleRun tri(tri_);
                 const T norm = triNorm_;
                 const T level = high ? T(1) : T(-1);
                 const double inc = phaseInc_, leak = 1.0 - inc;
@@ -964,7 +1022,7 @@ private:
                     const T raw = level + slots[k];
                     out[k] = static_cast<T>(tri.steady(inc, leak, decay, static_cast<double>(raw))) * norm;
                 }
-                tri_ = tri;
+                tri_ = TriangleState(tri);
                 break;
             }
             case Waveform::Sine:
@@ -1230,7 +1288,7 @@ private:
             case Waveform::Triangle:
             {
                 if (q == 0) break;
-                TriangleState tri = tri_;
+                TriangleRun tri(tri_);
                 const T norm = triNorm_;
                 const double drive = static_cast<double>(ph < 0.5 ? T(1) : T(-1));
                 const double leak = 1.0 - inc;
@@ -1238,7 +1296,7 @@ private:
                 const double decay = triangleDecay(leak);
                 for (size_t k = 1; k < q; ++k)
                     out[k] = static_cast<T>(tri.steady(inc, leak, decay, drive)) * norm;
-                tri_ = tri;
+                tri_ = TriangleState(tri);
                 break;
             }
             case Waveform::Sine:
@@ -1310,13 +1368,13 @@ private:
                 Phase level = 0.0;
                 q = polyZone(0.5, level);
                 if (q == 0) break;
-                TriangleState tri = tri_;
+                TriangleRun tri(tri_);
                 const double leak = 1.0 - inc;
                 out[0] = static_cast<T>(tri.step(inc, leak, level)) * norm;
                 const double decay = triangleDecay(leak);
                 for (size_t j = 1; j < q; ++j)
                     out[j] = static_cast<T>(tri.steady(inc, leak, decay, level)) * norm;
-                tri_ = tri;
+                tri_ = TriangleState(tri);
                 break;
             }
         }
@@ -1443,54 +1501,66 @@ private:
      * residual of each edge crossed inside the interval (at most one: the
      * increment is clamped to 0.5).
      */
-    [[nodiscard]] DSPARK_OSC_OUTLINE T nextMinBlepSample() noexcept
+    [[nodiscard]] DSPARK_OSC_GNU_INLINE T nextMinBlepSample() noexcept
     {
-        // The waveform is decided once, and each one is a straight run:
-        // this is the path of every sample. The interval's discontinuities
-        // are handled out of line (an edge comes once or twice a cycle; an
-        // increment of zero crosses nothing, the phase does not move).
+        switch (waveform_)
+        {
+            case Waveform::Saw:      return tableSample<Waveform::Saw>();
+            case Waveform::Square:   return tableSample<Waveform::Square>();
+            case Waveform::Triangle: return tableSample<Waveform::Triangle>();
+            case Waveform::Sine:     break;   // the sine has no discontinuity: never sent here
+        }
+        return T(0);
+    }
+
+    /** @brief nextMinBlepSample() for the waveform @p W. */
+    template <Waveform W>
+    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept
+    {
+        // Each waveform is a straight run: this is the path of every sample.
+        // The interval's discontinuities are handled out of line (an edge
+        // comes once or twice a cycle; an increment of zero crosses nothing,
+        // the phase does not move). The pulse and the triangle look for one
+        // with a single comparison: against their falling edge while the
+        // phase is below it (which takes in the wrap too), against the wrap
+        // after it.
         const T pending = takeCorrection();
         const Phase old = phase_;
         const Phase next = old + phaseInc_;
         phase_ = next;
-        switch (waveform_)
+        if constexpr (W == Waveform::Saw)
         {
-            case Waveform::Saw:
-            {
-                // The ramp is delayed by the minBLEP's own low-frequency
-                // delay so the band-limited jumps and the slope stay
-                // time-aligned (see MinBlepTable::dcDelay): without this the
-                // saw carries a DC offset of 2 * dcDelay * f0 / fs. The term
-                // is kept ready (sawDelay_), one value for this path and for
-                // renderQuiet().
-                const T out = (static_cast<T>(2.0 * old - 1.0) + pending) - sawDelay_;
-                if (next >= 1.0) [[unlikely]] crossEdges(old);
-                return out;
-            }
-            case Waveform::Square:
-            {
-                const Phase edge = static_cast<Phase>(pulseWidth_);
-                const bool high = old < edge;
-                // AC-coupled pulse (pulseDc_ is zero at the 0.5 default).
-                const T out = ((high ? T(1) : T(-1)) + pending) - pulseDc_;
-                if ((high && next >= edge) || next >= 1.0) [[unlikely]] crossEdges(old);
-                return out;
-            }
-            case Waveform::Triangle:
-            {
-                // Leaky integration of the band-limited square (double state:
-                // framework rule for recursive state).
-                const bool high = old < 0.5;
-                const T raw = (high ? T(1) : T(-1)) + pending;
-                const double inc = phaseInc_;
-                const T out = static_cast<T>(tri_.step(inc, 1.0 - inc, static_cast<double>(raw))) * triNorm_;
-                if ((high && next >= 0.5) || next >= 1.0) [[unlikely]] crossEdges(old);
-                return out;
-            }
-            case Waveform::Sine:
-                break;   // the sine has no discontinuity: getNextSample() never sends it here
+            // The ramp is delayed by the minBLEP's own low-frequency delay so
+            // the band-limited jumps and the slope stay time-aligned (see
+            // MinBlepTable::dcDelay): without this the saw carries a DC offset
+            // of 2 * dcDelay * f0 / fs. The term is kept ready (sawDelay_),
+            // one value for this path and for renderQuiet().
+            const T out = (static_cast<T>(2.0 * old - 1.0) + pending) - sawDelay_;
+            if (next >= 1.0) [[unlikely]] crossEdges(old);
+            return out;
         }
-        return T(0);
+        else if constexpr (W == Waveform::Square)
+        {
+            const Phase edge = static_cast<Phase>(pulseWidth_);
+            const bool high = old < edge;
+            const Phase reach = high ? edge : 1.0;
+            // AC-coupled pulse (pulseDc_ is zero at the 0.5 default).
+            const T out = ((high ? T(1) : T(-1)) + pending) - pulseDc_;
+            if (next >= reach) [[unlikely]] crossEdges(old);
+            return out;
+        }
+        else
+        {
+            // Leaky integration of the band-limited square (double state:
+            // framework rule for recursive state).
+            const bool high = old < 0.5;
+            const Phase reach = high ? 0.5 : 1.0;
+            const T raw = (high ? T(1) : T(-1)) + pending;
+            const double inc = phaseInc_;
+            const T out = static_cast<T>(tri_.step(inc, 1.0 - inc, static_cast<double>(raw))) * triNorm_;
+            if (next >= reach) [[unlikely]] crossEdges(old);
+            return out;
+        }
     }
 
     /**
@@ -2571,6 +2641,7 @@ private:
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
     bool     special_    = false;    ///< syncOn_ or harmonic_: getNextSample() takes nextSpecialSample().
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
+    std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
 
     // Set up by prepare() and the setters.

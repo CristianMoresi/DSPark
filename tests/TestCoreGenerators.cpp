@@ -2475,6 +2475,57 @@ DSPARK_TEST(Oscillator_processBlock_matches_getNextSample_bit_for_bit)
     simd::setRuntimeDispatch(dispatch);
 }
 
+// getNextSample() takes its way from one byte kept with the settings (the
+// waveform, the correction, hard sync, the sum of harmonics). After any of
+// them changes and a reset(), it must give what an oscillator set that way
+// from the start gives, bit for bit: a change that did not reach the byte
+// would send the samples down another path.
+DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
+{
+    using Osc = Oscillator<float>;
+    using WF = Osc::Waveform;
+    using AA = Osc::AntiAliasing;
+    struct Setting
+    {
+        WF wave;
+        AA mode;
+        float sync;
+    };
+    std::vector<Setting> settings;
+    for (const WF w : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
+        for (const AA m : { AA::MinBLEP, AA::PolyBLEP })
+            for (const float s : { 0.0f, 2.7f })
+                settings.push_back({ w, m, s });
+    const auto setUp = [](Osc& o, const Setting& s) {
+        o.setWaveform(s.wave);
+        o.setAntiAliasing(s.mode);
+        o.setSyncRatio(s.sync);
+    };
+    long bad = 0;
+    // At 3520 Hz a steady saw, pulse or triangle becomes a sum of harmonics
+    // before the change.
+    for (const float f : { 220.0f, 3520.0f })
+        for (const Setting& from : settings)
+            for (const Setting& to : settings)
+            {
+                Osc moved, direct;
+                moved.prepare(48000.0);
+                moved.setFrequency(f);
+                setUp(moved, from);
+                moved.reset();
+                for (int i = 0; i < 6000; ++i) (void) moved.getNextSample();
+                setUp(moved, to);
+                moved.reset();
+                direct.prepare(48000.0);
+                direct.setFrequency(f);
+                setUp(direct, to);
+                direct.reset();
+                for (int i = 0; i < 2000; ++i)
+                    if (sampleBits(moved.getNextSample()) != sampleBits(direct.getNextSample())) ++bad;
+            }
+    EXPECT_EQ(bad, 0L);
+}
+
 // A waveform that has held its pitch is written as the sum of its harmonics
 // (Oscillator::enterHarmonic()), each the ideal waveform's times the
 // correction kernel's response: the same samples as the correction table

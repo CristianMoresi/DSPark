@@ -2540,8 +2540,8 @@ DSPARK_TEST(Oscillator_instances_stay_small)
         return (2 * static_cast<size_t>(MinBlepTable<float>::kTaps) + static_cast<size_t>(MinBlepTable<float>::kStoreMargin))
                    * sample + 512;
     };
-    EXPECT_LE(sizeof(Oscillator<float>), bound(sizeof(float)));
-    EXPECT_LE(sizeof(Oscillator<double>), bound(sizeof(double)));
+    EXPECT_TRUE(sizeof(Oscillator<float>) <= bound(sizeof(float)));
+    EXPECT_TRUE(sizeof(Oscillator<double>) <= bound(sizeof(double)));
     std::cout << "  an oscillator takes " << sizeof(Oscillator<float>) << " bytes in float and "
               << sizeof(Oscillator<double>) << " in double\n";
     // One that never sees MinBLEP mode keeps nothing more, and still plays;

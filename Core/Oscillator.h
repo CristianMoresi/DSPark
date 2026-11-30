@@ -568,9 +568,8 @@ public:
     {
         if (special_)
         {
-            if (!harmonic_) renderSamples(buffer, numSamples);
-            else if (harmonicKept()) renderHarmonic(buffer, numSamples);
-            else renderMinBlepBlock(buffer, numSamples);
+            if (harmonic_) renderHarmonic(buffer, numSamples);
+            else renderSamples(buffer, numSamples);
             return;
         }
         if (waveform_ == Waveform::Sine)
@@ -1942,6 +1941,11 @@ private:
     /** @brief getNextSample() while the waveform is a sum of harmonics. */
     [[nodiscard]] DSPARK_NOINLINE T nextHarmonicSample() noexcept
     {
+        if (!harm_) [[unlikely]]
+        {
+            dropHarmonic();
+            return nextMinBlepSample();
+        }
         if (harmPos_ == kHarmonicGroup)
         {
             harmLast_ = harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)];
@@ -1960,6 +1964,12 @@ private:
      *         buffer, and the start of one more. */
     void renderHarmonic(T* out, size_t n) noexcept
     {
+        if (!harm_) [[unlikely]]
+        {
+            dropHarmonic();
+            renderMinBlepBlock(out, n);
+            return;
+        }
         // The phase of the sample i of this call, exact on the phase grid:
         // the same value getNextSample() has there.
         const std::uint64_t u0 = unitsOf(phase_), du = unitsOf(phaseInc_);
@@ -1997,28 +2007,20 @@ private:
     }
 
     /** @brief getNextSample() under hard sync or as a sum of harmonics. */
-    [[nodiscard]] T nextSpecialSample() noexcept
-    {
-        if (!harmonic_) return nextSyncSample();
-        // Back on the correction table: the sum is only ever entered from
-        // it, with no sync.
-        if (!harmonicKept()) [[unlikely]] return nextMinBlepSample();
-        return nextHarmonicSample();
-    }
+    [[nodiscard]] T nextSpecialSample() noexcept { return harmonic_ ? nextHarmonicSample() : nextSyncSample(); }
 
     /**
-     * @brief Whether the sum's state is there. An oscillator copied while it
-     *        summed its harmonics, whose copy of the state could not be
-     *        allocated, goes back to the correction table here.
+     * @brief Back on the correction table for an oscillator copied while it
+     *        summed its harmonics, whose copy of the sum's state could not be
+     *        allocated. The sum is only ever entered from the table, with no
+     *        sync.
      */
-    [[nodiscard]] bool harmonicKept() noexcept
+    DSPARK_NOINLINE void dropHarmonic() noexcept
     {
-        if (harm_) [[likely]] return true;
         harmonic_ = false;
         special_ = syncOn_;
         if (!syncOn_) primeMinBlep();
         markPrimed();
-        return false;
     }
 
     /**

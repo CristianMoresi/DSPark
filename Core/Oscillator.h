@@ -733,8 +733,11 @@ private:
     /// corrections it works out before it adds them.
     static constexpr int kQueueLen = 16;
     /// Samples to a run between a pulse's discontinuities from which it is
-    /// written as a level, run by run (see renderOverStore()).
+    /// written as a level, run by run (see renderOverStore()): with the wide
+    /// kernels, and with the narrow ones, whose phase lanes take two samples
+    /// to a register and cost twice as much a sample.
     static constexpr int kLevelRun = 32;
+    static constexpr int kLevelRunNarrow = 16;
 
     /**
      * @brief processBlock() for the table-minBLEP Saw, Square and Triangle.
@@ -1062,7 +1065,7 @@ private:
                 // every sample from its phase. Long ones: a level from one
                 // discontinuity to the next, which costs less per sample and
                 // more per run.
-                if (m < kLevelRun * (cuts + 1))
+                if (m < (detail::blepKernelsWide() ? kLevelRun : kLevelRunNarrow) * (cuts + 1))
                 {
                     detail::pulseOverBlepStore(out, slots, m, u, du, laneSteps_.data(), edgeUnits, pulseDc_,
                                                added ? head & (kGroup - 1) : 0);
@@ -1183,7 +1186,7 @@ private:
      *
      * @return Samples written (0 when the next one is not such a sample).
      */
-    [[nodiscard]] size_t renderQuiet(T* out, size_t n) noexcept
+    [[nodiscard]] DSPARK_NOINLINE size_t renderQuiet(T* out, size_t n) noexcept
     {
         if (n == 0) return 0;
         n = std::min(n, kQuietCap);

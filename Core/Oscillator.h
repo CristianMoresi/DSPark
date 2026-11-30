@@ -1177,7 +1177,9 @@ private:
             {
                 Phase level = 0.0;
                 q = polyZone(fallingEdge(), level);
-                detail::fillBlep(out, static_cast<int>(q), static_cast<T>(level - static_cast<Phase>(pulseDc_)));
+                // Short runs at any pitch worth a block: written in place,
+                // with no kernel to call.
+                std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
                 break;
             }
 

@@ -24,12 +24,14 @@
 /// The slots of a correction's groups: those whose taps also take the fine
 /// part of their row where the table keeps one (below kBlepFineEnd), those
 /// that follow the row's curvature (below kBlepQuadEnd; the rest follow its
-/// slope alone), and the slots one correction is added over (kBlepSpan): the
+/// slope alone), and the most slots one correction is added over (kBlepSpan): the
 /// kernel's taps and a group more, whatever slot of its group the correction
 /// starts at. Multiples of a group's slots. See MinBlepTable.
 inline constexpr int kBlepFineEnd = 24;
 inline constexpr int kBlepQuadEnd = 96;
 inline constexpr int kBlepSpan = 136;
+/// The taps of a correction.
+inline constexpr int kBlepTaps = 128;
 
 /**
  * The lane operations of the correction kernel for rows and a store of S:
@@ -234,8 +236,9 @@ inline void blepSlopeTaps(const S* b, const float* d1, S* r, typename BlepRow<S>
     L::store(r, L::madd(w, L::loadSlopes(d1), blepWithRow<Sign, S>(L::load(r), L::load(b), half)));
 }
 
-/// blepAddTapered() for one sign of the jump (see blepWithRow()).
-template <int Sign, typename S>
+/// blepAddTapered() for one sign of the jump (see blepWithRow()), over
+/// kSpan slots.
+template <int Sign, int kSpan, typename S>
 inline void blepAddSigned(const S* b, const float* d1, std::ptrdiff_t curveAt, const S* fine, S halfJump, S weight,
                           S offset, S* r) noexcept
 {
@@ -256,31 +259,34 @@ inline void blepAddSigned(const S* b, const float* d1, std::ptrdiff_t curveAt, c
     }
     for (; k < kBlepQuadEnd; k += kWidth)
         blepCurveTaps<Sign, S>(b + k, d1 + k, d2 + k, r + k, half, w, t);
-    for (; k + 2 * kWidth <= kBlepSpan; k += 2 * kWidth)
+    for (; k + 2 * kWidth <= kSpan; k += 2 * kWidth)
     {
         blepSlopeTaps<Sign, S>(b + k, d1 + k, r + k, half, w);
         blepSlopeTaps<Sign, S>(b + k + kWidth, d1 + k + kWidth, r + k + kWidth, half, w);
     }
-    for (; k < kBlepSpan; k += kWidth)
+    for (; k < kSpan; k += kWidth)
         blepSlopeTaps<Sign, S>(b + k, d1 + k, r + k, half, w);
 }
 
 /**
- * Adds one correction to the store, over the kBlepSpan slots from r: whole
- * 32-byte groups, as many of them for every correction, so that the loops
- * below have nothing to mispredict.
+ * Adds one correction to the store from its slot `slot` on: whole registers
+ * counted from the store's slot 0, as many of them for every correction (a
+ * kernel's taps and a register more, whatever slot of its register the
+ * correction starts at), so that the loops below have nothing to
+ * mispredict. The slots of those registers beyond the kernel's taps are
+ * written back with their value unchanged.
  *
- * b is the row nearest the correction's sub-sample position, offset so that
- * b[0] is what the first slot of the first group takes: the correction's
- * first tap, or the zeros kept before it when it starts inside a group (the
- * zeros after its last tap fill the span). d1 is the row's slopes, offset
- * the same way, and its curvatures are curveAt further on. The table keeps
- * its rows at twice the residual. A tap is the row's times half the jump
- * (`halfJump`), plus what the position's distance from the row (`offset`,
- * in rows; `weight` is that distance times half the jump) moves it by:
- * along the row's slope and curvature below kBlepQuadEnd, along its slope
- * from there on. Where the table keeps a fine part of its rows (`fine` not
- * null, offset like b) the taps below kBlepFineEnd take it too.
+ * b is the row nearest the correction's sub-sample position, from its first
+ * tap: the kPad zeros kept before it are what a register that begins before
+ * the correction's first slot reads, and the zeros after its last tap fill
+ * the span. d1 is the row's slopes, the same way, and its curvatures are
+ * curveAt further on. The table keeps its rows at twice the residual. A tap
+ * is the row's times half the jump (`halfJump`), plus what the position's
+ * distance from the row (`offset`, in rows; `weight` is that distance times
+ * half the jump) moves it by: along the row's slope and curvature below
+ * kBlepQuadEnd, along its slope from there on (slots counted from the first
+ * register). Where the table keeps a fine part of its rows (`fine` not
+ * null) the taps below kBlepFineEnd take it too.
  *
  * A jump of 2 or -2, every discontinuity of a free-running saw, pulse or
  * triangle, adds or takes away the row itself: a product less a tap than
@@ -295,11 +301,19 @@ inline void blepAddSigned(const S* b, const float* d1, std::ptrdiff_t curveAt, c
  */
 template <typename S>
 inline void blepAddTapered(const S* b, const float* d1, std::ptrdiff_t curveAt, const S* fine, S halfJump, S weight,
-                           S offset, int sign, S* r) noexcept
+                           S offset, int sign, S* store, int slot) noexcept
 {
-    if (sign > 0) blepAddSigned<1, S>(b, d1, curveAt, fine, halfJump, weight, offset, r);
-    else if (sign < 0) blepAddSigned<-1, S>(b, d1, curveAt, fine, halfJump, weight, offset, r);
-    else blepAddSigned<0, S>(b, d1, curveAt, fine, halfJump, weight, offset, r);
+    constexpr int kWidth = BlepRow<S>::kWidth;
+    constexpr int kSpan = kBlepTaps + kWidth;
+    static_assert(kSpan <= kBlepSpan, "a correction stays inside the store's margin");
+    const int lead = slot & (kWidth - 1);
+    b -= lead;
+    d1 -= lead;
+    if (fine != nullptr) fine -= lead;
+    S* const r = store + (slot - lead);
+    if (sign > 0) blepAddSigned<1, kSpan, S>(b, d1, curveAt, fine, halfJump, weight, offset, r);
+    else if (sign < 0) blepAddSigned<-1, kSpan, S>(b, d1, curveAt, fine, halfJump, weight, offset, r);
+    else blepAddSigned<0, kSpan, S>(b, d1, curveAt, fine, halfJump, weight, offset, r);
 }
 
 /// The store brought back to its start: r[k] = r[k + shift] for k < live,

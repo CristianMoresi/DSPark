@@ -140,13 +140,13 @@ inline constexpr int kBlepFineEnd = blep_narrow::kBlepFineEnd;
 inline constexpr int kBlepQuadEnd = blep_narrow::kBlepQuadEnd;
 inline constexpr int kBlepSpan = blep_narrow::kBlepSpan;
 
-/// One correction into the store, over the kBlepSpan slots from r (see
+/// One correction into the store from its slot `slot` on (see
 /// blepAddTapered() in BlepKernels.inl).
 template <typename T>
 inline void addBlepTapered(const T* row, const float* slopes, std::ptrdiff_t curveAt, const T* fine, T halfJump,
-                           T weight, T offset, int sign, T* r) noexcept
+                           T weight, T offset, int sign, T* store, int slot) noexcept
 {
-    DSPARK_BLEP_CALL(blepAddTapered, row, slopes, curveAt, fine, halfJump, weight, offset, sign, r);
+    DSPARK_BLEP_CALL(blepAddTapered, row, slopes, curveAt, fine, halfJump, weight, offset, sign, store, slot);
 }
 
 /// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
@@ -450,13 +450,13 @@ public:
      *        `jump * residual(j + frac)` to `store[slot + j]` for every tap j.
      *
      * The form for a store kept linear from its head, as Oscillator keeps
-     * its own. The slots are rewritten in whole groups of 32 bytes counted
-     * from `store[0]` (eight float slots, four double ones), so that every
-     * later load of a group matches the instruction that stored it, and as
-     * many groups for every correction: the store must reach kStoreMargin
-     * slots beyond `slot + kTaps`, and what the groups hold outside the
-     * kTaps slots is written back with its value unchanged. Keep slot 0 on a
-     * 32-byte boundary and no group straddles a cache line.
+     * its own. The slots are rewritten in whole registers of the kernels in
+     * use counted from `store[0]` (16 or 32 bytes), so that every later load
+     * of them matches the instruction that stored it, and as many registers
+     * for every correction: the store must reach kStoreMargin slots beyond
+     * `slot + kTaps`, and what the registers hold outside the kTaps slots is
+     * written back with its value unchanged. Keep slot 0 on a 32-byte
+     * boundary and no register straddles a cache line.
      *
      * A correction's taps follow their row's curvature or its slope alone
      * according to the group they fall in (see the class description), so
@@ -500,10 +500,8 @@ public:
      *         addStepAt() for the store). */
     static void addPrepared(const Step& step, T* store, int slot) noexcept
     {
-        const int lead = slot & (detail::kBlepGroup<T> - 1);
-        detail::addBlepTapered(step.rows - lead, step.slopes - lead, static_cast<std::ptrdiff_t>(kCurveAt),
-                               step.fine != nullptr ? step.fine - lead : nullptr, step.half, step.weight, step.offset,
-                               step.sign, store + (slot - lead));
+        detail::addBlepTapered(step.rows, step.slopes, static_cast<std::ptrdiff_t>(kCurveAt), step.fine, step.half,
+                               step.weight, step.offset, step.sign, store, slot);
     }
 
     /**

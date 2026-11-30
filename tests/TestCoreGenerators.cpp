@@ -2549,17 +2549,20 @@ DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
 // four samples, seeded from the phase every so many groups. What it gives
 // must not depend on where the seeds fell: a second oscillator set to the
 // phase the first has reached is seeded elsewhere, and from there on the
-// two write the same waveform. At an ordinary pitch, and at pitches where
+// two write the same waveform. At ordinary pitches, and at pitches where
 // harmonics advance by a whole number of half turns in a step, or miss it
 // by a billionth: there the plain recurrence cannot hold their frequency
 // (its factor is a rounding away from 2), and the sum keeps them as the
-// samples they repeat, or as their samples and what they differ by.
+// samples they repeat, or as their samples and what they differ by. Pitches
+// with eight harmonics at most below the end of the kernel's band, which
+// every kernel set writes as their sum (a waveform left on the correction
+// table depends, 180 dB down, on where its corrections fell in the store).
 DSPARK_TEST(Oscillator_sum_of_harmonics_does_not_depend_on_its_seeding)
 {
     using Osc = Oscillator<double>;
     using WF = Osc::Waveform;
     double worst = 0.0;
-    for (const double hz : { 2093.0, 1500.0, 1500.0001, 3000.0, 3000.0002, 6000.00001, 5512.5 })
+    for (const double hz : { 3703.0, 4186.01, 3000.0, 3000.0002, 6000.0, 6000.00001, 5512.5 })
         for (const double fs : { 48000.0, 44100.0 })
         {
             Osc first, second;

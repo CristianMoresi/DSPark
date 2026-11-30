@@ -1526,7 +1526,7 @@ private:
         // Saw, pulse, square of half width, triangle: with four samples to
         // a register (the sum is taken in double precision), with two, and
         // with no vector registers at all.
-        static constexpr int kLimits[3][4] = { { 14, 21, 14, 21 }, { 7, 12, 7, 10 }, { 6, 8, 6, 7 } };
+        static constexpr int kLimits[3][4] = { { 14, 21, 14, 21 }, { 7, 14, 7, 7 }, { 6, 8, 6, 7 } };
         const int lanes = harmonicLanes();
         const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? 1 : 2];
         switch (waveform_)

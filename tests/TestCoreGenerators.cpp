@@ -2552,8 +2552,8 @@ DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
 // two write the same waveform. At an ordinary pitch, and at pitches where
 // harmonics advance by a whole number of half turns in a step, or miss it
 // by a billionth: there the plain recurrence cannot hold their frequency
-// (its factor is a rounding away from 2), and the sum keeps them as their
-// samples and what they differ by.
+// (its factor is a rounding away from 2), and the sum keeps them as the
+// samples they repeat, or as their samples and what they differ by.
 DSPARK_TEST(Oscillator_sum_of_harmonics_does_not_depend_on_its_seeding)
 {
     using Osc = Oscillator<double>;

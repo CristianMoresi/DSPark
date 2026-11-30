@@ -149,17 +149,17 @@ namespace detail {
 /// harmonicGroupKernel() in detail/HarmonicKernels.inl), on the kernel set
 /// in use.
 template <typename T>
-inline void harmonicGroup(T* out, double* state, const double* turns, const double* slow, int fastSlots,
-                          int slowSlots) noexcept
+inline void harmonicGroup(T* out, double* state, const double* turns, double* slowState, const double* slowFactors,
+                          const double* still, int fastSlots, bool slowPass) noexcept
 {
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::isRuntimeDispatchActive())
     {
-        simd::avx2::harmonicGroupKernel(out, state, turns, slow, fastSlots, slowSlots);
+        simd::avx2::harmonicGroupKernel(out, state, turns, slowState, slowFactors, still, fastSlots, slowPass);
         return;
     }
 #endif
-    simd::harmonicGroupKernel(out, state, turns, slow, fastSlots, slowSlots);
+    simd::harmonicGroupKernel(out, state, turns, slowState, slowFactors, still, fastSlots, slowPass);
 }
 
 } // namespace detail
@@ -1475,17 +1475,21 @@ private:
     static constexpr int kHarmonicGroup = simd::kHarmonicGroup;
     static constexpr int kHarmonicStep = simd::kHarmonicStep;
     static constexpr int kHarmonicPass = simd::kHarmonicPass;
-    /// Harmonics the kernel's state has room for: those of kMaxHarmonics
-    /// terms in whole passes of each of its two kinds.
-    static constexpr int kHarmonicSlots = 4 * kHarmonicPass;
+    static constexpr int kHarmonicSlowPass = simd::kHarmonicSlowPass;
     static_assert(kMaxHarmonics % kHarmonicPass == 0, "the terms fill whole passes");
     /// Groups from one seeding of the harmonics from the phase to the next.
-    /// What a harmonic's recurrence drifts by in between stays below 1e-11
+    /// What a harmonic's recurrence drifts by in between stays below 2e-11
     /// of it (see seedHarmonics()).
-    static constexpr int kHarmonicReseed = 16;
+    static constexpr int kHarmonicReseed = 64;
     /// A harmonic that advances by a whole number of half turns in a step,
-    /// to within this many of them, is kept in the kernel's second form.
-    static constexpr double kHarmonicSlowBand = 1.0 / 256.0;
+    /// to within this many of them, is kept in the kernel's second form;
+    /// one within a rounding of it repeats its samples and is kept as them.
+    static constexpr double kHarmonicSlowBand = 1.0 / 512.0;
+    static constexpr double kHarmonicExact = 0x1p-50;
+    /// harmTermSlot_: the term is kept in the second form (and the slot
+    /// follows), or as the samples it repeats (and bit 0 is its sign).
+    static constexpr unsigned kTermSlow = 0x40u;
+    static constexpr unsigned kTermStill = 0x80u;
     static constexpr int kNeverSteady = 0x7fffffff;
 
     /** @brief Whether the waveform as set is worth writing as a sum of
@@ -1522,7 +1526,7 @@ private:
         // Saw, pulse, square of half width, triangle: with four samples to
         // a register (the sum is taken in double precision), with two, and
         // with no vector registers at all.
-        static constexpr int kLimits[3][4] = { { 14, 21, 21, 21 }, { 12, 21, 13, 15 }, { 6, 8, 6, 7 } };
+        static constexpr int kLimits[3][4] = { { 14, 21, 14, 21 }, { 7, 12, 7, 10 }, { 6, 8, 6, 7 } };
         const int lanes = harmonicLanes();
         const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? 1 : 2];
         switch (waveform_)
@@ -1620,28 +1624,41 @@ private:
         const int top = std::min(static_cast<int>(kHarmonicEnd / inc), (odd ? 2 : 1) * kMaxHarmonics);
         const int count = odd ? (top + 1) / 2 : top;
         const Phase width = fallingEdge();
-        // A harmonic advances by 8 k inc half turns in a step. Those within
-        // kHarmonicSlowBand of a whole number of them go to the kernel's
-        // second form (see harmonicSlowPass()), as many as one pass holds:
-        // there are that few even where the pitch divides the sample rate.
-        bool slowTerm[kMaxHarmonics] = {};
-        int slowCount = 0;
+        // A harmonic advances by 8 k inc half turns in a step. One that
+        // advances by a whole number of them repeats its samples at every
+        // step and takes no recurrence (kind 2). One within
+        // kHarmonicSlowBand of that goes to the kernel's second form (kind
+        // 1), which has room for two of each sign: there are no more even
+        // where the pitch divides the sample rate. The rest follow the
+        // plain recurrence (kind 0).
+        std::uint8_t kind[kMaxHarmonics] = {};
+        int fastCount = 0, slowPlus = 0, slowMinus = 0;
         for (int n = 1; n <= count; ++n)
         {
             const double halfTurns = 8.0 * static_cast<double>(odd ? 2 * n - 1 : n) * inc;
-            if (std::abs(halfTurns - std::floor(halfTurns + 0.5)) < kHarmonicSlowBand && slowCount < kHarmonicPass)
+            const double whole = std::floor(halfTurns + 0.5);
+            const double off = std::abs(halfTurns - whole);
+            int& used = (std::fmod(whole, 2.0) != 0.0) ? slowMinus : slowPlus;
+            if (off <= kHarmonicExact * halfTurns)
             {
-                slowTerm[n - 1] = true;
-                ++slowCount;
+                kind[n - 1] = 2;
+            }
+            else if (off < kHarmonicSlowBand && used < kHarmonicSlowPass / 2)
+            {
+                kind[n - 1] = 1;
+                ++used;
+            }
+            else
+            {
+                ++fastCount;
             }
         }
-        const int fastCount = count - slowCount;
-        const int fastSlots = (fastCount + kHarmonicPass - 1) / kHarmonicPass * kHarmonicPass;
         harmState_.fill(0.0);
         harmTurns_.fill(0.0);
-        harmSlow_.fill(0.0);
+        harmSlowState_.fill(0.0);
+        harmSlowFactors_.fill(0.0);
         harmTermSlot_.fill(std::uint8_t(0));
-        int fastAt = 0, slowAt = 0;
+        int fastAt = 0, plusAt = 0, minusAt = 0;
         for (int n = 1; n <= count; ++n)
         {
             const int k = odd ? 2 * n - 1 : n;
@@ -1676,38 +1693,41 @@ private:
             harmCoef_[2 * term] = dr * scale;
             harmCoef_[2 * term + 1] = di * scale;
 
-            // What the kernel multiplies by at every step.
+            // What the kernel multiplies by at every step, and where the
+            // term is kept.
             const double halfTurns = 8.0 * static_cast<double>(k) * inc;
-            if (!slowTerm[term])
+            const double whole = std::floor(halfTurns + 0.5);
+            const bool minus = std::fmod(whole, 2.0) != 0.0;
+            if (kind[term] == 0)
             {
                 const auto slot = static_cast<size_t>(fastAt++);
                 harmTermSlot_[term] = static_cast<std::uint8_t>(slot);
-                const double turn = 2.0 * std::cos(pi<double> * halfTurns);
-                for (size_t copy = 0; copy < 4; ++copy) harmTurns_[4 * slot + copy] = turn;
+                const double factor = 2.0 * std::cos(pi<double> * halfTurns);
+                for (size_t copy = 0; copy < 4; ++copy) harmTurns_[4 * slot + copy] = factor;
+            }
+            else if (kind[term] == 1)
+            {
+                // 1 - kappa and kappa, kappa = 4 sin^2 of half of what the
+                // advance is off the half turns by.
+                const double half = std::sin(0.5 * pi<double> * (halfTurns - whole));
+                const double kappa = 4.0 * half * half;
+                const auto slot = static_cast<size_t>(minus ? kHarmonicSlowPass / 2 + minusAt++ : plusAt++);
+                harmTermSlot_[term] = static_cast<std::uint8_t>(kTermSlow | slot);
+                for (size_t copy = 0; copy < 4; ++copy)
+                {
+                    harmSlowFactors_[8 * slot + copy] = 1.0 - kappa;
+                    harmSlowFactors_[8 * slot + 4 + copy] = kappa;
+                }
             }
             else
             {
-                // sign (1 - kappa), -sign kappa and sign, kappa = 4 sin^2 of
-                // half of what the advance is off the half turns by.
-                const double whole = std::floor(halfTurns + 0.5);
-                const double sign = (std::fmod(whole, 2.0) != 0.0) ? -1.0 : 1.0;
-                const double half = std::sin(0.5 * pi<double> * (halfTurns - whole));
-                const double kappa = 4.0 * half * half;
-                const auto place = static_cast<size_t>(slowAt++);
-                const auto slot = static_cast<size_t>(fastSlots) + place;
-                harmTermSlot_[term] = static_cast<std::uint8_t>(slot);
-                for (size_t copy = 0; copy < 4; ++copy)
-                {
-                    harmTurns_[4 * slot + copy] = sign * (1.0 - kappa);
-                    harmSlow_[8 * place + copy] = -sign * kappa;
-                    harmSlow_[8 * place + 4 + copy] = sign;
-                }
+                harmTermSlot_[term] = static_cast<std::uint8_t>(kTermStill | (minus ? 1u : 0u));
             }
         }
         harmCount_ = count;
         harmOdd_ = odd;
-        harmFastSlots_ = fastSlots;
-        harmSlowSlots_ = (slowCount != 0) ? kHarmonicPass : 0;
+        harmFastSlots_ = (fastCount + kHarmonicPass - 1) / kHarmonicPass * kHarmonicPass;
+        harmSlowPass_ = (slowPlus + slowMinus) != 0;
         // The first group seeds the harmonics from the phase.
         harmGroups_ = kHarmonicReseed;
 
@@ -1728,10 +1748,10 @@ private:
      * the harmonic's phasor, which is the fundamental's to the power of the
      * harmonic's number: one cosine and one sine for the phase, another pair
      * for the increment, and products from there on. Between two seedings a
-     * recurrence gathers its roundings, at most kHarmonicReseed groups of
-     * them, each no larger than 2^-53 of the harmonic times the steps taken
-     * since: below 1e-11 of it, where the kernel in double precision leaves
-     * its own stopband 150 dB down.
+     * recurrence gathers its roundings, kHarmonicReseed groups of them at
+     * most, and what its factor is off the harmonic's own by: together below
+     * 2e-11 of the harmonic, where the kernel in double precision leaves its
+     * own stopband 150 dB down.
      */
     DSPARK_NOINLINE void seedHarmonics(Phase phase) noexcept
     {
@@ -1744,7 +1764,7 @@ private:
         const double wgr = odd ? wr * wr - wi * wi : wr, wgi = odd ? 2.0 * wr * wi : wi;
         double kr = zr, ki = zi;      // the fundamental's phasor to the harmonic's number
         double ur = wr, ui = wi;      // the harmonic's turn from one sample to the next
-        const auto fastSlots = static_cast<size_t>(harmFastSlots_);
+        harmStill_.fill(0.0);
         for (int n = 1; n <= harmCount_; ++n)
         {
             const auto term = static_cast<size_t>(n - 1);
@@ -1756,29 +1776,48 @@ private:
             const double u3r = u2r * ur - u2i * ui, u3i = u2r * ui + u2i * ur;
             const double u4r = u2r * u2r - u2i * u2i, u4i = 2.0 * u2r * u2i;
             const double lr[4] = { 1.0, ur, u2r, u3r }, li[4] = { 0.0, ui, u2i, u3i };
-            const auto slot = static_cast<size_t>(harmTermSlot_[term]);
-            double* const state = harmState_.data() + 8 * slot;
+            double first[4];
             for (size_t l = 0; l < 4; ++l)
-                state[l] = er * li[l] + ei * lr[l];
-            if (slot < fastSlots)
+                first[l] = er * li[l] + ei * lr[l];
+            const unsigned place = harmTermSlot_[term];
+            if ((place & kTermStill) != 0)
             {
-                // The step before: four samples back, e w^(l - 4).
-                const double br = er * u4r + ei * u4i, bi = ei * u4r - er * u4i;
+                // The same four samples at every step, with the sign of its
+                // half turns on the odd ones.
+                const double sign = ((place & 1u) != 0) ? -1.0 : 1.0;
                 for (size_t l = 0; l < 4; ++l)
-                    state[4 + l] = br * li[l] + bi * lr[l];
+                {
+                    harmStill_[l] += first[l];
+                    harmStill_[4 + l] += sign * first[l];
+                }
             }
-            else
+            else if ((place & kTermSlow) != 0)
             {
                 // What the step differs by from the one before, with the
-                // turn's sign: e w^l (1 - e^(-j eta)), eta what the advance
-                // is off the half turns by.
+                // sign of its half turns taken out: e w^l (1 - e^(-j eta)),
+                // eta what the advance is off the half turns by.
+                double* const state = harmSlowState_.data() + 8 * static_cast<size_t>(place & 0x3fu);
                 const double halfTurns = 8.0 * static_cast<double>(odd ? 2 * n - 1 : n) * phaseInc_;
                 const double eta = pi<double> * (halfTurns - std::floor(halfTurns + 0.5));
                 const double half = std::sin(0.5 * eta);
                 const double qr = 2.0 * half * half, qi = std::sin(eta);
                 const double dr = er * qr - ei * qi, di = er * qi + ei * qr;
                 for (size_t l = 0; l < 4; ++l)
+                {
+                    state[l] = first[l];
                     state[4 + l] = dr * li[l] + di * lr[l];
+                }
+            }
+            else
+            {
+                // The step before: four samples back, e w^(l - 4).
+                double* const state = harmState_.data() + 8 * static_cast<size_t>(place);
+                const double br = er * u4r + ei * u4i, bi = ei * u4r - er * u4i;
+                for (size_t l = 0; l < 4; ++l)
+                {
+                    state[l] = first[l];
+                    state[4 + l] = br * li[l] + bi * lr[l];
+                }
             }
             const double nr = kr * zgr - ki * zgi;
             ki = kr * zgi + ki * zgr;
@@ -1821,8 +1860,8 @@ private:
             harmGroups_ = 0;
         }
         ++harmGroups_;
-        detail::harmonicGroup(dst, harmState_.data(), harmTurns_.data(), harmSlow_.data(), harmFastSlots_,
-                              harmSlowSlots_);
+        detail::harmonicGroup(dst, harmState_.data(), harmTurns_.data(), harmSlowState_.data(), harmSlowFactors_.data(),
+                              harmStill_.data(), harmFastSlots_, harmSlowPass_);
     }
 
     /** @brief getNextSample() while the waveform is a sum of harmonics. */
@@ -2352,20 +2391,25 @@ private:
     Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.
     T        steadyWidth_ = T(-1);
     T        harmLast_   = T(0);     ///< Last sample of the group before the one in harmBuf_.
-    int      harmFastSlots_ = 0;     ///< Slots of the kernel's first kind in use (whole passes).
-    int      harmSlowSlots_ = 0;     ///< Slots of its second kind, after those.
+    int      harmFastSlots_ = 0;     ///< Slots of the plain recurrence in use (whole passes).
+    bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
     int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
     std::array<T, simd::kHarmonicGroup> harmBuf_{};        ///< The group getNextSample() reads from.
     /// The kernel's state: for every slot, the harmonic's samples of a step
-    /// and those of the step before (or what they differ by), four doubles
-    /// each (see harmonicGroupKernel()).
-    alignas(32) std::array<double, 8 * kHarmonicSlots> harmState_{};
-    /// What each slot multiplies by at every step, four times.
-    alignas(32) std::array<double, 4 * kHarmonicSlots> harmTurns_{};
-    /// The other two factors of the slots of the second kind, four times each.
-    alignas(32) std::array<double, 8 * kHarmonicPass> harmSlow_{};
+    /// and those of the step before, four doubles each (see
+    /// harmonicGroupKernel()), and what each multiplies by at every step,
+    /// four times.
+    alignas(32) std::array<double, 8 * kMaxHarmonics> harmState_{};
+    alignas(32) std::array<double, 4 * kMaxHarmonics> harmTurns_{};
+    /// The same for the harmonics kept in the second form: their samples
+    /// and what they differ by, and their two factors.
+    alignas(32) std::array<double, 8 * simd::kHarmonicSlowPass> harmSlowState_{};
+    alignas(32) std::array<double, 8 * simd::kHarmonicSlowPass> harmSlowFactors_{};
+    /// The sum of the harmonics that repeat their samples: on the even
+    /// steps, and on the odd ones.
+    alignas(32) std::array<double, 2 * simd::kHarmonicStep> harmStill_{};
     /// The terms' coefficients, real and imaginary part, from the first
-    /// harmonic up, and the slot each term is kept in.
+    /// harmonic up, and where each term is kept (see kTermSlow).
     std::array<double, 2 * kMaxHarmonics> harmCoef_{};
     std::array<std::uint8_t, kMaxHarmonics> harmTermSlot_{};
 

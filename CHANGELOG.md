@@ -6,6 +6,72 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator`: a steady saw, pulse or triangle with few harmonics is written
+  as the sum of them. Once a note has held its pitch and pulse width, and
+  few enough of its harmonics lie below the end of the correction kernel's
+  band (with AVX2 at 48 kHz: from about 1.8 kHz for the saw, 1.2 kHz for the
+  pulse, 900 Hz for the square of half width and 600 Hz for the triangle),
+  `getNextSample()` and `processBlock()` write that sum instead of adding a
+  128-tap correction at every discontinuity. It is the waveform the table
+  gives, to the table's stopband, with no aliasing left, and both calls
+  return the same samples. Each harmonic follows the recurrence of a
+  sinusoid taken every four samples, one product for the four, in double
+  precision whatever the sample type, and is set again from the phase every
+  4096 samples: a float sample carries the rounding of its own conversion
+  and nothing else. A change of pitch or width goes back to the table from
+  the next sample, with the pending corrections as the stream had them. At
+  48 kHz, ns per sample in blocks of 512 before and after (GCC -O2): saw
+  1.55 -> 0.76 at 1760 Hz, 2.77 -> 0.44 at 3520 Hz, 6.10 -> 0.43 at 7040 Hz
+  and 9.04 -> 0.42 at 14080 Hz; square 2.69 -> 0.43, 5.64 -> 0.43,
+  8.81 -> 0.42 and 15.9 -> 0.42; 10 % pulse 2.35 -> 1.11 at 1245 Hz and
+  2.66 -> 0.76 at 1760 Hz; triangle 1.93 -> 1.08 at 880 Hz and 2.76 -> 0.46
+  at 1760 Hz. Sample by sample: saw 4.42 -> 3.30 at 3520 Hz and 9.24 -> 3.15
+  at 14080 Hz, square 5.63 -> 3.29 and 15.9 -> 3.20. Worst inharmonic
+  component below 20 kHz of the float waveforms at 5 kHz: saw -155 -> -181 dB,
+  square -156 -> -183 dB, 10 % pulse -145 -> -178 dB, triangle
+  -153 -> -183 dB; everything that is not a harmonic, added up:
+  -136 -> -146, -139 -> -148, -129 -> -143 and -136 -> -149 dB.
+- `MinBlepTable`: 256 sub-sample rows instead of 2048, each with its slope
+  and its curvature from one row to the next (worked out in double when the
+  table is built, kept in float). A correction reads the row nearest its
+  position and moves it along both, which is the parabola through that row
+  and its two neighbours, and is the same instructions wherever it falls:
+  two products and two sums a tap over the first 96, one of each from there
+  on. The table takes 0.45 MB in float and 0.59 MB in double instead of 1.05
+  and 2.1 MB (the ramp's 0.39 and 0.53 MB instead of as much again). A
+  correction costs 15.4 ns where a note's period repeats a few sub-sample
+  positions and 20.8 ns elsewhere, from 17.0 and 25.8 (float, AVX2; 23.8 and
+  30.7 from 26.9 and 35.0 in double). The worst inharmonic component below
+  20 kHz of the table's waveforms is the same in double on the cases
+  measured, and everything that is not a harmonic adds up to 2 dB less; in
+  float both stay within the rounding of the samples (the total within
+  0.3 dB). `kPhases`, `kOversample` and `kTableSize` follow the new row
+  count. New: `addStepAt()`, `addDelayedStepAt()` and `addDelayedRampAt()`
+  (a correction into consecutive slots of a linear store), `prepareStep()`
+  and `addPrepared()` (the same in two parts), `response()` (the kernel as a
+  filter, for the sum of harmonics) and `kStoreMargin`.
+- `MinBlepTable::addStepAt()` can bring a correction's taps to their exact
+  total (`exactTotal`), and the triangle asks for it. The taps of a
+  correction add up to the area between the band-limited step and the ideal
+  one; the kernel as designed misses that by up to 1.1e-7 of the jump, by
+  more at some sub-sample positions than at others, and the triangle's
+  integrator turned the difference into a component at the rate those
+  positions cycle at, below the fundamental. Worst inharmonic component of
+  the double triangle: -190 -> -212 dB at 110 Hz and -167 -> -189 dB at
+  440 Hz. The saw and the pulse keep the kernel as designed.
+- `Oscillator::processBlock()` on the correction table: a stretch that holds
+  several discontinuities queues their corrections, adds them and writes
+  its samples in one pass, the pulse's level from the phase of every sample;
+  a stretch with none pending is written in closed form up to its
+  discontinuity; and the store of pending corrections is brought back to
+  its start a third as often. Blocks of 64, ns per sample before and after
+  (GCC -O2, 48 kHz): saw 0.88 -> 0.74 at 880 Hz and 1.38 -> 0.97 at 1245 Hz,
+  square 1.44 -> 1.10 at 880 Hz, 10 % pulse 1.54 -> 1.10; blocks of 512: saw
+  0.85 -> 0.53 and 1.41 -> 0.75, square 1.45 -> 0.91; sixteen saws a minor
+  third apart from 110 Hz, in blocks of 64, 0.86 -> 0.65, and sixteen squares
+  1.47 -> 0.79.
+- `simd::Vec`: `msub()`, a product less a value, fused where the kernels
+  have a fused multiply-add.
 - `Oscillator::processBlock()` writes the stretches between discontinuities in
   closed form on vector kernels (SSE2 and NEON, AVX2 selected at run time) and
   sends only the sample whose interval holds a discontinuity through the

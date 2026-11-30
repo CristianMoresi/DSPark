@@ -6,6 +6,40 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator`: the triangle's leaky integrator, y[n] = a[n] y[n-1] +
+  inc[n] x[n], is taken from the value two samples back,
+  y[n] = (a[n] a[n-1]) y[n-2] + (a[n] inc[n-1] x[n-1] + inc[n] x[n]): two
+  interleaved recursions, so that no sample waits for the one before it and
+  the chain of products a block is bound by is half as long. The same
+  formula in `getNextSample()` and `processBlock()`, which still agree bit
+  for bit; the output differs from before in the last bits only. On the
+  correction table it is used at every pitch; with PolyBLEP up to a
+  thirty-second of a cycle per sample, above which nearly every sample is
+  corrected and the one-sample recursion costs less (the setters that move
+  the increment across that point keep the state continuous). On the table
+  a stretch of a block that holds several discontinuities is written in one
+  pass over the correction store, as the saw's and the pulse's are, the
+  integrator running across them. At 48 kHz, ns per sample before and after
+  (GCC -O2, one runner): 55 Hz 1.96 -> 1.16 in blocks of 512, 1.98 -> 1.22
+  in blocks of 64, 2.15 -> 1.56 in blocks of 16; 220 Hz 2.26 -> 1.72,
+  2.30 -> 1.76 and 2.53 -> 2.34; 440 Hz 2.50 -> 2.21; one sample at a time
+  4.72 -> 3.91 at 55 Hz and 5.26 -> 4.72 at 440 Hz. Double precision: 2.13
+  -> 1.23 at 55 Hz and 2.94 -> 2.45 at 440 Hz in blocks of 64. PolyBLEP:
+  1.91 -> 1.04 at 55 Hz and 2.10 -> 1.42 at 440 Hz in blocks of 512. MSVC:
+  1.93 -> 1.16 at 55 Hz and 2.65 -> 2.22 at 440 Hz in blocks of 512.
+- `Oscillator::getNextSample()` takes its way from one byte that the
+  setters keep (the waveform, the correction, hard sync, the sum of
+  harmonics), not from a test of each setting every sample; with GCC and
+  Clang it and the table's per-sample path are forced into the caller's
+  loop, which they had left once the triangle's grew. The triangle's state
+  is stored value by value: a compiler that paired two of its doubles into
+  one 16-byte store left the next sample loading half of it, which
+  processors forward late.
+- `Oscillator::processBlock()`: the sine in a loop of its own, its phase in a
+  register, instead of one `getNextSample()` call a sample (the same
+  samples): 6.72 -> 6.03 ns at 55 Hz in blocks of 512 with GCC, 5.91 -> 3.90
+  with MSVC; and the way a block goes is kept ready with the settings.
+- `MinBlepTable::prepareStep()` takes `exactTotal`, as `addStepAt()` does.
 - `Oscillator`: a steady saw, pulse or triangle with few harmonics is written
   as the sum of them. Once a note has held its pitch and pulse width, and
   few enough of its harmonics lie below the end of the correction kernel's
@@ -85,8 +119,9 @@ All notable user-facing changes to DSPark are documented here.
   have a fused multiply-add.
 - `Oscillator`: what the sum of harmonics keeps (3.5 KB) lives on the heap
   and is made by `prepare()` for an oscillator in MinBLEP mode; an
-  oscillator itself takes 200 bytes more than before in float (1440) and
-  240 in double (2528). One switched to MinBLEP mode after `prepare()` stays
+  oscillator itself takes 264 bytes more than before in float (1504) and
+  304 in double (2592), the triangle's state included. One switched to
+  MinBLEP mode after `prepare()` stays
   on the correction table until the next `prepare()`. `Chorus` and `Phaser`
   set their LFOs to PolyBLEP before preparing them, so those keep nothing
   for it.

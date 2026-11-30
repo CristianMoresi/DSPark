@@ -316,6 +316,23 @@ inline void blepAddTapered(const S* b, const float* d1, std::ptrdiff_t curveAt, 
     else blepAddSigned<0, kSpan, S>(b, d1, curveAt, fine, halfJump, weight, offset, r);
 }
 
+/// blepAddTapered() for a jump of 2 Sign, the sign known where it is
+/// called: a caller that adds both rises and falls (a pulse, a triangle)
+/// then has a call for each, not one test that changes its answer from one
+/// discontinuity to the next.
+template <int Sign, typename S>
+inline void blepAddEdge(const S* b, const float* d1, std::ptrdiff_t curveAt, const S* fine, S weight, S offset, S* store,
+                        int slot) noexcept
+{
+    constexpr int kWidth = BlepRow<S>::kWidth;
+    constexpr int kSpan = kBlepTaps + kWidth;
+    const int lead = slot & (kWidth - 1);
+    b -= lead;
+    d1 -= lead;
+    if (fine != nullptr) fine -= lead;
+    blepAddSigned<Sign, kSpan, S>(b, d1, curveAt, fine, S(Sign), weight, offset, store + (slot - lead));
+}
+
 /// The store brought back to its start: r[k] = r[k + shift] for k < live,
 /// then zeros over the `shift` slots after those. Whole groups: shift and
 /// live are multiples of a group's slots, as the corrections were added.

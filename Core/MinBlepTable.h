@@ -149,6 +149,14 @@ inline void addBlepTapered(const T* row, const float* slopes, std::ptrdiff_t cur
     DSPARK_BLEP_CALL(blepAddTapered, row, slopes, curveAt, fine, halfJump, weight, offset, sign, store, slot);
 }
 
+/// A correction of a jump of 2 Sign (see blepAddEdge() in BlepKernels.inl).
+template <int Sign, typename T>
+inline void addBlepEdge(const T* row, const float* slopes, std::ptrdiff_t curveAt, const T* fine, T weight, T offset,
+                        T* store, int slot) noexcept
+{
+    DSPARK_BLEP_CALL(blepAddEdge<Sign>, row, slopes, curveAt, fine, weight, offset, store, slot);
+}
+
 /// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
 /// u0 + k * du in units of the oscillator's phase grid (2^-52 of a cycle),
 /// wrapped. `steps` holds the multiples 0 .. 7 of du. With `lead` not zero
@@ -483,6 +491,28 @@ public:
     void addStepAt(T* store, int slot, T jump, double frac, bool exactTotal = false) const noexcept
     {
         addRowsAt(exactTotal ? exactStepRows() : stepRows(), store, slot, jump, frac);
+    }
+
+    /**
+     * @brief addStepAt() for a jump of 2 Sign (Sign 1 or -1), the sign known
+     *        where it is called: every discontinuity of a free-running saw,
+     *        pulse or triangle. The same correction, by a path that holds no
+     *        test of the sign, which a caller adding rises and falls in turn
+     *        would see change its answer at every discontinuity.
+     */
+    template <int Sign>
+    void addEdgeAt(T* store, int slot, double frac, bool exactTotal = false) const noexcept
+    {
+        static_assert(Sign == 1 || Sign == -1, "a jump of 2 or -2");
+        const Rows rows = exactTotal ? exactStepRows() : stepRows();
+        if (frac >= 0.0 && frac < 1.0) [[likely]]
+        {
+            const Step step = prepare(rows, T(2 * Sign), frac);
+            detail::addBlepEdge<Sign>(step.rows, step.slopes, static_cast<std::ptrdiff_t>(kCurveAt), step.fine,
+                                      step.weight, step.offset, store, slot);
+            return;
+        }
+        addOlderRowsAt(rows, store + slot, T(2 * Sign), frac);
     }
 
     /**

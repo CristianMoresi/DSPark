@@ -1483,15 +1483,15 @@ private:
         const Phase perCycle = samplesPerCycle();
         if (waveform_ == Waveform::Saw)
         {
-            addMinBlepAt(slot, T(-2), (next - 1.0) * perCycle);
+            addMinBlepAt<-1>(slot, (next - 1.0) * perCycle);
             return;
         }
         const Phase edge = fallingEdge();
         if (old < edge && next >= edge)
-            addMinBlepAt(slot, T(-2), (next - edge) * perCycle);
+            addMinBlepAt<-1>(slot, (next - edge) * perCycle);
         if (next >= 1.0)
         {
-            addMinBlepAt(slot, T(2), (next - 1.0) * perCycle);
+            addMinBlepAt<1>(slot, (next - 1.0) * perCycle);
             // A pulse so narrow that its falling edge lies in the same
             // interval: rare, and out of line.
             if (next >= 1.0 + edge) [[unlikely]]
@@ -2171,17 +2171,24 @@ private:
     /** @brief scheduleMinBlep() from store slot @p slot on (the head's, or
      *         one ahead of it when processBlock() queues a stretch's
      *         corrections before writing its samples). */
-    DSPARK_NOINLINE void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept { addMinBlepAt(slot, jump, frac); }
+    DSPARK_NOINLINE void scheduleMinBlepAt(int slot, T jump, Phase frac) noexcept
+    {
+        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);
+        corrEnd_ = slot + kCorrLen;
+    }
 
-    /** @brief scheduleMinBlepAt() inside its caller: a discontinuity of the
-     *         per-sample path is then two calls away from its kernel, the
-     *         function that handles the interval and the kernel itself. */
-    DSPARK_OSC_INLINE void addMinBlepAt(int slot, T jump, Phase frac) noexcept
+    /** @brief scheduleMinBlepAt() for a jump of 2 Sign, inside its caller:
+     *         a discontinuity of the per-sample path is then two calls away
+     *         from its kernel, the function that handles the interval and
+     *         the kernel itself. */
+    template <int Sign>
+    DSPARK_OSC_INLINE void addMinBlepAt(int slot, Phase frac) noexcept
     {
         // The store is linear from its head (see corr_): one contiguous run.
         // The triangle integrates its discontinuities, so their corrections
         // add up to their totals exactly (see MinBlepTable::addStepAt()).
-        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);
+        // A rise and a fall each by a path of its own (see addEdgeAt()).
+        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);
         corrEnd_ = slot + kCorrLen;
     }
 

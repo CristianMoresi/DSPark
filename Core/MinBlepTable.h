@@ -143,10 +143,10 @@ inline constexpr int kBlepSpan = blep_narrow::kBlepSpan;
 /// One correction into the store, over the kBlepSpan slots from r (see
 /// blepAddTapered() in BlepKernels.inl).
 template <typename T>
-inline void addBlepTapered(const T* row, const float* slopes, std::ptrdiff_t curveAt, const T* fine, T jump, T weight,
-                           T offset, T* r) noexcept
+inline void addBlepTapered(const T* row, const float* slopes, std::ptrdiff_t curveAt, const T* fine, T halfJump,
+                           T weight, T offset, int sign, T* r) noexcept
 {
-    DSPARK_BLEP_CALL(blepAddTapered, row, slopes, curveAt, fine, jump, weight, offset, r);
+    DSPARK_BLEP_CALL(blepAddTapered, row, slopes, curveAt, fine, halfJump, weight, offset, sign, r);
 }
 
 /// out[k] = (T(2 * phase(k) - 1) + store[k]) - off for k < n, the phase
@@ -306,10 +306,13 @@ inline void rampBlock(T* out, int n, double v0, double dv) noexcept
  * - **One row per correction, the same instructions wherever it falls.**
  *   The differences between rows are worked out once, in double, when the
  *   table is built, not at every discontinuity: a correction reads a
- *   kilobyte and a half (two in double), and costs two products and two
- *   sums a tap where the curvature counts and one less of each where it
- *   does not.
- *   Nothing in it depends on which side of the row the position lies.
+ *   kilobyte and a half (two in double). Everything is kept at twice its
+ *   value (an exact scaling), so the jump of 2 that every discontinuity of
+ *   a free-running saw, pulse or triangle makes adds or takes away the row
+ *   itself: a tap costs two products and two sums where the curvature
+ *   counts and one product and two sums where it does not, against two
+ *   products and three sums for a line between two rows. Nothing in it
+ *   depends on which side of the row the position lies.
  * - **Corrections of exactly the discontinuity's amplitude.** A tap is the
  *   nearest row's value times the jump, plus the slope and the curvature
  *   with the position's weights: no correction is scaled by a rounding of
@@ -383,9 +386,10 @@ public:
         const T* rows;   ///< Tap 0 of the row nearest the position.
         const float* slopes; ///< Tap 0 of that row's slopes (its curvatures follow them).
         const T* fine;   ///< Tap 0 of that row's fine part (null where the table keeps none).
-        T jump;          ///< The discontinuity's amplitude.
-        T weight;        ///< The position's distance from the row, in rows, times the amplitude.
+        T half;          ///< Half the discontinuity's amplitude (the rows are kept at twice the residual).
+        T weight;        ///< The position's distance from the row, in rows, times half the amplitude.
         T offset;        ///< That distance (-0.5 .. 0.5).
+        int sign;        ///< 1 or -1 for a jump of 2 or -2, 0 for any other (see detail::addBlepTapered()).
     };
 
     /**
@@ -422,8 +426,8 @@ public:
             slope += curve;
         }
         T part = step.weight * slope;
-        if (step.fine != nullptr && whole < detail::kBlepFineEnd) part += step.fine[whole];
-        return step.rows[whole] + part;
+        if (step.fine != nullptr && whole < detail::kBlepFineEnd) part += step.half * step.fine[whole];
+        return step.half * step.rows[whole] + part;
     }
 
     /**
@@ -498,8 +502,8 @@ public:
     {
         const int lead = slot & (detail::kBlepGroup<T> - 1);
         detail::addBlepTapered(step.rows - lead, step.slopes - lead, static_cast<std::ptrdiff_t>(kCurveAt),
-                               step.fine != nullptr ? step.fine - lead : nullptr, step.jump, step.weight, step.offset,
-                               store + (slot - lead));
+                               step.fine != nullptr ? step.fine - lead : nullptr, step.half, step.weight, step.offset,
+                               step.sign, store + (slot - lead));
     }
 
     /**
@@ -685,9 +689,11 @@ private:
         step.rows = rows.taps + static_cast<std::ptrdiff_t>(nearest) * kStride;
         step.slopes = rows.slopes + static_cast<std::ptrdiff_t>(nearest) * kSlopeStride;
         step.fine = rows.fine != nullptr ? rows.fine + static_cast<std::ptrdiff_t>(nearest) * kFineStride : nullptr;
-        step.jump = jump;
-        step.weight = static_cast<T>(static_cast<double>(jump) * t);
+        // Half a power of two times the jump: exact.
+        step.half = jump * T(0.5);
+        step.weight = static_cast<T>(static_cast<double>(step.half) * t);
         step.offset = static_cast<T>(t);
+        step.sign = (jump == T(2)) ? 1 : (jump == T(-2)) ? -1 : 0;
         return step;
     }
 
@@ -901,10 +907,10 @@ private:
         ramp[0] = 4.0 * ramp[1] - 6.0 * ramp[2] + 4.0 * ramp[3] - ramp[4];
         dcDelay_ = static_cast<T>(delay);
 
-        // -- 8. Polyphase rows: row q, tap j holds the value at
-        //       j + q / kPhases, and beside it its slope and its curvature
-        //       from one row to the next: half the difference between the
-        //       points on either side and half their second difference,
+        // -- 8. Polyphase rows: row q, tap j holds twice the value at
+        //       j + q / kPhases, and beside it twice its slope and its
+        //       curvature from one row to the next: the difference between
+        //       the points on either side and their second difference,
         //       worked out here in double (see the class description).
         const auto fill = [](std::vector<T>& rows, std::vector<float>& slopes, const std::vector<double>& curve) noexcept {
             rows.assign(static_cast<size_t>(kRows) * kStride + kPad, T(0));
@@ -917,9 +923,12 @@ private:
                 {
                     const auto point = static_cast<size_t>(j * kPhases + q + 1);
                     const double before = curve[point - 1], value = curve[point], after = curve[point + 1];
-                    row[j] = static_cast<T>(value);
-                    slope[j] = static_cast<float>(0.5 * (after - before));
-                    if (j < kCurveTaps) slope[kCurveAt + j] = static_cast<float>(0.5 * ((after - value) - (value - before)));
+                    // Twice the residual (see detail::addBlepTapered()): the
+                    // slope is the difference across two rows, the curvature
+                    // the second difference.
+                    row[j] = static_cast<T>(2.0 * value);
+                    slope[j] = static_cast<float>(after - before);
+                    if (j < kCurveTaps) slope[kCurveAt + j] = static_cast<float>((after - value) - (value - before));
                 }
             }
         };
@@ -968,12 +977,12 @@ private:
             const double off = total[q] - (level + static_cast<double>(q) / kPhases);
             for (int j = 0; j < kFineTaps; ++j)
             {
-                const double value = step[static_cast<size_t>(j * kPhases + q + 1)];
+                const double value = 2.0 * step[static_cast<size_t>(j * kPhases + q + 1)];
                 const double left = value - static_cast<double>(static_cast<T>(value));
                 const auto at = static_cast<size_t>(q) * kFineStride + kPad + static_cast<size_t>(j);
                 if constexpr (sizeof(T) == sizeof(float))
                     lowRows_[at] = static_cast<T>(left);
-                exactRows_[at] = static_cast<T>(left - off * shape[j]);
+                exactRows_[at] = static_cast<T>(left - 2.0 * off * shape[j]);
             }
         }
     }

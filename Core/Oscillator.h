@@ -106,7 +106,7 @@
 #endif
 
 // Marks a value as rounded here: the compiler may not fuse the product that
-// made it with a later sum (see Oscillator::integrateTriangle()). An empty
+// made it with a later sum (see Oscillator::TriangleState). An empty
 // statement on the value's register where the compiler takes one, a pass
 // through memory on other GCC targets, nothing where products and sums are
 // only fused inside one expression.
@@ -546,8 +546,7 @@ public:
                 // Leaky integration for analog-style triangle. The recursion
                 // runs in double (framework rule for recursive state): with a
                 // float accumulator, slow LFO rates quantise near the peaks.
-                triState_ = integrateTriangle(triState_, inc, raw);
-                return static_cast<T>(triState_) * triNorm_;
+                return static_cast<T>(tri_.step(inc, 1.0 - inc, raw)) * triNorm_;
             }
         }
         return T(0);
@@ -651,21 +650,72 @@ private:
     }
 
     /**
-     * @brief One step of the triangle's leaky integrator: the state decays
-     *        by 1 - inc and takes inc times the drive.
+     * @brief The triangle's leaky integrator, y[n] = a[n] y[n-1] + inc[n] x[n]
+     *        with a = 1 - inc, taken from the value two samples back:
+     *        y[n] = (a[n] a[n-1]) y[n-2] + (a[n] (inc[n-1] x[n-1]) + inc[n] x[n]).
      *
-     * The drive term is rounded on its own before the sum, so the only
-     * product a compiler can fuse with the addition is the decay's: the same
-     * one in getNextSample() and in processBlock(), which therefore agree
+     * The same recursion, two of them interleaved: a sample no longer waits
+     * for the one before it, only for the one before that, so the chain of
+     * products a run of samples is bound by is half as long. Under a pitch
+     * that moves, the decay is the product of the two samples' own, as the
+     * one-sample recursion has it.
+     *
+     * Every product but the decay's is rounded on its own before the sums,
+     * so the only one a compiler can fuse with an addition is that one: the
+     * same in getNextSample() and in processBlock(), which therefore agree
      * bit for bit on targets with a fused multiply-add too. (Left to itself
      * a compiler fuses whichever product it meets first, and that changes
      * with the code around the expression.)
      */
-    [[nodiscard]] static DSPARK_OSC_INLINE double integrateTriangle(double state, double inc, double drive) noexcept
+    struct TriangleState
     {
-        double term = inc * drive;
-        DSPARK_OSC_ROUNDED(term);
-        return (1.0 - inc) * state + term;
+        double last = 0.0;     ///< y[n-1], the integrator's output.
+        double before = 0.0;   ///< y[n-2].
+        double carry = 0.0;    ///< inc[n-1] x[n-1].
+        double leak = 1.0;     ///< a[n-1].
+
+        /** @brief The next output for the increment @p inc, its leak @p leakNow
+         *         (1 - inc) and the drive @p x. */
+        [[nodiscard]] DSPARK_OSC_INLINE double step(double inc, double leakNow, double x) noexcept
+        {
+            double decay = leakNow * leak;
+            DSPARK_OSC_ROUNDED(decay);
+            return steady(inc, leakNow, decay, x);
+        }
+
+        /** @brief step() where the leak has not changed since the sample
+         *         before: @p decay is leakNow * leakNow, rounded on its own. */
+        [[nodiscard]] DSPARK_OSC_INLINE double steady(double inc, double leakNow, double decay, double x) noexcept
+        {
+            double drive = inc * x;
+            DSPARK_OSC_ROUNDED(drive);
+            double carried = leakNow * carry;
+            DSPARK_OSC_ROUNDED(carried);
+            const double fresh = carried + drive;
+            const double out = decay * before + fresh;
+            before = last;
+            last = out;
+            carry = drive;
+            leak = leakNow;
+            return out;
+        }
+
+        /** @brief Makes the next step() continue `last` as the one-sample
+         *         recursion would, after `last` was set from elsewhere. */
+        void align(double inc) noexcept
+        {
+            leak = 1.0 - inc;
+            carry = 0.0;
+            before = last / leak;
+        }
+    };
+
+    /** @brief The decay steady() takes for the leak @p leakNow. */
+    [[nodiscard]] static DSPARK_OSC_INLINE double triangleDecay(double leakNow) noexcept
+    {
+        double decay = leakNow * leakNow;
+        DSPARK_OSC_ROUNDED(decay);
+        return decay;
     }
 
     /**
@@ -886,17 +936,19 @@ private:
                 break;
             case Waveform::Triangle:
             {
-                double tri = triState_;
+                if (n <= 0) break;
+                TriangleState tri = tri_;
                 const T norm = triNorm_;
                 const T level = high ? T(1) : T(-1);
-                const Phase inc = phaseInc_;
-                for (int k = 0; k < n; ++k)
+                const double inc = phaseInc_, leak = 1.0 - inc;
+                out[0] = static_cast<T>(tri.step(inc, leak, static_cast<double>(level + slots[0]))) * norm;
+                const double decay = triangleDecay(leak);
+                for (int k = 1; k < n; ++k)
                 {
                     const T raw = level + slots[k];
-                    tri = integrateTriangle(tri, inc, static_cast<double>(raw));
-                    out[k] = static_cast<T>(tri) * norm;
+                    out[k] = static_cast<T>(tri.steady(inc, leak, decay, static_cast<double>(raw))) * norm;
                 }
-                triState_ = tri;
+                tri_ = tri;
                 break;
             }
             case Waveform::Sine:
@@ -1161,15 +1213,16 @@ private:
                 break;
             case Waveform::Triangle:
             {
-                double tri = triState_;
+                if (q == 0) break;
+                TriangleState tri = tri_;
                 const T norm = triNorm_;
-                const T level = ph < 0.5 ? T(1) : T(-1);
-                for (size_t k = 0; k < q; ++k)
-                {
-                    tri = integrateTriangle(tri, inc, static_cast<double>(level));
-                    out[k] = static_cast<T>(tri) * norm;
-                }
-                triState_ = tri;
+                const double drive = static_cast<double>(ph < 0.5 ? T(1) : T(-1));
+                const double leak = 1.0 - inc;
+                out[0] = static_cast<T>(tri.step(inc, leak, drive)) * norm;
+                const double decay = triangleDecay(leak);
+                for (size_t k = 1; k < q; ++k)
+                    out[k] = static_cast<T>(tri.steady(inc, leak, decay, drive)) * norm;
+                tri_ = tri;
                 break;
             }
             case Waveform::Sine:
@@ -1237,16 +1290,17 @@ private:
 
             case Waveform::Triangle:
             {
-                double tri = triState_;
                 const T norm = triNorm_;
                 Phase level = 0.0;
                 q = polyZone(0.5, level);
-                for (size_t j = 0; j < q; ++j)
-                {
-                    tri = integrateTriangle(tri, inc, level);
-                    out[j] = static_cast<T>(tri) * norm;
-                }
-                triState_ = tri;
+                if (q == 0) break;
+                TriangleState tri = tri_;
+                const double leak = 1.0 - inc;
+                out[0] = static_cast<T>(tri.step(inc, leak, level)) * norm;
+                const double decay = triangleDecay(leak);
+                for (size_t j = 1; j < q; ++j)
+                    out[j] = static_cast<T>(tri.steady(inc, leak, decay, level)) * norm;
+                tri_ = tri;
                 break;
             }
         }
@@ -1303,8 +1357,9 @@ private:
             ph -= std::floor(ph);
             // Offsets from -peak and +peak keep the ends of each arc exact.
             const Phase decay = std::log1p(-phaseInc_) / phaseInc_;   // ln of the leak per unit phase
-            triState_ = (ph < 0.5) ? -peak - (1.0 + peak) * std::expm1(ph * decay)
+            tri_.last = (ph < 0.5) ? -peak - (1.0 + peak) * std::expm1(ph * decay)
                                    :  peak + (1.0 + peak) * std::expm1((ph - 0.5) * decay);
+            tri_.align(phaseInc_);
             return;
         }
         if (!syncOn_ && antiAliasing_ == AntiAliasing::MinBLEP)
@@ -1313,7 +1368,8 @@ private:
             ph -= std::floor(ph);
         }
         const Phase ideal = (ph < 0.5) ? (4.0 * ph - 1.0) : (3.0 - 4.0 * ph);
-        triState_ = ideal * peak;
+        tri_.last = ideal * peak;
+        tri_.align(syncOn_ ? slaveInc_ : phaseInc_);
     }
 
     /**
@@ -1410,8 +1466,8 @@ private:
                 // framework rule for recursive state).
                 const bool high = old < 0.5;
                 const T raw = (high ? T(1) : T(-1)) + pending;
-                triState_ = integrateTriangle(triState_, static_cast<double>(phaseInc_), static_cast<double>(raw));
-                const T out = static_cast<T>(triState_) * triNorm_;
+                const double inc = phaseInc_;
+                const T out = static_cast<T>(tri_.step(inc, 1.0 - inc, static_cast<double>(raw))) * triNorm_;
                 if ((high && next >= 0.5) || next >= 1.0) [[unlikely]] crossEdges(old);
                 return out;
             }
@@ -1818,7 +1874,7 @@ private:
         // No group written yet; the last sample out is the stream's so far
         // (the triangle's integrator, for leaveHarmonic()).
         harmPos_ = kHarmonicGroup;
-        harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)] = static_cast<T>(triState_) * triNorm_;
+        harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)] = static_cast<T>(tri_.last) * triNorm_;
         clearCorrections();
         harmonic_ = true;
         special_ = true;
@@ -1925,7 +1981,8 @@ private:
         if (waveform_ == Waveform::Triangle && harm_)
         {
             const T last = (harmPos_ > 0) ? harm_->buf[static_cast<size_t>(harmPos_ - 1)] : harmLast_;
-            triState_ = static_cast<double>(last) / static_cast<double>(triNorm_);
+            tri_.last = static_cast<double>(last) / static_cast<double>(triNorm_);
+            tri_.align(phaseInc_);
         }
         const Phase now = phaseInc_;
         phaseInc_ = heldInc;
@@ -2076,9 +2133,9 @@ private:
             // unity DC gain times triNorm_ would turn it into a large offset
             // (+0.45 measured at ratio 2.7 without compensation).
             const double inc = static_cast<double>(slaveInc_);
-            triState_ = inc * (static_cast<double>(raw) - static_cast<double>(syncSquareDc_))
-                      + (1.0 - inc) * triState_;
-            out = static_cast<T>(triState_) * triNorm_;
+            tri_.last = inc * (static_cast<double>(raw) - static_cast<double>(syncSquareDc_))
+                      + (1.0 - inc) * tri_.last;
+            out = static_cast<T>(tri_.last) * triNorm_;
         }
 
         // --- advance both phases; schedule corrections in time order --------
@@ -2386,6 +2443,8 @@ private:
         {
             syncOn_ = false;
             special_ = false;
+            // The synced triangle steps its integrator one sample at a time.
+            tri_.align(phaseInc_);
         }
         else if (harmonic_ && phaseInc_ != held)
         {
@@ -2479,7 +2538,7 @@ private:
     // Read or written on every sample: together at the front of the object.
     Phase    phase_      = 0.0;
     Phase    phaseInc_   = 0.0;
-    double   triState_   = 0.0;      ///< Leaky-integrator state (double: recursive state rule).
+    TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
     T        triNorm_    = T(4);
     T        sawDelay_   = T(0);     ///< 2 * increment * blepDelay_: the saw's ramp delay term.
     T        pulseWidth_ = T(0.5);   ///< Square duty cycle (setPulseWidth()).

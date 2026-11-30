@@ -2711,6 +2711,68 @@ DSPARK_TEST(MinBlepTable_corrections_add_up_to_their_total_when_asked)
 // worst inharmonic component at pitches whose periods are a few hundredths
 // of a sample off a whole number, and at others. With the rows at their
 // totals it is 11 to 24 dB lower.
+// The triangle's integrator takes each sample from the one two samples back
+// (Oscillator::TriangleState), so that a sample does not wait for the one
+// before it: the same recursion, y[n] = (1 - inc) y[n-1] + inc x[n]. With
+// PolyBLEP the drive is the square of half width, which the Square waveform
+// returns as it is: every triangle sample must be the previous one decayed
+// plus the square's sample, at every pitch and after a re-phase, to the
+// rounding of the double precision it runs in. (The normalisation, one
+// factor for a steady pitch, is taken from the samples themselves.)
+DSPARK_TEST(Oscillator_triangle_is_the_leaky_integral_of_its_square)
+{
+    using Osc = Oscillator<double>;
+    double worst = 0.0;
+    for (const double hz : { 1.0, 55.0, 440.0, 1760.0, 7040.0 })
+        for (const bool rephase : { false, true })
+        {
+            Osc tri, square;
+            for (Osc* osc : { &tri, &square })
+            {
+                osc->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                osc->prepare(48000.0);
+                osc->setFrequency(hz);
+                osc->reset();
+            }
+            tri.setWaveform(Osc::Waveform::Triangle);
+            square.setWaveform(Osc::Waveform::Square);
+            if (rephase)
+            {
+                tri.setPhase(0.3);
+                square.setPhase(0.3);
+            }
+            constexpr int kN = 6000;
+            std::vector<double> y(kN), x(kN), inc(kN);
+            for (int i = 0; i < kN; ++i)
+            {
+                const double before = tri.getPhase();
+                y[static_cast<size_t>(i)] = tri.getNextSample();
+                x[static_cast<size_t>(i)] = square.getNextSample();
+                double step = tri.getPhase() - before;
+                if (step < 0.0) step += 1.0;
+                inc[static_cast<size_t>(i)] = step;
+            }
+            // y[n] - (1 - inc) y[n-1] = norm inc x[n]: the norm, and how far
+            // each sample is off the recursion.
+            double num = 0.0, den = 0.0, peak = 0.0;
+            for (size_t i = 1; i < kN; ++i)
+            {
+                const double drive = inc[i] * x[i];
+                num += (y[i] - (1.0 - inc[i]) * y[i - 1]) * drive;
+                den += drive * drive;
+                peak = std::max(peak, std::abs(y[i]));
+            }
+            const double norm = num / den;
+            for (size_t i = 1; i < kN; ++i)
+            {
+                const double off = y[i] - (1.0 - inc[i]) * y[i - 1] - norm * inc[i] * x[i];
+                worst = std::max(worst, std::abs(off) / peak);
+            }
+        }
+    std::cout << "  the triangle off its one-sample recursion: " << worst << "\n";
+    EXPECT_LT(worst, 1e-13);
+}
+
 DSPARK_TEST(Oscillator_triangle_has_no_component_at_the_rate_of_its_edge_positions)
 {
     using Osc = Oscillator<double>;

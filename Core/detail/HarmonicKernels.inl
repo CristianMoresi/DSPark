@@ -9,136 +9,188 @@
 // into dspark::simd::avx2 inside SimdOps.h's AVX2+FMA region. The includer
 // defines DSPARK_HARMONIC_INLINE (always inline). This file includes nothing.
 
-/// Samples one call of harmonicGroupKernel() writes.
-inline constexpr int kHarmonicGroup = 48;
-/// Copies of every coefficient side by side where the kernel reads them: a
-/// register's worth on the widest kernels, so that it takes them straight
-/// from memory.
-inline constexpr int kHarmonicCopies = 4;
+/// Samples one call of harmonicGroupKernel() writes, and those one step of
+/// a harmonic's recurrence moves on by.
+inline constexpr int kHarmonicGroup = 64;
+inline constexpr int kHarmonicStep = 4;
+/// Harmonics stepped side by side: with their two values each they fill the
+/// registers of an x86-64 and leave two for the sums.
+inline constexpr int kHarmonicPass = 7;
 
-/// One step of a sum over the harmonics, in place: `before` becomes
-/// alpha * last - (before - c), the coefficient c read negated from negCoef.
-/// The caller takes it for the last value from there on.
-DSPARK_HARMONIC_INLINE void harmonicStep(const Vec<double, kVecWidth<double>>::V& last,
-                                         Vec<double, kVecWidth<double>>::V& before,
-                                         const Vec<double, kVecWidth<double>>::V& alpha, const double* negCoef) noexcept
+/// The sum of seven registers.
+DSPARK_HARMONIC_INLINE Vec<double, kVecWidth<double>>::V harmonicSum(
+    Vec<double, kVecWidth<double>>::V a, Vec<double, kVecWidth<double>>::V b, Vec<double, kVecWidth<double>>::V c,
+    Vec<double, kVecWidth<double>>::V d, Vec<double, kVecWidth<double>>::V e, Vec<double, kVecWidth<double>>::V f,
+    Vec<double, kVecWidth<double>>::V g) noexcept
 {
     using L = Vec<double, kVecWidth<double>>;
-    before = L::msub(alpha, last, L::add(before, L::load(negCoef)));
+    return L::add(L::add(L::add(a, b), L::add(c, d)), L::add(L::add(e, f), g));
+}
+
+/// What a pass adds to the samples of one step.
+DSPARK_HARMONIC_INLINE void harmonicEmit(double* sum, Vec<double, kVecWidth<double>>::V total) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    L::store(sum, L::add(total, L::load(sum)));
 }
 
 /**
- * @brief Writes kHarmonicGroup samples of a sum of harmonics.
+ * kHarmonicPass harmonics over a group, each by the recurrence of a sinusoid
+ * taken every kHarmonicStep samples: x[J + 1] = turn * x[J] - x[J - 1], x[J]
+ * the harmonic's samples of step J and turn twice the cosine of what it
+ * advances by in a step. One product a harmonic and step, whatever the step
+ * holds: the registers of a harmonic are the consecutive samples of a step
+ * (or part of them: `s`, `t` and `sum` come moved on to the part's first
+ * sample).
  *
- * Sample j is the sum over the terms n = 1 .. count of
- * a_n cos(k theta) + b_n sin(k theta), theta the angle of
- * (zr + i zi) (laneCos[j] + i laneSin[j]): the unit phasor of the
- * fundamental at the group's first sample, turned by the phase the j-th
- * sample is ahead of it. With `odd` false the terms are the harmonics,
- * k = n; with `odd` true the odd ones alone, k = 2 n - 1: half the steps for
- * a waveform that has no even ones. The coefficients come negated, highest
- * term first and kHarmonicCopies times each: -a_n at
- * negCos[kHarmonicCopies * (count - n)] and -b_n at the same place of negSin.
+ * s: for each harmonic, the samples of the group's first step and of the
+ * step before it, kHarmonicStep doubles each; left as the next group's.
+ * t: the turn of each harmonic, kHarmonicStep times.
+ */
+inline void harmonicFastPass(double* s, const double* t, double* sum) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    V c0 = L::load(s), p0 = L::load(s + 4), c1 = L::load(s + 8), p1 = L::load(s + 12);
+    V c2 = L::load(s + 16), p2 = L::load(s + 20), c3 = L::load(s + 24), p3 = L::load(s + 28);
+    V c4 = L::load(s + 32), p4 = L::load(s + 36), c5 = L::load(s + 40), p5 = L::load(s + 44);
+    V c6 = L::load(s + 48), p6 = L::load(s + 52);
+    // Two steps a turn: the older value is written over, and the two change
+    // places.
+    for (int j = 0; j < kHarmonicGroup; j += 2 * kHarmonicStep)
+    {
+        harmonicEmit(sum + j, harmonicSum(c0, c1, c2, c3, c4, c5, c6));
+        p0 = L::msub(L::load(t), c0, p0);
+        p1 = L::msub(L::load(t + 4), c1, p1);
+        p2 = L::msub(L::load(t + 8), c2, p2);
+        p3 = L::msub(L::load(t + 12), c3, p3);
+        p4 = L::msub(L::load(t + 16), c4, p4);
+        p5 = L::msub(L::load(t + 20), c5, p5);
+        p6 = L::msub(L::load(t + 24), c6, p6);
+        harmonicEmit(sum + j + kHarmonicStep, harmonicSum(p0, p1, p2, p3, p4, p5, p6));
+        c0 = L::msub(L::load(t), p0, c0);
+        c1 = L::msub(L::load(t + 4), p1, c1);
+        c2 = L::msub(L::load(t + 8), p2, c2);
+        c3 = L::msub(L::load(t + 12), p3, c3);
+        c4 = L::msub(L::load(t + 16), p4, c4);
+        c5 = L::msub(L::load(t + 20), p5, c5);
+        c6 = L::msub(L::load(t + 24), p6, c6);
+    }
+    L::store(s, c0);
+    L::store(s + 4, p0);
+    L::store(s + 8, c1);
+    L::store(s + 12, p1);
+    L::store(s + 16, c2);
+    L::store(s + 20, p2);
+    L::store(s + 24, c3);
+    L::store(s + 28, p3);
+    L::store(s + 32, c4);
+    L::store(s + 36, p4);
+    L::store(s + 40, c5);
+    L::store(s + 44, p5);
+    L::store(s + 48, c6);
+    L::store(s + 52, p6);
+}
+
+/// One step of a harmonic of harmonicSlowPass(): x = c x + s d and
+/// d = k x + s d, both from the values before.
+DSPARK_HARMONIC_INLINE void harmonicSlowStep(Vec<double, kVecWidth<double>>::V& x, Vec<double, kVecWidth<double>>::V& d,
+                                             const double* c, const double* k) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    const L::V carried = L::mul(L::load(k + 4), d);
+    d = L::madd(L::load(k), x, carried);
+    x = L::madd(L::load(c), x, carried);
+}
+
+/**
+ * kHarmonicPass harmonics over a group, for those that advance by almost a
+ * whole number of half turns in a step. There the turn of harmonicFastPass()
+ * is within a rounding of 2 or -2 and no longer holds the harmonic's
+ * frequency, so the harmonic is kept as its samples x and what they differ
+ * by from the step before, d = x[J] - sign * x[J - 1] (sign the turn's):
+ * x[J + 1] = sign ((1 - kappa) x[J] + d[J]) and
+ * d[J + 1] = sign (d[J] - kappa x[J]), kappa = 4 sin^2 of half of what the
+ * advance is off the half turns by, small and held to its last bit.
  *
- * Each of the two sums is taken with the recurrence of the cosines and
- * sines of the multiples of an angle (Clenshaw's): u_k = c_k + alpha u_k+1
- * - u_k+2, alpha twice the cosine of the angle from one term to the next,
- * and the sum from the last two values. A product and two sums a term,
- * against the two products of a polynomial in the phasor, so the sums can
- * be taken in double precision, whatever the type of the samples, at the
- * cost of a polynomial in float: no sample carries more than the rounding
- * of its own conversion. In float the phasor's rounding alone, which every
- * step multiplies by, left a noise that grew with the number of terms.
+ * s: for each harmonic, x and d of the group's first step; left as the next
+ * group's. c: sign (1 - kappa) of each, kHarmonicStep times. k: -sign kappa
+ * and then sign, kHarmonicStep times each.
+ */
+inline void harmonicSlowPass(double* s, const double* c, const double* k, double* sum) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    V x0 = L::load(s), d0 = L::load(s + 4), x1 = L::load(s + 8), d1 = L::load(s + 12);
+    V x2 = L::load(s + 16), d2 = L::load(s + 20), x3 = L::load(s + 24), d3 = L::load(s + 28);
+    V x4 = L::load(s + 32), d4 = L::load(s + 36), x5 = L::load(s + 40), d5 = L::load(s + 44);
+    V x6 = L::load(s + 48), d6 = L::load(s + 52);
+    for (int j = 0; j < kHarmonicGroup; j += kHarmonicStep)
+    {
+        harmonicEmit(sum + j, harmonicSum(x0, x1, x2, x3, x4, x5, x6));
+        harmonicSlowStep(x0, d0, c, k);
+        harmonicSlowStep(x1, d1, c + 4, k + 8);
+        harmonicSlowStep(x2, d2, c + 8, k + 16);
+        harmonicSlowStep(x3, d3, c + 12, k + 24);
+        harmonicSlowStep(x4, d4, c + 16, k + 32);
+        harmonicSlowStep(x5, d5, c + 20, k + 40);
+        harmonicSlowStep(x6, d6, c + 24, k + 48);
+    }
+    L::store(s, x0);
+    L::store(s + 4, d0);
+    L::store(s + 8, x1);
+    L::store(s + 12, d1);
+    L::store(s + 16, x2);
+    L::store(s + 20, d2);
+    L::store(s + 24, x3);
+    L::store(s + 28, d3);
+    L::store(s + 32, x4);
+    L::store(s + 36, d4);
+    L::store(s + 40, x5);
+    L::store(s + 44, d5);
+    L::store(s + 48, x6);
+    L::store(s + 52, d6);
+}
+
+/**
+ * @brief Writes kHarmonicGroup samples of a sum of harmonics and moves the
+ *        harmonics on to the next group.
  *
- * Three registers of samples run side by side, because each step waits for
- * the one before it: with their two sums, six recurrences that share out
- * the multipliers, their twelve values and three multipliers in the
- * registers of an x86-64.
+ * Every harmonic is a sinusoid, and a sinusoid taken every kHarmonicStep
+ * samples follows a recurrence of two terms: the kernel keeps, for each
+ * harmonic, the samples of one step and of the step before, and each step
+ * takes one product and one difference for the whole step. So the sum costs
+ * a product for every harmonic and four samples, and it is taken in double
+ * precision whatever the type of the samples: no sample carries more than
+ * the rounding of its own conversion. (Taken as a polynomial of the
+ * fundamental's phasor in float, the phasor's rounding, which every term
+ * multiplies by, left a noise that grew with the number of terms.)
+ *
+ * `state` holds fastSlots harmonics for harmonicFastPass() and then
+ * slowSlots for harmonicSlowPass(), eight doubles each; `turns` their turns
+ * (the slow ones' first factor), four doubles each; `slow` the slow ones'
+ * other two factors, eight doubles each. Both counts are multiples of
+ * kHarmonicPass, and the slots that hold no harmonic are all zeros. The
+ * caller seeds the state from the phase now and then:
+ * what a recurrence drifts by in between is far below a double's own
+ * rounding of the sum.
  */
 template <typename Out>
-void harmonicGroupKernel(Out* out, double zr, double zi, const double* laneCos, const double* laneSin,
-                         const double* negCos, const double* negSin, int count, bool odd) noexcept
+void harmonicGroupKernel(Out* out, double* state, const double* turns, const double* slow, int fastSlots,
+                         int slowSlots) noexcept
 {
     constexpr int kWidth = kVecWidth<double>;
-    using L = Vec<double, kWidth>;
-    using V = typename L::V;
-    // The phasor of every sample of the group, and what the recurrence
-    // multiplies by: twice the cosine of its angle, or of twice its angle.
-    alignas(64) double zc[kHarmonicGroup];
-    alignas(64) double zs[kHarmonicGroup];
-    alignas(64) double turn[kHarmonicGroup];
-    alignas(64) double sum[kHarmonicGroup];
-    const V vr = L::set1(zr), vi = L::set1(zi);
-    for (int j = 0; j < kHarmonicGroup; j += kWidth)
+    alignas(64) double sum[kHarmonicGroup] = {};
+    // A register holds kWidth of a step's samples: one part of the step at
+    // a time, all its harmonics.
+    for (int part = 0; part < kHarmonicStep; part += kWidth)
     {
-        const V lc = L::load(laneCos + j), ls = L::load(laneSin + j);
-        const V c = L::mulSub(vr, lc, vi, ls), s = L::mulAdd(vr, ls, vi, lc);
-        L::store(zc + j, c);
-        L::store(zs + j, s);
-        const V twice = L::add(c, c);
-        L::store(turn + j, odd ? L::mulSub(twice, c, L::add(s, s), s) : twice);
-    }
-    const V zero = L::set1(0.0);
-    for (int j = 0; j < kHarmonicGroup; j += 3 * kWidth)
-    {
-        const V t0 = L::load(turn + j), t1 = L::load(turn + j + kWidth), t2 = L::load(turn + j + 2 * kWidth);
-        // The cosines' sum (a: its last value, b: the one before) and the
-        // sines' (c, d), for each of the three registers.
-        V a0 = zero, a1 = zero, a2 = zero, b0 = zero, b1 = zero, b2 = zero;
-        V c0 = zero, c1 = zero, c2 = zero, d0 = zero, d1 = zero, d2 = zero;
-        int k = 0;
-        // Two terms a turn: the value before the last is written over, and
-        // the two change places.
-        for (; k + 2 <= count; k += 2)
+        for (int h = 0; h < fastSlots; h += kHarmonicPass)
+            harmonicFastPass(state + 8 * h + part, turns + 4 * h + part, sum + part);
+        for (int h = 0; h < slowSlots; h += kHarmonicPass)
         {
-            const double* const kc = negCos + kHarmonicCopies * k;
-            const double* const ks = negSin + kHarmonicCopies * k;
-            harmonicStep(a0, b0, t0, kc);
-            harmonicStep(a1, b1, t1, kc);
-            harmonicStep(a2, b2, t2, kc);
-            harmonicStep(c0, d0, t0, ks);
-            harmonicStep(c1, d1, t1, ks);
-            harmonicStep(c2, d2, t2, ks);
-            harmonicStep(b0, a0, t0, kc + kHarmonicCopies);
-            harmonicStep(b1, a1, t1, kc + kHarmonicCopies);
-            harmonicStep(b2, a2, t2, kc + kHarmonicCopies);
-            harmonicStep(d0, c0, t0, ks + kHarmonicCopies);
-            harmonicStep(d1, c1, t1, ks + kHarmonicCopies);
-            harmonicStep(d2, c2, t2, ks + kHarmonicCopies);
-        }
-        if (k < count)
-        {
-            const double* const kc = negCos + kHarmonicCopies * k;
-            const double* const ks = negSin + kHarmonicCopies * k;
-            harmonicStep(a0, b0, t0, kc);
-            harmonicStep(a1, b1, t1, kc);
-            harmonicStep(a2, b2, t2, kc);
-            harmonicStep(c0, d0, t0, ks);
-            harmonicStep(c1, d1, t1, ks);
-            harmonicStep(c2, d2, t2, ks);
-            V held = a0; a0 = b0; b0 = held;
-            held = a1; a1 = b1; b1 = held;
-            held = a2; a2 = b2; b2 = held;
-            held = c0; c0 = d0; d0 = held;
-            held = c1; c1 = d1; d1 = held;
-            held = c2; c2 = d2; d2 = held;
-        }
-        // The sums from the last two values of each recurrence. For the
-        // harmonics, a cos - b and c sin; for the odd ones, (a - b) cos and
-        // (c + d) sin.
-        const V x0 = L::load(zc + j), x1 = L::load(zc + j + kWidth), x2 = L::load(zc + j + 2 * kWidth);
-        const V y0 = L::load(zs + j), y1 = L::load(zs + j + kWidth), y2 = L::load(zs + j + 2 * kWidth);
-        if (odd)
-        {
-            L::store(sum + j, L::madd(L::sub(a0, b0), x0, L::mul(L::add(c0, d0), y0)));
-            L::store(sum + j + kWidth, L::madd(L::sub(a1, b1), x1, L::mul(L::add(c1, d1), y1)));
-            L::store(sum + j + 2 * kWidth, L::madd(L::sub(a2, b2), x2, L::mul(L::add(c2, d2), y2)));
-        }
-        else
-        {
-            L::store(sum + j, L::madd(c0, y0, L::msub(a0, x0, b0)));
-            L::store(sum + j + kWidth, L::madd(c1, y1, L::msub(a1, x1, b1)));
-            L::store(sum + j + 2 * kWidth, L::madd(c2, y2, L::msub(a2, x2, b2)));
+            const int at = fastSlots + h;
+            harmonicSlowPass(state + 8 * at + part, turns + 4 * at + part, slow + 8 * h + part, sum + part);
         }
     }
     for (int j = 0; j < kHarmonicGroup; ++j)

@@ -2528,19 +2528,63 @@ DSPARK_TEST(Oscillator_steady_waveform_as_harmonics_continues_the_table)
 // The sum of harmonics has nothing above the kernel's transition band to fold
 // back, where the table leaves its stopband: a steady high saw's worst
 // inharmonic component, -149 dB through the table at 10 and 14 kHz, goes down
-// to what the analysis window resolves.
+// to what the analysis window resolves. At 3 and 6 kHz and 48 kHz too, where
+// harmonics fall on multiples of an eighth of the sample rate and the sum
+// keeps them in its second form.
 DSPARK_TEST(Oscillator_steady_high_notes_have_no_alias_left)
 {
     using WF = Oscillator<double>::Waveform;
     double worst = -400.0;
     for (const double fs : { 44100.0, 48000.0 })
-        for (const double hz : { 5000.0, 9000.0, 10000.0, 14000.0 })
+        for (const double hz : { 3000.0, 5000.0, 6000.0, 9000.0, 10000.0, 14000.0 })
         {
-            worst = std::max(worst, oscillatorFloorDb(WF::Saw, hz, fs));
+            if (hz != 3000.0) worst = std::max(worst, oscillatorFloorDb(WF::Saw, hz, fs));
             worst = std::max(worst, oscillatorFloorDb(WF::Square, hz, fs, 0.25));
         }
     std::cout << "  worst steady high saw/pulse floor " << worst << " dB\n";
     EXPECT_LT(worst, -158.0);
+}
+
+// Each harmonic of the sum follows the recurrence of a sinusoid taken every
+// four samples, seeded from the phase every so many groups. What it gives
+// must not depend on where the seeds fell: a second oscillator set to the
+// phase the first has reached is seeded elsewhere, and from there on the
+// two write the same waveform. At an ordinary pitch, and at pitches where
+// harmonics advance by a whole number of half turns in a step, or miss it
+// by a billionth: there the plain recurrence cannot hold their frequency
+// (its factor is a rounding away from 2), and the sum keeps them as their
+// samples and what they differ by.
+DSPARK_TEST(Oscillator_sum_of_harmonics_does_not_depend_on_its_seeding)
+{
+    using Osc = Oscillator<double>;
+    using WF = Osc::Waveform;
+    double worst = 0.0;
+    for (const double hz : { 2093.0, 1500.0, 1500.0001, 3000.0, 3000.0002, 6000.00001, 5512.5 })
+        for (const double fs : { 48000.0, 44100.0 })
+        {
+            Osc first, second;
+            for (Osc* osc : { &first, &second })
+            {
+                osc->prepare(fs);
+                osc->setWaveform(WF::Square);
+                osc->setPulseWidth(0.3);
+                osc->setFrequency(hz);
+                osc->reset();
+            }
+            // Steady, and some way into its groups.
+            for (int i = 0; i < 9000 + 37; ++i) (void) first.getNextSample();
+            second.setPhase(first.getPhase());
+            // The second one is steady from its first discontinuity on.
+            for (int i = 0; i < 2048; ++i)
+            {
+                (void) first.getNextSample();
+                (void) second.getNextSample();
+            }
+            for (int i = 0; i < 6000; ++i)
+                worst = std::max(worst, std::abs(first.getNextSample() - second.getNextSample()));
+        }
+    std::cout << "  the sum of harmonics, two seedings apart: " << worst << "\n";
+    EXPECT_LT(worst, 5e-12);
 }
 
 // The sum of harmonics is taken in double precision whatever the sample

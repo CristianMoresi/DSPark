@@ -314,6 +314,7 @@ public:
         if (w == waveform_) return;
         if (harmonic_) leaveHarmonic(phaseInc_);
         waveform_ = w;
+        refreshBlockPath();
         // The triangle's normalization is only kept current while it plays.
         if (w == Waveform::Triangle) updateTriNorm();
         // The pending minBLEP tails belong to the previous waveform's edges.
@@ -336,6 +337,7 @@ public:
         if (mode == antiAliasing_) return;
         if (harmonic_) leaveHarmonic(phaseInc_);
         antiAliasing_ = mode;
+        refreshBlockPath();
         if (!syncOn_) primeMinBlep();
         markPrimed();
     }
@@ -574,35 +576,33 @@ public:
      */
     void processBlock(T* buffer, size_t numSamples) noexcept
     {
-        if (special_)
+        // Which way a block goes is kept ready (see refreshBlockPath()): a
+        // test for each of the two corrections, not one for every setting.
+        const std::uint8_t path = blockPath_;
+        if (path == kPathPoly)
         {
-            if (harmonic_) renderHarmonic(buffer, numSamples);
-            else renderSamples(buffer, numSamples);
+            if (phaseInc_ > polyLimit_)
+            {
+                renderSamples(buffer, numSamples);
+                return;
+            }
+            size_t i = 0;
+            while (i < numSamples)
+            {
+                i += renderQuiet(buffer + i, numSamples - i);
+                // The samples next to a discontinuity, one at a time, here:
+                // what getNextSample() returns for them.
+                if (i < numSamples) buffer[i++] = nextPlainSample();
+            }
             return;
         }
-        if (waveform_ == Waveform::Sine)
-        {
-            renderSamples(buffer, numSamples);
-            return;
-        }
-        if (antiAliasing_ == AntiAliasing::MinBLEP)
+        if (path == kPathTable)
         {
             renderMinBlepBlock(buffer, numSamples);
             return;
         }
-        if (phaseInc_ > (waveform_ == Waveform::Saw ? kBlockSawInc : kBlockPulseInc))
-        {
-            renderSamples(buffer, numSamples);
-            return;
-        }
-        size_t i = 0;
-        while (i < numSamples)
-        {
-            i += renderQuiet(buffer + i, numSamples - i);
-            // The samples next to a discontinuity, one at a time, here:
-            // what getNextSample() returns for them.
-            if (i < numSamples) buffer[i++] = nextPlainSample();
-        }
+        if (harmonic_) renderHarmonic(buffer, numSamples);
+        else renderSamples(buffer, numSamples);
     }
 
     /** @brief Generator contract alias for getNextSample() (GeneratorProcessor). */
@@ -789,6 +789,22 @@ private:
     /// Discontinuities renderOverStore() takes in one stretch, and the
     /// corrections it works out before it adds them.
     static constexpr int kQueueLen = 16;
+    /// Which way processBlock() writes a block (blockPath_): the table
+    /// minBLEP's, the PolyBLEP's, or sample by sample (hard sync, the sine)
+    /// or as the sum of harmonics.
+    static constexpr std::uint8_t kPathTable = 0;
+    static constexpr std::uint8_t kPathPoly = 1;
+    static constexpr std::uint8_t kPathOther = 2;
+
+    /** @brief blockPath_ and polyLimit_ for the settings as they are: after
+     *         every change of the waveform, the correction or special_. */
+    void refreshBlockPath() noexcept
+    {
+        if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
+        else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
+        polyLimit_ = (waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
+    }
+
     /// Samples to a run between a pulse's discontinuities from which it is
     /// written as a level, run by run (see renderOverStore()): with the wide
     /// kernels, and with the narrow ones, whose phase lanes take two samples
@@ -1878,6 +1894,7 @@ private:
         clearCorrections();
         harmonic_ = true;
         special_ = true;
+        refreshBlockPath();
     }
 
     /**
@@ -1978,6 +1995,7 @@ private:
     {
         harmonic_ = false;
         special_ = syncOn_;
+        refreshBlockPath();
         if (waveform_ == Waveform::Triangle && harm_)
         {
             const T last = (harmPos_ > 0) ? harm_->buf[static_cast<size_t>(harmPos_ - 1)] : harmLast_;
@@ -2086,6 +2104,7 @@ private:
     {
         harmonic_ = false;
         special_ = syncOn_;
+        refreshBlockPath();
         if (!syncOn_) primeMinBlep();
         markPrimed();
     }
@@ -2443,6 +2462,7 @@ private:
         {
             syncOn_ = false;
             special_ = false;
+            refreshBlockPath();
             // The synced triangle steps its integrator one sample at a time.
             tri_.align(phaseInc_);
         }
@@ -2457,6 +2477,7 @@ private:
         const bool wasOn = syncOn_;
         syncOn_ = phaseInc_ > 0.0;
         special_ = syncOn_;
+        refreshBlockPath();
         // Clamp the slave below Nyquist like any oscillator frequency.
         slaveInc_ = std::min(phaseInc_ * static_cast<Phase>(syncRatio_), 0.5);
 
@@ -2549,10 +2570,12 @@ private:
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
     bool     special_    = false;    ///< syncOn_ or harmonic_: getNextSample() takes nextSpecialSample().
+    std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
 
     // Set up by prepare() and the setters.
     double   sampleRate_ = 48000.0;
+    Phase    polyLimit_  = kBlockPulseInc;  ///< The highest increment PolyBLEP blocks are worth at.
     double   invSampleRate_ = 1.0 / 48000.0;
     T        nyquist_    = T(24000);
     T        frequency_  = T(440);

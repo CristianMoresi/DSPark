@@ -319,8 +319,13 @@ public:
         if (harmonic_) leaveHarmonic(phaseInc_);
         waveform_ = w;
         refreshBlockPath();
-        // The triangle's normalization is only kept current while it plays.
-        if (w == Waveform::Triangle) updateTriNorm();
+        // The triangle's normalization is only kept current while it plays,
+        // and its integrator goes on from its last value.
+        if (w == Waveform::Triangle)
+        {
+            updateTriNorm();
+            tri_.align(syncOn_ ? slaveInc_ : phaseInc_);
+        }
         // The pending minBLEP tails belong to the previous waveform's edges.
         if (!syncOn_) primeMinBlep();
         markPrimed();
@@ -340,8 +345,10 @@ public:
     {
         if (mode == antiAliasing_) return;
         if (harmonic_) leaveHarmonic(phaseInc_);
+        const AntiAliasing heldMode = antiAliasing_;
         antiAliasing_ = mode;
         refreshBlockPath();
+        crossTriangleSingle(phaseInc_, heldMode);
         if (!syncOn_) primeMinBlep();
         markPrimed();
     }
@@ -571,7 +578,9 @@ public:
             // Leaky integration for analog-style triangle. The recursion
             // runs in double (framework rule for recursive state): with a
             // float accumulator, slow LFO rates quantise near the peaks.
-            return static_cast<T>(tri_.step(inc, 1.0 - inc, raw)) * triNorm_;
+            const double y = (inc > kTriangleSingleInc) ? tri_.single(inc, 1.0 - inc, raw)
+                                                         : tri_.step(inc, 1.0 - inc, raw);
+            return static_cast<T>(y) * triNorm_;
         }
     }
 
@@ -587,10 +596,11 @@ public:
      * that holds several discontinuities has their corrections worked out
      * and added first and its samples written across them, and a note that
      * has held its pitch and width is written as the sum of its harmonics
-     * where that costs less (see enterHarmonic()). Hard sync and the sine
-     * are rendered sample by sample, and so are PolyBLEP pitches whose
-     * stretches are a few samples long (above a sixteenth of the sample
-     * rate, an eighth for the saw): there the closed form saves nothing.
+     * where that costs less (see enterHarmonic()). The sine runs in a loop
+     * of its own, its phase in a register. Hard sync is rendered sample by
+     * sample, and so are PolyBLEP pitches whose stretches are a few samples
+     * long (above a sixteenth of the sample rate, an eighth for the saw):
+     * there the closed form saves nothing.
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -623,6 +633,7 @@ public:
             return;
         }
         if (harmonic_) renderHarmonic(buffer, numSamples);
+        else if (!special_) renderSine(buffer, numSamples);
         else renderSamples(buffer, numSamples);
     }
 
@@ -721,6 +732,19 @@ private:
             return steady(inc, leakNow, decay, x);
         }
 
+        /** @brief The one-sample recursion itself, y[n] = a[n] y[n-1] +
+         *         inc[n] x[n] (see kTriangleSingleInc). It keeps `last` only:
+         *         the setter that brings the increment back to two chains
+         *         calls align(). */
+        [[nodiscard]] DSPARK_OSC_INLINE double single(double inc, double leakNow, double x) noexcept
+        {
+            double drive = inc * x;
+            DSPARK_OSC_ROUNDED(drive);
+            const double out = leakNow * last + drive;
+            last = out;
+            return out;
+        }
+
         /** @brief step() where the leak has not changed since the sample
          *         before: @p decay is leakNow * leakNow, rounded on its own. */
         [[nodiscard]] DSPARK_OSC_INLINE double steady(double inc, double leakNow, double decay, double x) noexcept
@@ -750,15 +774,75 @@ private:
     using TriangleState = TriangleStateOf<true>;
     using TriangleRun = TriangleStateOf<false>;
 
+    /// Increments above which the PolyBLEP triangle's integrator runs the
+    /// one-sample recursion (TriangleStateOf::single()) rather than the one
+    /// taken two samples back. There most of a PolyBLEP stretch is corrected
+    /// samples, written one at a time, and two chains cost more per sample
+    /// than they save. Both paths choose by the increment alone, so
+    /// getNextSample() and processBlock() still agree bit for bit; a setter
+    /// that brings the increment from above it to below it aligns the state
+    /// (see crossTriangleSingle()). On the correction table, whose stretches
+    /// processBlock() writes across their discontinuities, two chains pay at
+    /// every pitch.
+    static constexpr double kTriangleSingleInc = 1.0 / 32.0;
+
+    /** @brief Whether the triangle runs single() at the increment @p inc
+     *         under the correction @p mode. */
+    [[nodiscard]] static bool triangleSingle(double inc, AntiAliasing mode) noexcept
+    {
+        return mode == AntiAliasing::PolyBLEP && inc > kTriangleSingleInc;
+    }
+
+    /** @brief After a change of the increment (from @p held) or of the
+     *         correction (from @p heldMode): the triangle's state ready for
+     *         two chains when it has just left single(). */
+    void crossTriangleSingle(double held, AntiAliasing heldMode) noexcept
+    {
+        if (triangleSingle(held, heldMode) && !triangleSingle(phaseInc_, antiAliasing_)) tri_.align(phaseInc_);
+    }
+
+    /**
+     * @brief out[k] for k in [@p from, @p to): the triangle's integrator over
+     *        the drives @p x (k), normalized by @p norm, on two chains, or on
+     *        one when @p single.
+     */
+    template <class Drive>
+    static DSPARK_OSC_INLINE void triangleRun(TriangleRun& tri, T* out, int from, int to, double inc, T norm,
+                                             bool single, const Drive& x) noexcept
+    {
+        if (from >= to) return;
+        const double leak = 1.0 - inc;
+        if (single)
+        {
+            for (int k = from; k < to; ++k)
+                out[k] = static_cast<T>(tri.single(inc, leak, x(k))) * norm;
+            return;
+        }
+        out[from] = static_cast<T>(tri.step(inc, leak, x(from))) * norm;
+        double decay = leak * leak;
+        DSPARK_OSC_ROUNDED(decay);
+        for (int k = from + 1; k < to; ++k)
+            out[k] = static_cast<T>(tri.steady(inc, leak, decay, x(k))) * norm;
+    }
+
     /** @brief nextPlainSample() for processBlock(): out of line on MSVC. */
     [[nodiscard]] DSPARK_OSC_OUTLINE T nextPlainEdge() noexcept { return nextPlainSample(); }
 
-    /** @brief The decay steady() takes for the leak @p leakNow. */
-    [[nodiscard]] static DSPARK_OSC_INLINE double triangleDecay(double leakNow) noexcept
+    /** @brief processBlock() for the sine: what @p n calls of getNextSample()
+     *         return, the phase kept in a register from one to the next. */
+    DSPARK_NOINLINE void renderSine(T* out, size_t n) noexcept
     {
-        double decay = leakNow * leakNow;
-        DSPARK_OSC_ROUNDED(decay);
-        return decay;
+        Phase ph = phase_;
+        const Phase inc = phaseInc_;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const Phase now = ph;
+            Phase next = ph + inc;
+            if (next >= 1.0) [[unlikely]] next -= 1.0;
+            ph = next;
+            out[i] = static_cast<T>(fastSin(now * twoPi<Phase>));
+        }
+        phase_ = ph;
     }
 
     /**
@@ -833,7 +917,7 @@ private:
     /// corrections it works out before it adds them.
     static constexpr int kQueueLen = 16;
     /// Which way processBlock() writes a block (blockPath_): the table
-    /// minBLEP's, the PolyBLEP's, or sample by sample (hard sync, the sine)
+    /// minBLEP's, the PolyBLEP's, or the others (the sine, hard sync)
     /// or as the sum of harmonics.
     static constexpr std::uint8_t kPathTable = 0;
     static constexpr std::uint8_t kPathPoly = 1;
@@ -1012,21 +1096,14 @@ private:
             {
                 if (n <= 0) break;
                 TriangleRun tri(tri_);
-                const T norm = triNorm_;
                 const T level = high ? T(1) : T(-1);
-                const double inc = phaseInc_, leak = 1.0 - inc;
-                out[0] = static_cast<T>(tri.step(inc, leak, static_cast<double>(level + slots[0]))) * norm;
-                const double decay = triangleDecay(leak);
-                for (int k = 1; k < n; ++k)
-                {
-                    const T raw = level + slots[k];
-                    out[k] = static_cast<T>(tri.steady(inc, leak, decay, static_cast<double>(raw))) * norm;
-                }
+                triangleRun(tri, out, 0, n, phaseInc_, triNorm_, false,
+                            [level, slots](int k) noexcept { return static_cast<double>(level + slots[k]); });
                 tri_ = TriangleState(tri);
                 break;
             }
             case Waveform::Sine:
-                break;   // processBlock() renders the sine sample by sample
+                break;   // processBlock() renders the sine in renderSine()
         }
     }
 
@@ -1226,30 +1303,25 @@ private:
             {
                 // The integrator across the whole stretch: each run between
                 // discontinuities at its level, plus each sample's slot.
+                // The integrator across the whole stretch: each run between
+                // discontinuities at its level, plus each sample's slot.
                 TriangleRun tri(tri_);
-                const T norm = triNorm_;
-                const double inc = phaseInc_, leak = 1.0 - inc;
-                const double decay = triangleDecay(leak);
                 std::uint64_t from = u;
-                int k = 0;
+                int begun = 0;
                 for (int c = 0; c <= cuts; ++c)
                 {
                     const int to = (c < cuts) ? cut[c] : m;
                     const T level = from < edgeUnits ? T(1) : T(-1);
-                    if (k == 0 && to > 0)
-                    {
-                        out[0] = static_cast<T>(tri.step(inc, leak, static_cast<double>(level + slots[0]))) * norm;
-                        k = 1;
-                    }
-                    for (; k < to; ++k)
-                        out[k] = static_cast<T>(tri.steady(inc, leak, decay, static_cast<double>(level + slots[k]))) * norm;
+                    triangleRun(tri, out, begun, to, phaseInc_, triNorm_, false,
+                                [level, slots](int k) noexcept { return static_cast<double>(level + slots[k]); });
+                    if (to > begun) begun = to;
                     if (c < cuts) from = cutUnits[c];
                 }
                 tri_ = TriangleState(tri);
                 break;
             }
             case Waveform::Sine:
-                break;   // processBlock() renders the sine sample by sample
+                break;   // processBlock() renders the sine in renderSine()
         }
         phaseUnits = at + static_cast<std::uint64_t>(m - j) * du;
         advanceCorrections(m);
@@ -1317,13 +1389,9 @@ private:
             {
                 if (q == 0) break;
                 TriangleRun tri(tri_);
-                const T norm = triNorm_;
                 const double drive = static_cast<double>(ph < 0.5 ? T(1) : T(-1));
-                const double leak = 1.0 - inc;
-                out[0] = static_cast<T>(tri.step(inc, leak, drive)) * norm;
-                const double decay = triangleDecay(leak);
-                for (size_t k = 1; k < q; ++k)
-                    out[k] = static_cast<T>(tri.steady(inc, leak, decay, drive)) * norm;
+                triangleRun(tri, out, 0, static_cast<int>(q), inc, triNorm_, false,
+                            [drive](int) noexcept { return drive; });
                 tri_ = TriangleState(tri);
                 break;
             }
@@ -1370,7 +1438,7 @@ private:
         switch (waveform_)
         {
             case Waveform::Sine:
-                return 0;   // processBlock() renders the sine sample by sample
+                return 0;   // processBlock() renders the sine in renderSine()
 
             case Waveform::Saw:
                 // Past the rising correction (phase < increment); the
@@ -1392,16 +1460,12 @@ private:
 
             case Waveform::Triangle:
             {
-                const T norm = triNorm_;
                 Phase level = 0.0;
                 q = polyZone(0.5, level);
                 if (q == 0) break;
                 TriangleRun tri(tri_);
-                const double leak = 1.0 - inc;
-                out[0] = static_cast<T>(tri.step(inc, leak, level)) * norm;
-                const double decay = triangleDecay(leak);
-                for (size_t j = 1; j < q; ++j)
-                    out[j] = static_cast<T>(tri.steady(inc, leak, decay, level)) * norm;
+                triangleRun(tri, out, 0, static_cast<int>(q), inc, triNorm_, inc > kTriangleSingleInc,
+                            [level](int) noexcept { return level; });
                 tri_ = TriangleState(tri);
                 break;
             }
@@ -2545,7 +2609,11 @@ private:
         // modulating its pitch per sample calls setFrequency() per sample.
         // setWaveform() and seedTriangle() refresh it when it is next needed,
         // from the same pure function of the increment.
-        if (waveform_ == Waveform::Triangle) updateTriNorm();
+        if (waveform_ == Waveform::Triangle)
+        {
+            updateTriNorm();
+            crossTriangleSingle(held, antiAliasing_);
+        }
     }
 
     /** @brief The slave's increment, the synced square's DC and the sync state
@@ -2654,10 +2722,11 @@ private:
         return expectedPeak;
     }
 
-    // Read or written on every sample: together at the front of the object.
+    // Read or written on every sample: together at the front of the object,
+    // in its first 64 bytes; the triangle's state (64 bytes of its own, see
+    // TriangleStateOf) right after them.
     Phase    phase_      = 0.0;
     Phase    phaseInc_   = 0.0;
-    TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
     T        triNorm_    = T(4);
     T        sawDelay_   = T(0);     ///< 2 * increment * blepDelay_: the saw's ramp delay term.
     T        pulseWidth_ = T(0.5);   ///< Square duty cycle (setPulseWidth()).
@@ -2671,6 +2740,7 @@ private:
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
+    TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
 
     // Set up by prepare() and the setters.
     double   sampleRate_ = 48000.0;

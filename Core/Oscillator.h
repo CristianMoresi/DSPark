@@ -490,7 +490,16 @@ public:
             return nextSpecialSample();
         if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
             return nextMinBlepSample();
+        return nextPlainSample();
+    }
 
+    /**
+     * @brief getNextSample() for the PolyBLEP waveforms and the sine: the
+     *        same sample processBlock() writes inline where a run of them
+     *        needs one at a time.
+     */
+    [[nodiscard]] DSPARK_OSC_INLINE T nextPlainSample() noexcept
+    {
         // The phase is advanced and stored first, and the waveform is worked
         // out from the value it had: the next sample's read of the phase then
         // never waits behind this sample's waveform. (Fast wrap: positive
@@ -591,11 +600,9 @@ public:
         while (i < numSamples)
         {
             i += renderQuiet(buffer + i, numSamples - i);
-            if (i < numSamples)
-            {
-                renderSamples(buffer + i, 1);
-                ++i;
-            }
+            // The samples next to a discontinuity, one at a time, here:
+            // what getNextSample() returns for them.
+            if (i < numSamples) buffer[i++] = nextPlainSample();
         }
     }
 
@@ -2186,14 +2193,21 @@ private:
     [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept
     {
         if (corrEnd_ == 0) return T(0);
-        const T value = corr_[static_cast<size_t>(corrHead_)];
-        advanceCorrections(1);
+        // The slot is zeroed as it is read, so a store read this way alone
+        // needs no clearing at its end (see settleCorrections()).
+        const auto slot = static_cast<size_t>(corrHead_);
+        const T value = corr_[slot];
+        corr_[slot] = T(0);
+        corrHead_ += 1;
+        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();
         return value;
     }
 
-    /** @brief Moves the head past @p count emitted slots. */
+    /** @brief Moves the head past @p count slots that processBlock() read
+     *         (and left as they were). */
     DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept
     {
+        storeRead_ = true;
         corrHead_ += count;
         if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();
     }
@@ -2220,7 +2234,10 @@ private:
         }
         else
         {
-            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
+            // Slots one sample read are zero already; those a block read
+            // are not.
+            if (storeRead_) detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
+            storeRead_ = false;
             corrHead_ = 0;
             corrEnd_ = 0;
         }
@@ -2231,6 +2248,7 @@ private:
     {
         if (corrEnd_ != 0)
             detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));
+        storeRead_ = false;
         corrHead_ = 0;
         corrEnd_ = 0;
     }
@@ -2461,6 +2479,7 @@ private:
     T        pulseDc_    = T(0);     ///< 2 * pulseWidth_ - 1, removed from the Square.
     int      corrHead_   = 0;        ///< Slot of the next output sample (see corr_).
     int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
+    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
     bool     special_    = false;    ///< syncOn_ or harmonic_: getNextSample() takes nextSpecialSample().
@@ -2518,8 +2537,9 @@ private:
     /// for the sample j ahead is slot corrHead_ + j, j < kCorrLen, so a
     /// discontinuity adds its whole kernel as one contiguous run. The
     /// pending ones end before corrEnd_ and every slot from there on is
-    /// zero; the slots behind the head keep what was read from them until
-    /// the store is brought back to its start. With none pending both are
+    /// zero; the slots behind the head are zero where one sample read them
+    /// and keep what processBlock() read from them until the store is
+    /// brought back to its start. With none pending both are
     /// 0, every slot is zero and nothing is read. The head stays below
     /// kCorrHeadEnd (see settleCorrections()), and a correction may start
     /// one stretch ahead of it, at slot kCorrHeadEnd at most. On a 32-byte

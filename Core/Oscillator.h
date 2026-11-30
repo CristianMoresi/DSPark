@@ -1036,9 +1036,10 @@ private:
                     }
                     continue;
                 }
-                bool steady = false;
-                i += renderOverStore(out + i, n - i, u, du, edgeUnits, steady);
-                if (steady) [[unlikely]]
+                const OverStore over = renderOverStore(out + i, n - i, u, du, edgeUnits);
+                i += over.written;
+                u = over.phaseUnits;
+                if (over.steady) [[unlikely]]
                 {
                     goHarmonic(out + i, n - i, u);
                     return;
@@ -1109,8 +1110,8 @@ private:
 
     /**
      * @brief One stretch of processBlock() over the correction store: at
-     *        most @p room samples from the phase @p phaseUnits (advanced
-     *        here), as far as the store reaches before it has to be brought
+     *        most @p room samples from the phase @p phaseUnits (in units of
+     *        the grid), as far as the store reaches before it has to be brought
      *        back to its start, and no further than the pending corrections
      *        unless a discontinuity extends them.
      *
@@ -1131,15 +1132,25 @@ private:
      * in whole groups: the saw from phases stepped as integers, the pulse as
      * a level from one discontinuity to the next.
      *
-     * @p steady comes back true when the stretch ended at the sample after
-     * which the waveform goes on as a sum of harmonics (see
-     * steadyAfterCrossing()).
+     * Its result is returned by value, so that the caller takes the address
+     * of none of its locals: the phase stays in a register across the call,
+     * and no stack guard is checked at every block.
      *
-     * @return Samples written (at least one).
+     * @return Samples written (at least one), the phase after them in units
+     *         of the grid, and whether the stretch ended at the sample after
+     *         which the waveform goes on as a sum of harmonics (see
+     *         steadyAfterCrossing()).
      */
-    [[nodiscard]] DSPARK_NOINLINE size_t renderOverStore(T* out, size_t room, std::uint64_t& phaseUnits, std::uint64_t du,
-                                                         std::uint64_t edgeUnits, bool& steady) noexcept
+    struct OverStore
     {
+        size_t written;
+        std::uint64_t phaseUnits;
+        bool steady;
+    };
+    [[nodiscard]] DSPARK_NOINLINE OverStore renderOverStore(T* out, size_t room, std::uint64_t phaseUnits,
+                                                            std::uint64_t du, std::uint64_t edgeUnits) noexcept
+    {
+        bool steady = false;
         using Table = MinBlepTable<T>;
         constexpr int kGroup = detail::kBlepGroup<T>;
         const Phase perCycle = samplesPerCycle();   // brings laneSteps_ up to date too
@@ -1303,8 +1314,6 @@ private:
             {
                 // The integrator across the whole stretch: each run between
                 // discontinuities at its level, plus each sample's slot.
-                // The integrator across the whole stretch: each run between
-                // discontinuities at its level, plus each sample's slot.
                 TriangleRun tri(tri_);
                 std::uint64_t from = u;
                 int begun = 0;
@@ -1323,14 +1332,13 @@ private:
             case Waveform::Sine:
                 break;   // processBlock() renders the sine in renderSine()
         }
-        phaseUnits = at + static_cast<std::uint64_t>(m - j) * du;
         advanceCorrections(m);
         if (startsAfter != 0)
         {
             queueCrossings(phaseOf(startsAfter - du), phaseOf(startsAfter));
             steady = steadyAfterCrossing();
         }
-        return static_cast<size_t>(m);
+        return { static_cast<size_t>(m), at + static_cast<std::uint64_t>(m - j) * du, steady };
     }
 
     /** @brief The rest of a block from the sample where the waveform became

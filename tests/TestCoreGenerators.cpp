@@ -2534,8 +2534,14 @@ DSPARK_TEST(Oscillator_steady_waveform_as_harmonics_continues_the_table)
 // thread's stack no longer fitted in a megabyte.
 DSPARK_TEST(Oscillator_instances_stay_small)
 {
-    EXPECT_LE(sizeof(Oscillator<float>), size_t(1536));
-    EXPECT_LE(sizeof(Oscillator<double>), size_t(2624));
+    // The store of pending corrections, two kernels and the slots a group
+    // may reach beyond them, and 512 bytes for everything else.
+    const auto bound = [](size_t sample) {
+        return (2 * static_cast<size_t>(MinBlepTable<float>::kTaps) + static_cast<size_t>(MinBlepTable<float>::kStoreMargin))
+                   * sample + 512;
+    };
+    EXPECT_LE(sizeof(Oscillator<float>), bound(sizeof(float)));
+    EXPECT_LE(sizeof(Oscillator<double>), bound(sizeof(double)));
     std::cout << "  an oscillator takes " << sizeof(Oscillator<float>) << " bytes in float and "
               << sizeof(Oscillator<double>) << " in double\n";
     // One that never sees MinBLEP mode keeps nothing more, and still plays;

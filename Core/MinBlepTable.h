@@ -523,8 +523,12 @@ public:
      * Splitting addStepAt() in two lets a caller with several corrections to
      * add work out all of them first: the weight takes a chain of operations
      * that the additions would otherwise wait for one after another.
+     * @p exactTotal as in addStepAt().
      */
-    [[nodiscard]] Step prepareStep(T jump, double frac) const noexcept { return prepare(stepRows(), jump, frac); }
+    [[nodiscard]] Step prepareStep(T jump, double frac, bool exactTotal = false) const noexcept
+    {
+        return prepare(exactTotal ? exactStepRows() : stepRows(), jump, frac);
+    }
 
     /** @brief Adds a correction from prepareStep() from `store[slot]` on (see
      *         addStepAt() for the store). */

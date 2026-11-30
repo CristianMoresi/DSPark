@@ -884,9 +884,9 @@ private:
      * holds one, the samples before it are read over the store and the
      * sample whose interval holds it is the per-sample path's, corrections
      * and all: the least there is to do around a single discontinuity. The
-     * triangle always goes that way, because its samples come out of an
-     * integrator one after the other, which takes longer than anything a
-     * discontinuity needs.
+     * triangle's integrator then runs on across the discontinuities of the
+     * stretch, its level changing at each, without its state going back to
+     * the object in between.
      *
      * The phase is carried through the block as an integer, in units of the
      * phase grid: the same values as the doubles of the per-sample path,
@@ -933,7 +933,7 @@ private:
                 const std::uint64_t past = (reached >= kCycleUnits) ? reached - kCycleUnits : reached;
                 const std::uint64_t pastLimit = (past < edgeUnits) ? edgeUnits : kCycleUnits;
                 const bool single = past + static_cast<std::uint64_t>(span - before - 1) * du < pastLimit;
-                if (single || waveform_ == Waveform::Triangle)
+                if (single)
                 {
                     if (before != 0)
                     {
@@ -1069,11 +1069,14 @@ private:
         const Phase perUnit = perCycle * (1.0 / kGridUnits);
         const std::uint64_t u = phaseUnits;
         const bool saw = waveform_ == Waveform::Saw;
+        // The triangle integrates its discontinuities: their corrections add
+        // up to their totals exactly, as the per-sample path adds them.
+        const bool exact = waveform_ == Waveform::Triangle;
         // Nothing to count towards a steady waveform while this pitch and
         // width cannot be one (see steadyAfterCrossing()).
         const bool counted = !(phaseInc_ == steadyInc_ && pulseWidth_ == steadyWidth_ && steadyNeed_ == kNeverSteady);
         // The phase a discontinuity is next met at: the wrap for the saw,
-        // the falling edge and then the wrap for the pulse.
+        // the falling edge and then the wrap for the pulse and the triangle.
         const auto limitFrom = [edgeUnits](std::uint64_t at) noexcept {
             return at < edgeUnits ? edgeUnits : kCycleUnits;
         };
@@ -1158,10 +1161,10 @@ private:
                     for (int k = 0; k < queued; ++k)
                         Table::addPrepared(queue[k].step, store, queue[k].slot);
                     queued = 0;
-                    table.addStepAt(store, slot, jumps[c], fracs[c]);
+                    table.addStepAt(store, slot, jumps[c], fracs[c], exact);
                     continue;
                 }
-                queue[queued].step = table.prepareStep(jumps[c], fracs[c]);
+                queue[queued].step = table.prepareStep(jumps[c], fracs[c], exact);
                 queue[queued].slot = slot;
                 ++queued;
             }
@@ -1219,7 +1222,32 @@ private:
                 }
                 break;
             }
-            case Waveform::Triangle:   // renderMinBlepBlock() keeps it out of here
+            case Waveform::Triangle:
+            {
+                // The integrator across the whole stretch: each run between
+                // discontinuities at its level, plus each sample's slot.
+                TriangleRun tri(tri_);
+                const T norm = triNorm_;
+                const double inc = phaseInc_, leak = 1.0 - inc;
+                const double decay = triangleDecay(leak);
+                std::uint64_t from = u;
+                int k = 0;
+                for (int c = 0; c <= cuts; ++c)
+                {
+                    const int to = (c < cuts) ? cut[c] : m;
+                    const T level = from < edgeUnits ? T(1) : T(-1);
+                    if (k == 0 && to > 0)
+                    {
+                        out[0] = static_cast<T>(tri.step(inc, leak, static_cast<double>(level + slots[0]))) * norm;
+                        k = 1;
+                    }
+                    for (; k < to; ++k)
+                        out[k] = static_cast<T>(tri.steady(inc, leak, decay, static_cast<double>(level + slots[k]))) * norm;
+                    if (c < cuts) from = cutUnits[c];
+                }
+                tri_ = TriangleState(tri);
+                break;
+            }
             case Waveform::Sine:
                 break;   // processBlock() renders the sine sample by sample
         }

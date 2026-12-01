@@ -559,7 +559,6 @@ public:
             case kSamplePlain + 1: return plainSample<Waveform::Saw>();
             case kSamplePlain + 2: return plainSample<Waveform::Square>();
             case kSamplePlain + 3: return plainSample<Waveform::Triangle>();
-            case kSampleHarmonic:  return harmonicSample();
             default:               return nextSpecialSample();
         }
     }
@@ -1079,12 +1078,10 @@ private:
     /// Which way getNextSample() takes (samplePath_): the table's code for
     /// the waveform w at kSampleTable + w, the PolyBLEP's or the sine's at
     /// kSamplePlain + w, nextSpecialSample() at kSampleSpecial (w the
-    /// Waveform's value), and the sum of harmonics' group at
-    /// kSampleHarmonic.
+    /// Waveform's value).
     static constexpr std::uint8_t kSampleTable = 0;
     static constexpr std::uint8_t kSamplePlain = 4;
     static constexpr std::uint8_t kSampleSpecial = 8;
-    static constexpr std::uint8_t kSampleHarmonic = 9;
 
     /** @brief blockPath_, samplePath_ and polyLimit_ for the settings as
      *         they are: after every change of the waveform, the correction
@@ -1097,8 +1094,7 @@ private:
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
         const auto w = static_cast<std::uint8_t>(waveform_);
-        if (harmonic_) samplePath_ = kSampleHarmonic;
-        else if (special_) samplePath_ = kSampleSpecial;
+        if (special_) samplePath_ = kSampleSpecial;
         else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
             samplePath_ = static_cast<std::uint8_t>(kSampleTable + w);
         else samplePath_ = static_cast<std::uint8_t>(kSamplePlain + w);
@@ -2507,22 +2503,6 @@ private:
 
     /** @brief getNextSample() under hard sync or as a sum of harmonics. */
     [[nodiscard]] T nextSpecialSample() noexcept { return harmonic_ ? nextHarmonicSample() : nextSyncSample(); }
-
-    /** @brief getNextSample() as a sum of harmonics: the next sample of the
-     *         group in hand, one call from getNextSample() (in line it made
-     *         every other way's sample dearer); the next group, and an
-     *         oscillator copied without the sum's state, through
-     *         nextHarmonicSample(). What nextHarmonicSample() returns, which
-     *         went through two calls a sample. */
-    [[nodiscard]] DSPARK_NOINLINE T harmonicSample() noexcept
-    {
-        if (harmPos_ >= kHarmonicGroup || !harm_) [[unlikely]] return nextHarmonicSample();
-        const T out = harm_->buf[static_cast<size_t>(harmPos_++)];
-        Phase next = phase_ + phaseInc_;
-        if (next >= 1.0) next -= 1.0;
-        phase_ = next;
-        return out;
-    }
 
     /**
      * @brief Back on the correction table for an oscillator copied while it

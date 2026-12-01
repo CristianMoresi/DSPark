@@ -7,8 +7,8 @@
 // (no include guard on purpose): Oscillator.h includes it into dspark::simd
 // and, in x86-64 builds that select kernels at run time, again into
 // dspark::simd::avx2 inside SimdOps.h's AVX2+FMA region. Only where Vec has
-// at least two doubles to a register (SSE2, AVX2, NEON). This file includes
-// nothing.
+// at least two doubles to a register (SSE2, AVX2, NEON). The includer defines
+// DSPARK_OSC_ROUNDED (see Oscillator.h). This file includes nothing.
 
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
 
@@ -22,12 +22,18 @@ inline Vec<double, kVecWidth<double>>::V plainBlepOf(Vec<double, kVecWidth<doubl
 {
     using L = Vec<double, kVecWidth<double>>;
     const L::V one = L::set1(1.0);
-    // Just after the discontinuity: t + t - t * t - 1, t = x / inc.
+    // Just after the discontinuity: t + t - t * t - 1, t = x / inc. The
+    // square is rounded on its own (a compiler fuses a vector product with
+    // the sum after it as readily as a scalar one).
     const L::V t1 = L::mul(x, r);
-    const L::V after = L::sub(L::sub(L::add(t1, t1), L::mul(t1, t1)), one);
+    L::V square1 = L::mul(t1, t1);
+    DSPARK_OSC_ROUNDED(square1);
+    const L::V after = L::sub(L::sub(L::add(t1, t1), square1), one);
     // Just before it: t * t + t + t + 1, t = (x - 1) / inc.
     const L::V t2 = L::mul(L::sub(x, one), r);
-    const L::V before = L::add(L::add(L::add(L::mul(t2, t2), t2), t2), one);
+    L::V square2 = L::mul(t2, t2);
+    DSPARK_OSC_ROUNDED(square2);
+    const L::V before = L::add(L::add(L::add(square2, t2), t2), one);
     return L::select(L::lt(x, inc), after, L::select(L::lt(top, x), before, L::set1(0.0)));
 }
 
@@ -53,12 +59,16 @@ inline void plainBlepKernel(Out* out, int n, double ph, double inc, double width
     const V incV = L::set1(inc), top = L::set1(1.0 - inc), r = L::set1(1.0 / inc), one = L::set1(1.0);
     [[maybe_unused]] const V two = L::set1(2.0), minusOne = L::set1(-1.0);
     [[maybe_unused]] const V edge = L::set1(width), back = L::set1(1.0 - width), off = L::set1(dc);
+    // The lanes' phases as the per-sample recursion reaches them, one
+    // increment at a time: a sum of several could pass 2, where the grid's
+    // last bit no longer fits a double.
     alignas(32) double lane[kWidth];
+    double x = ph;
     for (int k = 0; k < kWidth; ++k)
     {
-        double x = ph + static_cast<double>(k) * inc;
-        while (x >= 1.0) x -= 1.0;
         lane[k] = x;
+        x += inc;
+        if (x >= 1.0) x -= 1.0;
     }
     V p = L::load(lane);
     double s = static_cast<double>(kWidth) * inc;

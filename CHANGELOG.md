@@ -41,6 +41,24 @@ All notable user-facing changes to DSPark are documented here.
   3.10 -> 0.72 with MSVC, 2.81 -> 1.80 on N2, 5.75 -> 1.99 on M1; square at
   3520 Hz 3.46 -> 1.49 on x64, 3.10 -> 1.13 with MSVC; triangle at 3520 Hz
   4.13 -> 2.27 on x64, 6.07 -> 3.16 on M1.
+- `Oscillator::processBlock()`, PolyBLEP: a block of 32 samples or more
+  that holds more than three discontinuities on average, and every block
+  above a sixteenth of the sample rate (an eighth for the saw), is written
+  by stretches: those clear of every correction in closed form, the
+  samples next to an edge by the per-sample formula, the edges found by
+  integer sums on the phase grid (one correction a sample where the pulse's
+  two edges lie two increments apart). Higher up, where nearly every
+  sample is corrected, the saw and the pulse go on the vector kernels
+  (from 16 samples where a call repays its fixed cost), now fed by integer
+  steps of the phase, two registers a turn; the triangle, and every
+  waveform with fewer lanes, one sample at a time. Every sample is the same
+  as before. At 48 kHz, ns per sample before and after, blocks of 512:
+  square at 1500 Hz 2.64 -> 1.05 on x64 (GCC), 1.65 -> 0.78 on Neoverse N2,
+  2.69 -> 0.62 on Apple M1; saw at 3520 Hz 2.26 -> 0.92 on x64, 1.44 ->
+  0.90 on N2, 2.16 -> 0.67 on M1, 2.22 -> 0.82 with MSVC; triangle at
+  1500 Hz 2.86 -> 1.69 on x64, 2.80 -> 1.00 on M1; square at 2637 Hz
+  3.87 -> 1.40 with MSVC. Blocks of 64: square at 1500 Hz 2.64 -> 1.30 on
+  x64. Blocks of 16: square at 7040 Hz 3.27 -> 2.05 on x64.
 - `Oscillator`: the triangle's leaky integrator, y[n] = a[n] y[n-1] +
   inc[n] x[n], is taken from the value two samples back,
   y[n] = (a[n] a[n-1]) y[n-2] + (a[n] inc[n-1] x[n-1] + inc[n] x[n]): two

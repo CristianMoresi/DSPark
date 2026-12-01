@@ -778,7 +778,10 @@ public:
         }
         if (path == kPathTable)
         {
-            renderTableBlock(buffer, numSamples);
+            // A block more likely than not to hold no discontinuity tries
+            // the short way; the others go straight to the general one.
+            if (static_cast<std::uint64_t>(numSamples) * laneSteps_[1] < quietReach_) renderTableBlock(buffer, numSamples);
+            else renderMinBlepBlock(buffer, numSamples);
             return;
         }
         if (harmonic_) renderHarmonic(buffer, numSamples);

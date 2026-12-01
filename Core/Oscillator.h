@@ -614,14 +614,21 @@ public:
         const Phase inc = phaseInc_;
         const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
         TriangleRun tri(tri_);
-        for (size_t i = 0; i < n; ++i)
-        {
+        const auto one = [&](size_t i) noexcept {
             const Phase now = ph;
             Phase next = ph + inc;
             if (next >= 1.0) [[unlikely]] next -= 1.0;
             ph = next;
             out[i] = plainValue<W>(now, inc, width, dc, norm, tri);
+        };
+        // Two samples a turn (see triangleRun()).
+        size_t i = 0;
+        for (; i + 1 < n; i += 2)
+        {
+            one(i);
+            one(i + 1);
         }
+        if (i < n) one(i);
         phase_ = ph;
         if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
     }
@@ -875,8 +882,18 @@ private:
         out[from] = static_cast<T>(tri.step(inc, leak, x(from))) * norm;
         double decay = leak * leak;
         DSPARK_OSC_ROUNDED(decay);
-        for (int k = from + 1; k < to; ++k)
+        // Two samples a turn, one of each chain: the values the chains hand
+        // on then stay where they are, where a turn of one sample moves
+        // both of them to other registers on the way (a move each, and two
+        // on the chain's path, which a processor without move elimination
+        // pays in latency).
+        int k = from + 1;
+        for (; k + 1 < to; k += 2)
+        {
             out[k] = static_cast<T>(tri.steady(inc, leak, decay, x(k))) * norm;
+            out[k + 1] = static_cast<T>(tri.steady(inc, leak, decay, x(k + 1))) * norm;
+        }
+        if (k < to) out[k] = static_cast<T>(tri.steady(inc, leak, decay, x(k))) * norm;
     }
 
     /** @brief nextPlainSample() for processBlock(): out of line on MSVC. */
@@ -1824,9 +1841,7 @@ private:
     static constexpr Phase kHarmonicSettle = 4096.0;
     static constexpr int kHarmonicGroup = simd::kHarmonicGroup;
     static constexpr int kHarmonicStep = simd::kHarmonicStep;
-    static constexpr int kHarmonicPass = simd::kHarmonicPass;
     static constexpr int kHarmonicSlowPass = simd::kHarmonicSlowPass;
-    static_assert(kMaxHarmonics % kHarmonicPass == 0, "the terms fill whole passes");
     /// Groups from one seeding of the harmonics from the phase to the next.
     /// What a harmonic's recurrence drifts by in between stays below 2e-11
     /// of it (see seedHarmonics()).
@@ -1893,22 +1908,39 @@ private:
      * @brief The most terms the sum is worth for the waveform as set, on the
      *        kernels in use: with more of them the corrections cost less.
      *
-     * Where the two cost the same, measured by waveform: the saw has one
-     * discontinuity to the cycle and the pulse two; the square of half
-     * width and the triangle take a term for every two harmonics, and the
-     * triangle's samples over the table also go through an integrator one
-     * by one. The sum costs a product for every term and four samples:
-     * with half as many samples to a register, or without a fused
-     * multiply-add, it pays for fewer terms.
+     * Where the two cost the same, measured by waveform and term count on
+     * every kernel set (a note as the sum and as the table at the same
+     * pitch, in blocks of 16, 64 and 512): the saw has one discontinuity to
+     * the cycle and the pulse two; the square of half width and the triangle
+     * take a term for every two harmonics, and the triangle's samples over
+     * the table also go through an integrator one by one. The sum costs a
+     * product for every term and four samples: with half as many samples to
+     * a register, or without a fused multiply-add, it pays for fewer terms.
+     * MSVC's code for the wide kernels takes six harmonics a pass to GCC's
+     * and Clang's seven (see simd::kHarmonicPass), so it has a row of its
+     * own.
      */
     [[nodiscard]] int harmonicLimit() const noexcept
     {
-        // Saw, pulse, square of half width, triangle: with four samples to
-        // a register (the sum is taken in double precision), with two, and
-        // with no vector registers at all.
-        static constexpr int kLimits[3][4] = { { 14, 21, 14, 21 }, { 7, 14, 7, 7 }, { 6, 8, 6, 7 } };
+        // Saw, pulse, square of half width, triangle: four samples to a
+        // register (the sum is taken in double precision), with GCC or Clang
+        // and with MSVC; two with a fused multiply-add (NEON) and without
+        // (SSE2); no vector registers at all.
+        static constexpr int kLimits[5][4] = {
+            { 18, 21, 21, 21 }, { 14, 21, 14, 21 }, { 12, 18, 12, 17 }, { 11, 15, 12, 14 }, { 6, 8, 6, 7 }
+        };
+#if defined(_MSC_VER) && !defined(__clang__)
+        constexpr int kWide = 1;
+#else
+        constexpr int kWide = 0;
+#endif
+#if defined(DSPARK_SIMD_NEON)
+        constexpr int kNarrow = 2;
+#else
+        constexpr int kNarrow = 3;
+#endif
         const int lanes = harmonicLanes();
-        const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? 1 : 2];
+        const int* const limits = kLimits[lanes >= 4 ? kWide : lanes >= 2 ? kNarrow : 4];
         switch (waveform_)
         {
             case Waveform::Saw:      return limits[0];

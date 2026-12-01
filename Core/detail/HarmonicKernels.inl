@@ -15,8 +15,25 @@ inline constexpr int kHarmonicGroup = 64;
 inline constexpr int kHarmonicStep = 4;
 /// Harmonics stepped side by side at most: with their two values each they
 /// fill the registers of an x86-64 and leave two for the sums. A pass takes
-/// fewer when fewer are left.
+/// fewer when fewer are left. MSVC on x86 loads each turn into a register of
+/// its own rather than into the product, so there a pass of seven no longer
+/// fits and spilled to memory (from six harmonics to seven the sum cost
+/// 1.8 times as much); it takes six.
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(_M_ARM64)
+inline constexpr int kHarmonicPass = 6;
+#else
 inline constexpr int kHarmonicPass = 7;
+#endif
+/// Whether a step is the product added to the value two steps back or taken
+/// from it, with the values kept with alternating signs (see
+/// harmonicFastPass()): one instruction on NEON, where the plain form, a
+/// product less a sum, takes a negation besides. On x86 both are one fused
+/// instruction, and the plain form's two steps a turn need fewer registers.
+#if defined(DSPARK_SIMD_NEON)
+inline constexpr bool kHarmonicSigned = true;
+#else
+inline constexpr bool kHarmonicSigned = false;
+#endif
 /// Harmonics of harmonicSlowPass(): two of each sign.
 inline constexpr int kHarmonicSlowPass = 4;
 
@@ -81,13 +98,13 @@ DSPARK_HARMONIC_INLINE void harmonicEmit(double* sum, Vec<double, kVecWidth<doub
  * samples of a step (or part of them: `s`, `t` and `sum` come moved on to the
  * part's first sample).
  *
- * The values of the steps J to J + 3 are kept with the signs +, -, -, +:
- * then each step is a product added to the value two steps back or taken
- * from it, x[J - 1] - turn * x[J] = -x[J + 1] and so on, one instruction on
- * every set with a fused multiply-add (the plain form, a product less a sum,
- * takes a negation besides on some). Rounding is the same for a value and
- * its negative, so every value is the plain form's, sign apart; after four
- * steps the signs are back where they began, and a group is sixteen steps.
+ * With kHarmonicSigned the values of the steps J to J + 3 are kept with
+ * the signs +, -, -, +: then each step is a product added to the value two
+ * steps back or taken from it, x[J - 1] - turn * x[J] = -x[J + 1] and so on,
+ * one instruction where the plain form, a product less a sum, takes a
+ * negation besides. Rounding is the same for a value and its negative, so
+ * every value is the plain form's, sign apart; after four steps the signs
+ * are back where they began, and a group is sixteen steps.
  *
  * s: for each harmonic, the samples of the group's first step and of the
  * step before it, kHarmonicStep doubles each; left as the next group's.
@@ -138,45 +155,72 @@ inline void harmonicFastPass(double* s, const double* t, double* sum, Vec<double
         c6 = L::load(s + 48);
         p6 = L::load(s + 52);
     }
-    // Four steps a turn; c and p hold the even and the odd steps.
-    for (int j = 0; j < kHarmonicGroup; j += 4 * kHarmonicStep)
+    if constexpr (!kHarmonicSigned)
     {
-        harmonicEmit<true, First>(sum + j, harmonicSumOf<N>(c0, c1, c2, c3, c4, c5, c6), even);
-        // -x[J + 1] = x[J - 1] - turn * x[J]
-        p0 = L::nmadd(L::load(t), c0, p0);
-        if constexpr (N > 1) p1 = L::nmadd(L::load(t + 4), c1, p1);
-        if constexpr (N > 2) p2 = L::nmadd(L::load(t + 8), c2, p2);
-        if constexpr (N > 3) p3 = L::nmadd(L::load(t + 12), c3, p3);
-        if constexpr (N > 4) p4 = L::nmadd(L::load(t + 16), c4, p4);
-        if constexpr (N > 5) p5 = L::nmadd(L::load(t + 20), c5, p5);
-        if constexpr (N > 6) p6 = L::nmadd(L::load(t + 24), c6, p6);
-        harmonicEmit<false, First>(sum + j + kHarmonicStep, harmonicSumOf<N>(p0, p1, p2, p3, p4, p5, p6), odd);
-        // -x[J + 2] = x[J] + turn * (-x[J + 1])
-        c0 = L::madd(L::load(t), p0, c0);
-        if constexpr (N > 1) c1 = L::madd(L::load(t + 4), p1, c1);
-        if constexpr (N > 2) c2 = L::madd(L::load(t + 8), p2, c2);
-        if constexpr (N > 3) c3 = L::madd(L::load(t + 12), p3, c3);
-        if constexpr (N > 4) c4 = L::madd(L::load(t + 16), p4, c4);
-        if constexpr (N > 5) c5 = L::madd(L::load(t + 20), p5, c5);
-        if constexpr (N > 6) c6 = L::madd(L::load(t + 24), p6, c6);
-        harmonicEmit<false, First>(sum + j + 2 * kHarmonicStep, harmonicSumOf<N>(c0, c1, c2, c3, c4, c5, c6), even);
-        // x[J + 3] = -x[J + 1] - turn * (-x[J + 2])
-        p0 = L::nmadd(L::load(t), c0, p0);
-        if constexpr (N > 1) p1 = L::nmadd(L::load(t + 4), c1, p1);
-        if constexpr (N > 2) p2 = L::nmadd(L::load(t + 8), c2, p2);
-        if constexpr (N > 3) p3 = L::nmadd(L::load(t + 12), c3, p3);
-        if constexpr (N > 4) p4 = L::nmadd(L::load(t + 16), c4, p4);
-        if constexpr (N > 5) p5 = L::nmadd(L::load(t + 20), c5, p5);
-        if constexpr (N > 6) p6 = L::nmadd(L::load(t + 24), c6, p6);
-        harmonicEmit<true, First>(sum + j + 3 * kHarmonicStep, harmonicSumOf<N>(p0, p1, p2, p3, p4, p5, p6), odd);
-        // x[J + 4] = -x[J + 2] + turn * x[J + 3]
-        c0 = L::madd(L::load(t), p0, c0);
-        if constexpr (N > 1) c1 = L::madd(L::load(t + 4), p1, c1);
-        if constexpr (N > 2) c2 = L::madd(L::load(t + 8), p2, c2);
-        if constexpr (N > 3) c3 = L::madd(L::load(t + 12), p3, c3);
-        if constexpr (N > 4) c4 = L::madd(L::load(t + 16), p4, c4);
-        if constexpr (N > 5) c5 = L::madd(L::load(t + 20), p5, c5);
-        if constexpr (N > 6) c6 = L::madd(L::load(t + 24), p6, c6);
+        // Two steps a turn: the older value is written over, and the two
+        // change places.
+        for (int j = 0; j < kHarmonicGroup; j += 2 * kHarmonicStep)
+        {
+            harmonicEmit<true, First>(sum + j, harmonicSumOf<N>(c0, c1, c2, c3, c4, c5, c6), even);
+            p0 = L::msub(L::load(t), c0, p0);
+            if constexpr (N > 1) p1 = L::msub(L::load(t + 4), c1, p1);
+            if constexpr (N > 2) p2 = L::msub(L::load(t + 8), c2, p2);
+            if constexpr (N > 3) p3 = L::msub(L::load(t + 12), c3, p3);
+            if constexpr (N > 4) p4 = L::msub(L::load(t + 16), c4, p4);
+            if constexpr (N > 5) p5 = L::msub(L::load(t + 20), c5, p5);
+            if constexpr (N > 6) p6 = L::msub(L::load(t + 24), c6, p6);
+            harmonicEmit<true, First>(sum + j + kHarmonicStep, harmonicSumOf<N>(p0, p1, p2, p3, p4, p5, p6), odd);
+            c0 = L::msub(L::load(t), p0, c0);
+            if constexpr (N > 1) c1 = L::msub(L::load(t + 4), p1, c1);
+            if constexpr (N > 2) c2 = L::msub(L::load(t + 8), p2, c2);
+            if constexpr (N > 3) c3 = L::msub(L::load(t + 12), p3, c3);
+            if constexpr (N > 4) c4 = L::msub(L::load(t + 16), p4, c4);
+            if constexpr (N > 5) c5 = L::msub(L::load(t + 20), p5, c5);
+            if constexpr (N > 6) c6 = L::msub(L::load(t + 24), p6, c6);
+        }
+    }
+    else
+    {
+        // Four steps a turn; c and p hold the even and the odd steps.
+        for (int j = 0; j < kHarmonicGroup; j += 4 * kHarmonicStep)
+        {
+            harmonicEmit<true, First>(sum + j, harmonicSumOf<N>(c0, c1, c2, c3, c4, c5, c6), even);
+            // -x[J + 1] = x[J - 1] - turn * x[J]
+            p0 = L::nmadd(L::load(t), c0, p0);
+            if constexpr (N > 1) p1 = L::nmadd(L::load(t + 4), c1, p1);
+            if constexpr (N > 2) p2 = L::nmadd(L::load(t + 8), c2, p2);
+            if constexpr (N > 3) p3 = L::nmadd(L::load(t + 12), c3, p3);
+            if constexpr (N > 4) p4 = L::nmadd(L::load(t + 16), c4, p4);
+            if constexpr (N > 5) p5 = L::nmadd(L::load(t + 20), c5, p5);
+            if constexpr (N > 6) p6 = L::nmadd(L::load(t + 24), c6, p6);
+            harmonicEmit<false, First>(sum + j + kHarmonicStep, harmonicSumOf<N>(p0, p1, p2, p3, p4, p5, p6), odd);
+            // -x[J + 2] = x[J] + turn * (-x[J + 1])
+            c0 = L::madd(L::load(t), p0, c0);
+            if constexpr (N > 1) c1 = L::madd(L::load(t + 4), p1, c1);
+            if constexpr (N > 2) c2 = L::madd(L::load(t + 8), p2, c2);
+            if constexpr (N > 3) c3 = L::madd(L::load(t + 12), p3, c3);
+            if constexpr (N > 4) c4 = L::madd(L::load(t + 16), p4, c4);
+            if constexpr (N > 5) c5 = L::madd(L::load(t + 20), p5, c5);
+            if constexpr (N > 6) c6 = L::madd(L::load(t + 24), p6, c6);
+            harmonicEmit<false, First>(sum + j + 2 * kHarmonicStep, harmonicSumOf<N>(c0, c1, c2, c3, c4, c5, c6), even);
+            // x[J + 3] = -x[J + 1] - turn * (-x[J + 2])
+            p0 = L::nmadd(L::load(t), c0, p0);
+            if constexpr (N > 1) p1 = L::nmadd(L::load(t + 4), c1, p1);
+            if constexpr (N > 2) p2 = L::nmadd(L::load(t + 8), c2, p2);
+            if constexpr (N > 3) p3 = L::nmadd(L::load(t + 12), c3, p3);
+            if constexpr (N > 4) p4 = L::nmadd(L::load(t + 16), c4, p4);
+            if constexpr (N > 5) p5 = L::nmadd(L::load(t + 20), c5, p5);
+            if constexpr (N > 6) p6 = L::nmadd(L::load(t + 24), c6, p6);
+            harmonicEmit<true, First>(sum + j + 3 * kHarmonicStep, harmonicSumOf<N>(p0, p1, p2, p3, p4, p5, p6), odd);
+            // x[J + 4] = -x[J + 2] + turn * x[J + 3]
+            c0 = L::madd(L::load(t), p0, c0);
+            if constexpr (N > 1) c1 = L::madd(L::load(t + 4), p1, c1);
+            if constexpr (N > 2) c2 = L::madd(L::load(t + 8), p2, c2);
+            if constexpr (N > 3) c3 = L::madd(L::load(t + 12), p3, c3);
+            if constexpr (N > 4) c4 = L::madd(L::load(t + 16), p4, c4);
+            if constexpr (N > 5) c5 = L::madd(L::load(t + 20), p5, c5);
+            if constexpr (N > 6) c6 = L::madd(L::load(t + 24), p6, c6);
+        }
     }
     L::store(s, c0);
     L::store(s + 4, p0);
@@ -217,7 +261,7 @@ template <bool First>
 inline void harmonicFastPassOf(int count, double* s, const double* t, double* sum, Vec<double, kVecWidth<double>>::V even,
                                Vec<double, kVecWidth<double>>::V odd) noexcept
 {
-    static_assert(kHarmonicPass == 7, "one case for every count of a pass");
+    static_assert(kHarmonicPass == 6 || kHarmonicPass == 7, "a case for every count of a pass");
     switch (count)
     {
         case 1: harmonicFastPass<1, First>(s, t, sum, even, odd); break;
@@ -226,7 +270,7 @@ inline void harmonicFastPassOf(int count, double* s, const double* t, double* su
         case 4: harmonicFastPass<4, First>(s, t, sum, even, odd); break;
         case 5: harmonicFastPass<5, First>(s, t, sum, even, odd); break;
         case 6: harmonicFastPass<6, First>(s, t, sum, even, odd); break;
-        default: harmonicFastPass<7, First>(s, t, sum, even, odd); break;
+        default: harmonicFastPass<kHarmonicPass, First>(s, t, sum, even, odd); break;
     }
 }
 

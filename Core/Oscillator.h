@@ -542,11 +542,27 @@ public:
         Phase next = ph + inc;
         if (next >= 1.0) [[unlikely]] next -= 1.0;
         phase_ = next;
+        return plainValue<W>(ph, inc, pulseWidth_, pulseDc_, triNorm_, tri_);
+    }
 
+    /**
+     * @brief plainSample()'s waveform W at the phase @p ph and the increment
+     *        @p inc: the pulse of @p width less its @p dc, the triangle
+     *        through its integrator @p tri, normalized by @p norm.
+     *
+     * One formula for getNextSample() and for processBlock()'s runs of
+     * samples (renderPlainRun()), so that the two agree bit for bit.
+     */
+    template <Waveform W, class Tri>
+    [[nodiscard]] static DSPARK_OSC_INLINE T plainValue(Phase ph, Phase inc, [[maybe_unused]] T width,
+                                                        [[maybe_unused]] T dc, [[maybe_unused]] T norm,
+                                                        [[maybe_unused]] Tri& tri) noexcept
+    {
         if constexpr (W == Waveform::Sine)
         {
             // fastSin: minimax error ~2e-7 in float / 4e-9 in double
             // (-135 / -168 dB), 3-6x faster than std::sin.
+            (void) inc;
             return static_cast<T>(fastSin(ph * twoPi<Phase>));
         }
         else if constexpr (W == Waveform::Saw)
@@ -555,16 +571,16 @@ public:
         }
         else if constexpr (W == Waveform::Square)
         {
-            Phase raw = (ph < pulseWidth_) ? 1.0 : -1.0;
+            Phase raw = (ph < width) ? 1.0 : -1.0;
             raw += polyBlep(ph, inc);
 
-            // Phase relative to the falling edge at pulseWidth_ (optimized
+            // Phase relative to the falling edge at the width (optimized
             // shift without std::fmod; 0.5 for the symmetric square).
-            Phase halfPhase = ph + (1.0 - static_cast<Phase>(pulseWidth_));
+            Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
             if (halfPhase >= 1.0) halfPhase -= 1.0;
 
             raw -= polyBlep(halfPhase, inc);
-            return static_cast<T>(raw - static_cast<Phase>(pulseDc_));
+            return static_cast<T>(raw - static_cast<Phase>(dc));
         }
         else
         {
@@ -578,9 +594,47 @@ public:
             // Leaky integration for analog-style triangle. The recursion
             // runs in double (framework rule for recursive state): with a
             // float accumulator, slow LFO rates quantise near the peaks.
-            const double y = (inc > kTriangleSingleInc) ? tri_.single(inc, 1.0 - inc, raw)
-                                                         : tri_.step(inc, 1.0 - inc, raw);
-            return static_cast<T>(y) * triNorm_;
+            const double y = (inc > kTriangleSingleInc) ? tri.single(inc, 1.0 - inc, raw)
+                                                         : tri.step(inc, 1.0 - inc, raw);
+            return static_cast<T>(y) * norm;
+        }
+    }
+
+    /**
+     * @brief processBlock() for the PolyBLEP waveform W at pitches whose
+     *        corrections leave no stretch worth a closed form: what @p n
+     *        calls of getNextSample() return, the phase, the settings and
+     *        the triangle's integrator held in registers from one sample to
+     *        the next, and no choice of path at each.
+     */
+    template <Waveform W>
+    DSPARK_NOINLINE void renderPlainRun(T* out, size_t n) noexcept
+    {
+        Phase ph = phase_;
+        const Phase inc = phaseInc_;
+        const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
+        TriangleRun tri(tri_);
+        for (size_t i = 0; i < n; ++i)
+        {
+            const Phase now = ph;
+            Phase next = ph + inc;
+            if (next >= 1.0) [[unlikely]] next -= 1.0;
+            ph = next;
+            out[i] = plainValue<W>(now, inc, width, dc, norm, tri);
+        }
+        phase_ = ph;
+        if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+    }
+
+    /** @brief renderPlainRun() for the waveform as set (the PolyBLEP ones). */
+    void renderPlain(T* out, size_t n) noexcept
+    {
+        switch (waveform_)
+        {
+            case Waveform::Saw:      renderPlainRun<Waveform::Saw>(out, n); break;
+            case Waveform::Square:   renderPlainRun<Waveform::Square>(out, n); break;
+            case Waveform::Triangle: renderPlainRun<Waveform::Triangle>(out, n); break;
+            case Waveform::Sine:     renderSine(out, n); break;
         }
     }
 
@@ -614,7 +668,7 @@ public:
         {
             if (phaseInc_ > polyLimit_)
             {
-                renderSamples(buffer, numSamples);
+                renderPlain(buffer, numSamples);
                 return;
             }
             size_t i = 0;

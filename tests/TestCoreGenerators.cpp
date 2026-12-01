@@ -2396,7 +2396,7 @@ template <typename T>
     }
     // Short and long blocks; below 1 Hz a stretch between discontinuities
     // outlasts the longest one processBlock() writes at once.
-    static constexpr int kLengths[] = { 1, 2, 3, 5, 8, 16, 17, 64, 129, 300, 4, 1000, 7, 31, 9000 };
+    static constexpr int kLengths[] = { 1, 2, 3, 5, 8, 16, 17, 64, 129, 300, 4, 1000, 7, 31, 32, 33, 9000 };
     std::vector<T> a, b;
     long bad = 0;
     int step = 0;
@@ -2443,7 +2443,8 @@ template <typename T>
     for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
         for (const AA mode : { AA::MinBLEP, AA::PolyBLEP })
             for (const double rate : { 48000.0, 44100.0 })
-                for (const double f : { 0.0, 0.37, 27.5, 440.0, 1234.5678, 5000.0, 11000.0, 19000.0, 23990.0 })
+                for (const double f : { 0.0, 0.37, 27.5, 440.0, 1234.5678, 2600.0, 5000.0, 7000.0, 9600.0, 11000.0, 19000.0,
+                                        23990.0 })
                     for (const double width : { 0.5, 0.07, 0.93 })
                     {
                         if (width != 0.5 && wave != WF::Square) continue;

@@ -229,23 +229,29 @@ inline void harmonicGroup(T* out, double* state, const double* turns, double* sl
 #endif
 }
 
-/// simd::plainBlepKernel() on the kernel set in use (see plainBlepWide()).
+/// simd::plainBlepKernel() on the kernel set in use, where plainBlepWide():
+/// n samples from the grid units u on, by du a sample (steps its multiples
+/// 0 .. 7, inc its phase).
 template <int Kind, typename Out>
-inline void plainBlepRun(Out* out, int n, double ph, double inc, double width, double dc) noexcept
+inline void plainBlepRun(Out* out, int n, std::uint64_t u, std::uint64_t du, const std::uint64_t* steps, double inc,
+                         double width, double dc) noexcept
 {
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
   #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::isRuntimeDispatchActive())
     {
-        simd::avx2::plainBlepKernel<Kind>(out, n, ph, inc, width, dc);
+        simd::avx2::plainBlepKernel<Kind>(out, n, u, du, steps, inc, width, dc);
         return;
     }
   #endif
-    simd::plainBlepKernel<Kind>(out, n, ph, inc, width, dc);
+    simd::plainBlepKernel<Kind>(out, n, u, du, steps, inc, width, dc);
 #else
+    // No vector kernels: never asked for here (see plainBlepWide()).
     (void) out;
     (void) n;
-    (void) ph;
+    (void) u;
+    (void) du;
+    (void) steps;
     (void) inc;
     (void) width;
     (void) dc;
@@ -562,24 +568,8 @@ public:
         }
     }
 
-    /**
-     * @brief getNextSample() for the PolyBLEP waveforms and the sine: the
-     *        same sample processBlock() writes inline where a run of them
-     *        needs one at a time.
-     */
-    [[nodiscard]] DSPARK_OSC_INLINE T nextPlainSample() noexcept
-    {
-        switch (waveform_)
-        {
-            case Waveform::Sine:     return plainSample<Waveform::Sine>();
-            case Waveform::Saw:      return plainSample<Waveform::Saw>();
-            case Waveform::Square:   return plainSample<Waveform::Square>();
-            case Waveform::Triangle: return plainSample<Waveform::Triangle>();
-        }
-        return T(0);
-    }
-
-    /** @brief nextPlainSample() for the waveform @p W. */
+private:
+    /** @brief getNextSample() for the PolyBLEP waveform (or the sine) @p W. */
     template <Waveform W>
     [[nodiscard]] DSPARK_OSC_INLINE T plainSample() noexcept
     {
@@ -600,8 +590,8 @@ public:
      *        @p inc: the pulse of @p width less its @p dc, the triangle
      *        through its integrator @p tri, normalized by @p norm.
      *
-     * One formula for getNextSample() and for processBlock()'s runs of
-     * samples (renderPlainRun()), so that the two agree bit for bit.
+     * One formula for getNextSample() and for processBlock() (see
+     * renderPolyRun()), so that the two agree bit for bit.
      */
     template <Waveform W, class Tri>
     [[nodiscard]] static DSPARK_OSC_INLINE T plainValue(Phase ph, Phase inc, [[maybe_unused]] T width,
@@ -634,6 +624,8 @@ public:
         }
         else
         {
+            // As triangleDrive(), written out here: Clang orders the two
+            // forms differently, and this one runs faster on Apple's cores.
             Phase raw = (ph < 0.5) ? 1.0 : -1.0;
             raw += polyBlep(ph, inc);
 
@@ -650,6 +642,19 @@ public:
         }
     }
 
+    /** @brief The PolyBLEP square the triangle integrates, at the phase
+     *         @p ph and the increment @p inc. */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase triangleDrive(Phase ph, Phase inc) noexcept
+    {
+        Phase raw = (ph < 0.5) ? 1.0 : -1.0;
+        raw += polyBlep(ph, inc);
+
+        Phase halfPhase = ph + 0.5;
+        if (halfPhase >= 1.0) halfPhase -= 1.0;
+        raw -= polyBlep(halfPhase, inc);
+        return raw;
+    }
+
     /** @brief One sample of plainValue() from the phase @p ph, which moves
      *         on by @p inc: getNextSample()'s steps with the state in the
      *         caller's registers (always in line: as a lambda Clang called it
@@ -664,74 +669,523 @@ public:
         return plainValue<W>(now, inc, width, dc, norm, tri);
     }
 
-    /**
-     * @brief processBlock() for the PolyBLEP waveform W at pitches whose
-     *        corrections leave no stretch worth a closed form: what @p n
-     *        calls of getNextSample() return: the saw and the pulse four
-     *        samples at a time on the vector kernels
-     *        (detail/PolyBlepKernels.inl), every branch of the per-sample
-     *        formula taken by a selection; the triangle, and every waveform
-     *        with fewer lanes, by the per-sample formula with the state in
-     *        registers.
-     */
+    /// The ways renderPoly() writes a PolyBLEP block (see polyWay()): by
+    /// stretches, those clear of every edge in closed form and the samples
+    /// next to an edge by the per-sample formula, the edges' windows walked
+    /// by integer sums; on the vector kernels with every branch of that
+    /// formula by a selection; through the formula one sample at a time with
+    /// the state in registers.
+    static constexpr int kPolyStretches = 0;
+    static constexpr int kPolyVector = 1;
+    static constexpr int kPolyLoop = 2;
+
+    /// Increments above which a PolyBLEP block of the saw and the pulse goes
+    /// on the vector kernels, with four doubles to a register (blocks of
+    /// kPlainBlepRun or more). Below them by stretches. (The triangle's
+    /// drives on them, its integrator then over them in a second pass, cost
+    /// more than the per-sample formula with the one-sample recursion.)
+    static constexpr Phase kPolyVectorInc[3] = { 1.0 / 18.0, 1.0 / 20.0, 1.0 };
+    /// The same for blocks shorter than kPolyShortBlock: a call of the
+    /// kernels has a fixed cost (some 9 ns on a recent Intel core, against
+    /// 5 on AMD's), which a block of 16 repays only where the per-sample
+    /// formula takes many corrections.
+    static constexpr Phase kPolyVectorShortInc[3] = { 0.21, 0.08, 1.0 };
+    /// Discontinuities a block of kPolyShortBlock samples or more holds at
+    /// most, on average, to go by processBlock()'s own loop (stretches found
+    /// one at a time, see kPolySpanPerLimit): for so few, walking the edges'
+    /// windows costs more.
+    static constexpr Phase kPolyShortEdges = 3.0;
+    /// Increments above which, with fewer lanes (and for the triangle on
+    /// every kernel set), a PolyBLEP block goes through the per-sample
+    /// formula one sample at a time: there nearly every sample is next to an
+    /// edge, and the stretches cost more than the formula's branches. Below
+    /// them by stretches.
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    static constexpr Phase kPolyLoopInc[3] = { 0.25, 0.2, 0.2 };
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr Phase kPolyLoopInc[3] = { 0.12, 0.13, 0.12 };
+#else
+    static constexpr Phase kPolyLoopInc[3] = { 0.12, 0.1, 0.08 };
+#endif
+
+    /** @brief Which way a PolyBLEP block of @p n samples of the waveform W
+     *         goes at the increment @p inc. */
     template <Waveform W>
-    DSPARK_OSC_INLINE void renderPlainRun(T* out, size_t n) noexcept
+    [[nodiscard]] static int polyWay(Phase inc, size_t n) noexcept
     {
-        const Phase inc = phaseInc_;
+        constexpr int w = (W == Waveform::Saw) ? 0 : (W == Waveform::Square) ? 1 : 2;
+        // Asked about from kPlainBlepRun samples only.
+        const bool wide = n >= kPlainBlepRun && detail::plainBlepWide();
         if constexpr (W != Waveform::Triangle)
         {
-            if (n >= kPlainBlepRun && detail::plainBlepWide())
+            if (wide && inc > ((n < kPolyShortBlock) ? kPolyVectorShortInc[w] : kPolyVectorInc[w])) return kPolyVector;
+        }
+        // Short blocks reach renderPoly() above processBlock()'s own loop
+        // only; polyStretches() takes increments below a third of a cycle.
+        if (n < kPolyShortBlock || !(inc < 0.3)) return kPolyLoop;
+        if (inc > kPolyLoopInc[w] && (!wide || W == Waveform::Triangle)) return kPolyLoop;
+        return kPolyStretches;
+    }
+
+    /** @brief Whether the pulse of @p width has its edges at least two
+     *         increments @p inc apart (and a guard against the rounding of
+     *         the phase relative to the falling edge). */
+    [[nodiscard]] static bool polyApart(double width, Phase inc) noexcept
+    {
+        const Phase gap = inc + inc + 2.0 * kPolyGuard;
+        return width >= gap && width <= 1.0 - gap;
+    }
+
+    /**
+     * @brief Samples from the phase @p r units past the start of an edge's
+     *        window (outside it) to the start of its next one: the least s
+     *        with r + s @p du at least a cycle. @p perUnit is 1 / du, for an
+     *        estimate that integer sums then settle; @p du is at least one.
+     */
+    [[nodiscard]] static DSPARK_OSC_INLINE std::uint64_t toEdgeWindow(std::uint64_t r, std::uint64_t du, Phase perUnit) noexcept
+    {
+        const std::uint64_t left = kCycleUnits - r;
+        auto s = static_cast<std::uint64_t>(static_cast<Phase>(static_cast<std::int64_t>(left)) * perUnit);
+        while (s > 1 && (s - 1) * du >= left) --s;
+        while (s * du < left) ++s;
+        return s;
+    }
+
+    /**
+     * @brief The windows of one edge as polyStretches() walks them: the
+     *        samples whose phase lies within `span` units starting `reach`
+     *        before the edge, about the cycle.
+     *
+     * `at` is the first sample of the window in hand (or of the next one),
+     * `end` one past its last, `endOffset` how far the sample at `end` lies
+     * past the window's start. Leaving a window, the next one starts either
+     * `gap` or `gap + 1` samples after `end`: the sample at end is between
+     * span and span + du past the start, and the windows recur every cycle.
+     * The gap is worked out when a window is first left (0 until then): a
+     * short block often leaves none. Every step is an integer sum on the
+     * phase grid.
+     */
+    struct EdgeWindows
+    {
+        std::int64_t at = 0;
+        std::int64_t end = 0;
+        std::uint64_t endOffset = 0;
+        std::uint64_t span = 0;
+        std::uint64_t gap = 0;
+
+        /** @brief The window from the sample at @p first, @p offset (below
+         *         span) past its start. */
+        DSPARK_OSC_INLINE void enter(std::int64_t first, std::uint64_t offset, std::uint64_t du) noexcept
+        {
+            at = first;
+            std::int64_t len = 0;
+            while (offset < span)
             {
-                // Four samples at a time on the vector kernels. (The
-                // triangle's integrator runs one sample after another
-                // whatever the kernels: in an AVX2 kernel a compiler fuses
-                // its product with its sum, which the per-sample path of a
-                // baseline build does not.)
-                const std::uint64_t from = unitsOf(phase_), du = unitsOf(inc);
-                // The phase i samples on, exact (the sums wrap with the mask).
-                const auto phaseAt = [from, du](size_t i) noexcept {
-                    return phaseOf((from + static_cast<std::uint64_t>(i) * du) & (kCycleUnits - 1));
-                };
-                for (size_t i = 0; i < n; i += kQuietCap)
-                    detail::plainBlepRun<W == Waveform::Saw ? 0 : 1>(out + i, static_cast<int>(std::min(kQuietCap, n - i)),
-                                                                    phaseAt(i), inc, static_cast<double>(pulseWidth_),
-                                                                    static_cast<double>(pulseDc_));
-                phase_ = phaseAt(n);
-                return;
+                offset += du;
+                ++len;
+            }
+            end = first + len;
+            endOffset = offset;
+        }
+        /** @brief On to the next window (@p perUnit as toEdgeWindow()). */
+        DSPARK_OSC_INLINE void next(std::uint64_t du, Phase perUnit) noexcept
+        {
+            if (gap == 0) gap = toEdgeWindow(span + du - 1, du, perUnit);
+            const std::uint64_t s = (endOffset + gap * du >= kCycleUnits) ? gap : gap + 1;
+            enter(end + static_cast<std::int64_t>(s), endOffset + s * du - kCycleUnits, du);
+        }
+    };
+
+    /**
+     * @brief The stretch of @p m samples (all clear of every edge's window)
+     *        in closed form, as the per-sample formula with its residuals at
+     *        zero gives it: the saw's ramp (exact on the grid), the pulse's
+     *        level less @p dc, the triangle's integrator over its level.
+     *        @p ph is the phase of the first sample, @p edgeAt the falling
+     *        edge.
+     */
+    template <Waveform W, class Tri>
+    static DSPARK_OSC_INLINE void polyStretch(T* to, int m, Phase ph, Phase inc, double edgeAt, [[maybe_unused]] T dc,
+                                              [[maybe_unused]] T norm, [[maybe_unused]] Tri& tri) noexcept
+    {
+        if constexpr (W == Waveform::Saw)
+        {
+            (void) edgeAt;
+            if (m >= 8)
+            {
+                detail::rampBlock(to, m, 2.0 * ph - 1.0, 2.0 * inc);
+            }
+            else
+            {
+                // The ramp's values one at a time: v0 + j dv, every sum
+                // exact on the grid, as the ramp kernel's.
+                const Phase v0 = 2.0 * ph - 1.0, dv = 2.0 * inc;
+                for (int j = 0; j < m; ++j)
+                    to[j] = static_cast<T>(v0 + static_cast<Phase>(j) * dv);
             }
         }
-        // Two doubles to a register or none, and the triangle:
-        // getNextSample()'s formula sample by sample, two a turn (see
-        // triangleRun()).
-        Phase ph = phase_;
+        else if constexpr (W == Waveform::Square)
+        {
+            const T level = static_cast<T>(((ph < edgeAt) ? 1.0 : -1.0) - static_cast<Phase>(dc));
+            if (m >= 8) detail::fillBlep(to, m, level);
+            else
+                for (int j = 0; j < m; ++j) to[j] = level;
+        }
+        else
+        {
+            (void) edgeAt;
+            const double level = (ph < 0.5) ? 1.0 : -1.0;
+            triangleRun(tri, to, 0, m, inc, norm, inc > kTriangleSingleInc, [level](int) noexcept { return level; });
+        }
+    }
+
+    /**
+     * @brief renderPolyRun() by stretches: @p n samples from the grid units
+     *        @p u on, by @p du a sample (at least one unit, an increment below
+     *        a third of a cycle).
+     *
+     * Every edge has a window of phases about it, at least an increment
+     * either side (and the guard where the edge is not on the grid): only a
+     * sample inside one can have a residual other than zero. Each stretch
+     * clear of every window is written in closed form (polyStretch()), and
+     * each sample inside a window by the per-sample formula; where the
+     * pulse's edges lie apart (see polyApart()), by its part for the edge the
+     * window belongs to, the other's residual being zero. Where a sample
+     * lies against a window is an integer sum on the grid.
+     */
+    template <Waveform W, class Tri>
+    DSPARK_OSC_INLINE void polyStretches(T* out, int n, std::uint64_t u, std::uint64_t du, Phase inc, Phase perUnit,
+                                         [[maybe_unused]] bool apart, Tri& tri) noexcept
+    {
+        constexpr bool kTwoEdges = (W != Waveform::Saw);
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        constexpr std::int64_t kNever = std::int64_t(1) << 62;
+        [[maybe_unused]] const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
+        const double edgeAt = (W == Waveform::Square) ? static_cast<double>(width) : 0.5;
+        [[maybe_unused]] const Phase leak = 1.0 - inc;
+        // The windows: the wrap's (exact, an increment either side), then the
+        // falling edge's (with the guard where the residual can be other than
+        // zero: a phase relative to an edge off the grid is rounded).
+        const std::uint64_t guard = (inc >= 1e-10) ? kPolyGuardUnits : 0;
+        const std::uint64_t span0 = du + du;
+        const std::uint64_t reach1 = du + guard, span1 = reach1 + reach1;
+        const std::uint64_t r0 = (u + du) & kMask;
+        const std::uint64_t r1 = kTwoEdges ? ((u - edgeUnits_ + reach1) & kMask) : 0;
+        EdgeWindows w0, w1;
+        // The block's last sample lies this far past its first.
+        const std::uint64_t last = static_cast<std::uint64_t>(n - 1) * du;
+        const auto start = [&](EdgeWindows& w, std::uint64_t r, std::uint64_t span) noexcept {
+            w.span = span;
+            if (r < span) w.enter(0, r, du);
+            else if (n <= 4096 && r + last < kCycleUnits) w.at = w.end = kNever;   // no window in the block
+            else
+            {
+                const std::uint64_t s = toEdgeWindow(r, du, perUnit);
+                w.enter(static_cast<std::int64_t>(s), r + s * du - kCycleUnits, du);
+            }
+        };
+        start(w0, r0, span0);
+        if constexpr (kTwoEdges) start(w1, r1, span1);
+        else w1.at = w1.end = kNever;
+        const std::int64_t count = n;
+        std::int64_t k = 0;
+        for (;;)
+        {
+            const std::int64_t first = std::min(w0.at, w1.at);
+            if (first >= count)
+            {
+                if (k < count)
+                    polyStretch<W>(out + k, static_cast<int>(count - k), phaseOf((u + static_cast<std::uint64_t>(k) * du) & kMask),
+                                   inc, edgeAt, dc, norm, tri);
+                return;
+            }
+            if (first > k)
+            {
+                polyStretch<W>(out + k, static_cast<int>(first - k), phaseOf((u + static_cast<std::uint64_t>(k) * du) & kMask),
+                               inc, edgeAt, dc, norm, tri);
+                k = first;
+            }
+            // Sample k lies in a window of one edge or of both.
+            const bool wrap = w0.at <= k, fall = w1.at <= k;
+            const Phase ph = phaseOf((u + static_cast<std::uint64_t>(k) * du) & kMask);
+            if constexpr (W == Waveform::Saw)
+            {
+                out[k] = plainValue<W>(ph, inc, width, dc, norm, tri);
+            }
+            else
+            {
+                Phase drive;
+                if (apart && wrap != fall)
+                {
+                    const Phase level = (ph < edgeAt) ? 1.0 : -1.0;
+                    if (wrap)
+                    {
+                        drive = level + polyBlep(ph, inc);
+                    }
+                    else
+                    {
+                        Phase halfPhase = ph + (1.0 - edgeAt);
+                        if (halfPhase >= 1.0) halfPhase -= 1.0;
+                        drive = level - polyBlep(halfPhase, inc);
+                    }
+                }
+                else if constexpr (W == Waveform::Square)
+                {
+                    Phase raw = (ph < edgeAt) ? 1.0 : -1.0;
+                    raw += polyBlep(ph, inc);
+                    Phase halfPhase = ph + (1.0 - edgeAt);
+                    if (halfPhase >= 1.0) halfPhase -= 1.0;
+                    drive = raw - polyBlep(halfPhase, inc);
+                }
+                else
+                {
+                    drive = triangleDrive(ph, inc);
+                }
+                if constexpr (W == Waveform::Square)
+                    out[k] = static_cast<T>(drive - static_cast<Phase>(dc));
+                else
+                    out[k] = static_cast<T>((inc > kTriangleSingleInc) ? tri.single(inc, leak, drive)
+                                                                       : tri.step(inc, leak, drive)) * norm;
+            }
+            ++k;
+            if (wrap && k == w0.end) w0.next(du, perUnit);
+            if (fall && k == w1.end) w1.next(du, perUnit);
+            if (k >= count) return;
+        }
+    }
+
+    /**
+     * @brief renderPolyRun() through getNextSample()'s formula one sample at
+     *        a time, two a turn, with the state in registers: @p n samples
+     *        from the phase @p ph on.
+     */
+    template <Waveform W, class Tri>
+    DSPARK_OSC_INLINE void polyLoop(T* out, int n, Phase& ph, Phase inc, Tri& tri) noexcept
+    {
         const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
-        TriangleRun tri(tri_);
-        size_t i = 0;
+        int i = 0;
         for (; i + 1 < n; i += 2)
         {
             out[i] = plainNext<W>(ph, inc, width, dc, norm, tri);
             out[i + 1] = plainNext<W>(ph, inc, width, dc, norm, tri);
         }
         if (i < n) out[i] = plainNext<W>(ph, inc, width, dc, norm, tri);
-        phase_ = ph;
+    }
+
+    /**
+     * @brief processBlock() for the PolyBLEP waveform W: what @p n calls of
+     *        getNextSample() return, bit for bit, and the state they leave.
+     *
+     * Way kPolyStretches: by stretches (see polyStretches()), the residuals
+     * worked out only for the samples next to an edge, where the branches
+     * the formula takes come in a pattern. Way kPolyVector (the saw and the
+     * pulse, with four doubles to a register): every sample's formula with
+     * its branches taken by selections on the vector kernels
+     * (detail/PolyBlepKernels.inl).
+     */
+    template <Waveform W, int Way>
+    DSPARK_NOINLINE void renderPolyRun(T* out, size_t n) noexcept
+    {
+        const Phase inc = phaseInc_;
+        [[maybe_unused]] const Phase perCycle = samplesPerCycle();   // and laneSteps_ for this increment
+        const std::uint64_t du = laneSteps_[1];
+        const std::uint64_t u = unitsOf(phase_);
+        [[maybe_unused]] const double width = (W == Waveform::Square) ? static_cast<double>(pulseWidth_) : 0.5;
+        [[maybe_unused]] const bool apart = (W != Waveform::Saw) && polyApart(width, inc);
+        TriangleRun tri(tri_);
+        // Pieces of an int count each.
+        constexpr size_t kPiece = size_t(1) << 24;
+        for (size_t i = 0; i < n; i += kPiece)
+        {
+            const int m = static_cast<int>(std::min(kPiece, n - i));
+            const std::uint64_t at = (u + static_cast<std::uint64_t>(i) * du) & (kCycleUnits - 1);
+            if constexpr (Way == kPolyStretches)
+            {
+                if (du == 0)
+                {
+                    // No pitch: the phase stands, every residual is zero.
+                    polyStretch<W>(out + i, m, phaseOf(at), inc, width, pulseDc_, triNorm_, tri);
+                }
+                else
+                {
+                    polyStretches<W>(out + i, m, at, du, inc, perCycle * (1.0 / kGridUnits), apart, tri);
+                }
+            }
+            else if constexpr (W != Waveform::Triangle)
+            {
+                const double dc = (W == Waveform::Square) ? static_cast<double>(pulseDc_) : 0.0;
+                const std::uint64_t* const steps = laneSteps_.data();
+                if constexpr (W == Waveform::Saw) detail::plainBlepRun<0>(out + i, m, at, du, steps, inc, width, dc);
+                else if (apart) detail::plainBlepRun<2>(out + i, m, at, du, steps, inc, width, dc);
+                else detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
+            }
+        }
+        phase_ = phaseOf((u + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1));
         if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
     }
 
-    /** @brief renderPlainRun() for the waveform as set (the PolyBLEP ones),
-     *         out of line: processBlock() stays small for the blocks below
-     *         the PolyBLEP limit, which a choice of four calls in it made
-     *         some 2 ns dearer. */
-    DSPARK_NOINLINE void renderPlain(T* out, size_t n) noexcept
+    /** @brief The PolyBLEP block for the waveform W on the way polyWay()
+     *         chooses: the stretches and the vector kernels each in a
+     *         function of its own, out of line, so that its loop has the
+     *         registers to itself; the per-sample loop in line. */
+    template <Waveform W>
+    DSPARK_OSC_INLINE void renderPolyOf(T* out, size_t n) noexcept
+    {
+        const int way = polyWay<W>(phaseInc_, n);
+        if (way == kPolyStretches)
+        {
+            renderPolyRun<W, kPolyStretches>(out, n);
+        }
+        else
+        {
+            if constexpr (W != Waveform::Triangle)
+            {
+                if (way == kPolyVector)
+                {
+                    renderPolyRun<W, kPolyVector>(out, n);
+                    return;
+                }
+            }
+            // The per-sample formula with the state in registers, here: for
+            // a short block at a high pitch, what it costs is the samples.
+            Phase ph = phase_;
+            TriangleRun tri(tri_);
+            polyLoop<W>(out, static_cast<int>(n), ph, phaseInc_, tri);
+            phase_ = ph;
+            if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+        }
+    }
+
+    /** @brief renderPolyOf() for the waveform as set, out of line:
+     *         processBlock() stays small for the other ways. */
+    DSPARK_NOINLINE void renderPoly(T* out, size_t n) noexcept
     {
         switch (waveform_)
         {
-            case Waveform::Saw:      renderPlainRun<Waveform::Saw>(out, n); break;
-            case Waveform::Square:   renderPlainRun<Waveform::Square>(out, n); break;
-            case Waveform::Triangle: renderPlainRun<Waveform::Triangle>(out, n); break;
+            case Waveform::Saw:      renderPolyOf<Waveform::Saw>(out, n); break;
+            case Waveform::Square:   renderPolyOf<Waveform::Square>(out, n); break;
+            case Waveform::Triangle: renderPolyOf<Waveform::Triangle>(out, n); break;
             case Waveform::Sine:     renderSine(out, n); break;
         }
     }
 
+    /// Blocks shorter than this go as processBlock() wrote them before the
+    /// edges' windows: by stretches found one at a time up to kBlockSawInc
+    /// and kBlockPulseInc, through the per-sample formula above (with four
+    /// lanes, the saw and the pulse on the vector kernels from kPlainBlepRun
+    /// samples). For so few samples walking the windows costs more than it
+    /// saves.
+    static constexpr size_t kPolyShortBlock = 32;
+
+    /** @brief getNextSample() for the PolyBLEP waveform as set, for
+     *         processBlock()'s samples next to a discontinuity: out of line on
+     *         MSVC. */
+    [[nodiscard]] DSPARK_OSC_OUTLINE T nextPlainEdge() noexcept
+    {
+        // The cases in this order: Clang lays out the blocks, and keeps the
+        // triangle's in line, by it.
+        switch (waveform_)
+        {
+            case Waveform::Sine:     return plainSample<Waveform::Sine>();
+            case Waveform::Saw:      return plainSample<Waveform::Saw>();
+            case Waveform::Square:   return plainSample<Waveform::Square>();
+            case Waveform::Triangle: return plainSample<Waveform::Triangle>();
+        }
+        return T(0);
+    }
+
+    /**
+     * @brief How many of the next samples (at most @p cap) advance without
+     *        reaching @p limit: the count of j >= 0 with
+     *        ph + (j + 1) * inc < limit.
+     *
+     * Exact: ph and inc lie on the phase grid, so every sum compared here is
+     * the phase the per-sample recursion reaches.
+     */
+    [[nodiscard]] static size_t quietAdvances(Phase ph, Phase inc, Phase limit, size_t cap) noexcept
+    {
+        if (cap == 0) return 0;
+        if (!(inc > 0.0)) return ph < limit ? cap : 0;
+        // The usual case of a short block: all of it fits.
+        if (ph + static_cast<Phase>(cap) * inc < limit) return cap;
+        if (!(ph + inc < limit)) return 0;
+        const Phase estimate = (limit - ph) / inc;
+        size_t k = estimate >= static_cast<Phase>(cap) ? cap : static_cast<size_t>(estimate);
+        if (k < 1) k = 1;
+        while (k > 1 && !(ph + static_cast<Phase>(k) * inc < limit)) --k;
+        while (k < cap && ph + static_cast<Phase>(k + 1) * inc < limit) ++k;
+        return k;
+    }
+
+    /**
+     * @brief Writes the PolyBLEP samples ahead whose intervals hold no
+     *        correction, in closed form.
+     *
+     * Each of them is what getNextSample() returns for it, bit for bit, and
+     * the state is left as that many calls leave it. Stops before the first
+     * sample that needs the per-sample path; never called under hard sync.
+     *
+     * @return Samples written (0 when the next one is not such a sample).
+     */
+    [[nodiscard]] DSPARK_NOINLINE size_t renderQuiet(T* out, size_t n) noexcept
+    {
+        if (n == 0) return 0;
+        n = std::min(n, kQuietCap);
+        const Phase ph = phase_;
+        const Phase inc = phaseInc_;
+        size_t q = 0;
+
+        // The stretch of a PolyBLEP square whose corrections are all zero:
+        // phases at least one increment (and the guard) from both edges.
+        const auto polyZone = [&](Phase edge, Phase& level) noexcept -> size_t {
+            const Phase margin = inc + kPolyGuard;
+            Phase limit;
+            if (ph >= margin && ph < edge - margin)            { limit = edge - margin; level = 1.0; }
+            else if (ph >= edge + margin && ph < 1.0 - margin) { limit = 1.0 - margin;  level = -1.0; }
+            else return 0;
+            return 1 + quietAdvances(ph, inc, limit, n - 1);
+        };
+
+        switch (waveform_)
+        {
+            case Waveform::Sine:
+                return 0;   // processBlock() renders the sine in renderSine()
+
+            case Waveform::Saw:
+                // Past the rising correction (phase < increment); the
+                // falling one begins where the advance would wrap.
+                if (!(inc < 1e-10) && ph < inc) return 0;
+                q = quietAdvances(ph, inc, 1.0, n);
+                detail::rampBlock(out, static_cast<int>(q), 2.0 * ph - 1.0, 2.0 * inc);
+                break;
+
+            case Waveform::Square:
+            {
+                Phase level = 0.0;
+                q = polyZone(fallingEdge(), level);
+                // Short runs at any pitch worth a block: written in place,
+                // with no kernel to call.
+                std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
+                break;
+            }
+
+            case Waveform::Triangle:
+            {
+                Phase level = 0.0;
+                q = polyZone(0.5, level);
+                if (q == 0) break;
+                TriangleRun tri(tri_);
+                triangleRun(tri, out, 0, static_cast<int>(q), inc, triNorm_, inc > kTriangleSingleInc,
+                            [level](int) noexcept { return level; });
+                tri_ = TriangleState(tri);
+                break;
+            }
+        }
+        phase_ = ph + static_cast<Phase>(q) * inc;
+        return q;
+    }
+
+public:
     /**
      * @brief Fills a buffer with generated samples.
      *
@@ -746,10 +1200,11 @@ public:
      * has held its pitch and width is written as the sum of its harmonics
      * where that costs less (see enterHarmonic()). The sine runs in a loop
      * of its own, its phase in a register. Hard sync is rendered sample by
-     * sample. PolyBLEP pitches whose stretches are a few samples long (above
-     * a sixteenth of the sample rate, an eighth for the saw), where the
-     * closed form saves nothing, go through vector kernels that take every
-     * branch of the per-sample formula by a selection.
+     * sample. A PolyBLEP block is written by stretches: those clear of every
+     * correction in closed form, the samples next to each edge by the
+     * per-sample formula, the edges found by integer sums on the phase grid;
+     * or, at high pitches, with every branch of that formula taken by a
+     * selection (see renderPolyRun()).
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -761,10 +1216,24 @@ public:
         const std::uint8_t path = blockPath_;
         if (path == kPathPoly)
         {
+            // Above the pitch where nearly every sample is next to a
+            // discontinuity, and a block with many of them (see polySpan_),
+            // by renderPoly(); the others by stretches found one at a time
+            // and the samples next to a discontinuity, here. The second test
+            // is laid out of the way of short blocks: their path costs one
+            // comparison more.
             if (phaseInc_ > polyLimit_)
             {
-                renderPlain(buffer, numSamples);
+                renderPoly(buffer, numSamples);
                 return;
+            }
+            if (numSamples >= kPolyShortBlock) [[unlikely]]
+            {
+                if (static_cast<Phase>(static_cast<std::int64_t>(numSamples)) * phaseInc_ > polySpan_)
+                {
+                    renderPoly(buffer, numSamples);
+                    return;
+                }
             }
             size_t i = 0;
             while (i < numSamples)
@@ -820,14 +1289,22 @@ public:
     [[nodiscard]] T getPulseWidth() const noexcept { return pulseWidth_; }
 
 private:
-    /// Shortest block the PolyBLEP vector kernels write: they cost some 17 ns
-    /// before their first sample, more than the per-sample loop's sixteen.
-    static constexpr size_t kPlainBlepRun = 32;
-    /// Largest increments whose PolyBLEP stretches processBlock() renders in
-    /// closed form: beyond them a stretch between corrections is too short
-    /// to gain from it.
+    /// Largest increments whose PolyBLEP stretches processBlock() finds one at
+    /// a time: beyond them a stretch between corrections is too short to
+    /// gain from it.
     static constexpr Phase kBlockSawInc = 1.0 / 8.0;
     static constexpr Phase kBlockPulseInc = 1.0 / 16.0;
+    /// A block of kPolyShortBlock samples or more that spans more cycles than
+    /// this many times polyLimit_ (polySpan_) goes by renderPoly():
+    /// kPolyShortEdges discontinuities on average, for the saw (one a cycle,
+    /// its limit an eighth) and the pulse (two, a sixteenth) alike.
+    static constexpr Phase kPolySpanPerLimit = kPolyShortEdges / kBlockSawInc;
+    static_assert(kPolyShortEdges / kBlockSawInc == (kPolyShortEdges / 2.0) / kBlockPulseInc,
+                  "one span for the saw and the pulse");
+    /// Shortest block the PolyBLEP vector kernels write (see polyWay()).
+    static constexpr size_t kPlainBlepRun = 16;
+    /// kPolyGuard in units of the phase grid, rounded up.
+    static constexpr std::uint64_t kPolyGuardUnits = 4503600;
 
     /** @brief The per-sample loop of processBlock(), out of line. */
     DSPARK_NOINLINE void renderSamples(T* out, size_t n) noexcept
@@ -931,14 +1408,14 @@ private:
 
     /// Increments above which the PolyBLEP triangle's integrator runs the
     /// one-sample recursion (TriangleStateOf::single()) rather than the one
-    /// taken two samples back. There most of a PolyBLEP stretch is corrected
-    /// samples, written one at a time, and two chains cost more per sample
-    /// than they save. Both paths choose by the increment alone, so
-    /// getNextSample() and processBlock() still agree bit for bit; a setter
-    /// that brings the increment from above it to below it aligns the state
-    /// (see crossTriangleSingle()). On the correction table, whose stretches
-    /// processBlock() writes across their discontinuities, two chains pay at
-    /// every pitch.
+    /// taken two samples back. There most samples are next to an edge, and
+    /// getNextSample() with two chains, storing four values a sample rather
+    /// than one, cost more (a fifth on Neoverse N2, a sixth above an eighth
+    /// of a cycle on Intel Ice Lake). Both paths choose by the increment
+    /// alone, so getNextSample() and processBlock() agree bit for bit; a
+    /// setter that brings the increment from above it to below it aligns the
+    /// state (see crossTriangleSingle()). On the correction table two chains
+    /// pay at every pitch.
     static constexpr double kTriangleSingleInc = 1.0 / 32.0;
 
     /** @brief Whether the triangle runs single() at the increment @p inc
@@ -990,9 +1467,6 @@ private:
         if (k < to) out[k] = static_cast<T>(tri.steady(inc, leak, decay, x(k))) * norm;
     }
 
-    /** @brief nextPlainSample() for processBlock(): out of line on MSVC. */
-    [[nodiscard]] DSPARK_OSC_OUTLINE T nextPlainEdge() noexcept { return nextPlainSample(); }
-
     /** @brief processBlock() for the sine: what @p n calls of getNextSample()
      *         return, the phase kept in a register from one to the next. */
     DSPARK_NOINLINE void renderSine(T* out, size_t n) noexcept
@@ -1027,37 +1501,14 @@ private:
         return static_cast<Phase>(static_cast<std::int64_t>(x * kGridUnits + 0.5)) * (1.0 / kGridUnits);
     }
 
-    /**
-     * @brief How many of the next samples (at most @p cap) advance without
-     *        reaching @p limit: the count of j >= 0 with
-     *        ph + (j + 1) * inc < limit.
-     *
-     * Exact: ph and inc lie on the phase grid, so every sum compared here is
-     * the phase the per-sample recursion reaches.
-     */
-    [[nodiscard]] static size_t quietAdvances(Phase ph, Phase inc, Phase limit, size_t cap) noexcept
-    {
-        if (cap == 0) return 0;
-        if (!(inc > 0.0)) return ph < limit ? cap : 0;
-        // The usual case of a short block: all of it fits.
-        if (ph + static_cast<Phase>(cap) * inc < limit) return cap;
-        if (!(ph + inc < limit)) return 0;
-        const Phase estimate = (limit - ph) / inc;
-        size_t k = estimate >= static_cast<Phase>(cap) ? cap : static_cast<size_t>(estimate);
-        if (k < 1) k = 1;
-        while (k > 1 && !(ph + static_cast<Phase>(k) * inc < limit)) --k;
-        while (k < cap && ph + static_cast<Phase>(k + 1) * inc < limit) ++k;
-        return k;
-    }
-
     /// The phase grid: units to the cycle, and one unit (see toGrid()).
     static constexpr Phase kGridUnits = 4503599627370496.0;   // 2^52
     static constexpr std::uint64_t kCycleUnits = std::uint64_t(1) << 52;
 
     /**
-     * @brief quietAdvances() on phases in units of the phase grid: how many
-     *        of the next samples (at most @p cap) advance without reaching
-     *        @p limit, the count of j >= 0 with u + (j + 1) * du < limit.
+     * @brief How many of the next samples (at most @p cap) advance without
+     *        reaching @p limit, on phases in units of the phase grid: the
+     *        count of j >= 0 with u + (j + 1) * du < limit.
      *
      * Integer sums, exact as the doubles are; @p perUnit is 1 / du (the
      * reciprocal of the increment the caller keeps), for the estimate that
@@ -1095,14 +1546,15 @@ private:
     static constexpr std::uint8_t kSamplePlain = 4;
     static constexpr std::uint8_t kSampleSpecial = 8;
 
-    /** @brief blockPath_, samplePath_ and polyLimit_ for the settings as
-     *         they are: after every change of the waveform, the correction
-     *         or special_. */
+    /** @brief blockPath_, samplePath_, polyLimit_ and polySpan_ for the
+     *         settings as they are: after every change of the waveform, the
+     *         correction or special_. */
     void refreshBlockPath() noexcept
     {
         if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
         else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
         polyLimit_ = (waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
+        polySpan_ = kPolySpanPerLimit * polyLimit_;
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
         const auto w = static_cast<std::uint8_t>(waveform_);
@@ -1645,74 +2097,6 @@ private:
     /// than any rounding of the phases they test, far below an increment.
     static constexpr Phase kPolyGuard = 1e-9;
 
-    /**
-     * @brief Writes the PolyBLEP samples ahead whose intervals hold no
-     *        correction, in closed form.
-     *
-     * Each of them is what getNextSample() returns for it, bit for bit, and
-     * the state is left as that many calls leave it. Stops before the first
-     * sample that needs the per-sample path; never called under hard sync.
-     *
-     * @return Samples written (0 when the next one is not such a sample).
-     */
-    [[nodiscard]] DSPARK_NOINLINE size_t renderQuiet(T* out, size_t n) noexcept
-    {
-        if (n == 0) return 0;
-        n = std::min(n, kQuietCap);
-        const Phase ph = phase_;
-        const Phase inc = phaseInc_;
-        size_t q = 0;
-
-        // The stretch of a PolyBLEP square whose corrections are all zero:
-        // phases at least one increment (and the guard) from both edges.
-        const auto polyZone = [&](Phase edge, Phase& level) noexcept -> size_t {
-            const Phase margin = inc + kPolyGuard;
-            Phase limit;
-            if (ph >= margin && ph < edge - margin)            { limit = edge - margin; level = 1.0; }
-            else if (ph >= edge + margin && ph < 1.0 - margin) { limit = 1.0 - margin;  level = -1.0; }
-            else return 0;
-            return 1 + quietAdvances(ph, inc, limit, n - 1);
-        };
-
-        switch (waveform_)
-        {
-            case Waveform::Sine:
-                return 0;   // processBlock() renders the sine in renderSine()
-
-            case Waveform::Saw:
-                // Past the rising correction (phase < increment); the
-                // falling one begins where the advance would wrap.
-                if (!(inc < 1e-10) && ph < inc) return 0;
-                q = quietAdvances(ph, inc, 1.0, n);
-                detail::rampBlock(out, static_cast<int>(q), 2.0 * ph - 1.0, 2.0 * inc);
-                break;
-
-            case Waveform::Square:
-            {
-                Phase level = 0.0;
-                q = polyZone(fallingEdge(), level);
-                // Short runs at any pitch worth a block: written in place,
-                // with no kernel to call.
-                std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
-                break;
-            }
-
-            case Waveform::Triangle:
-            {
-                Phase level = 0.0;
-                q = polyZone(0.5, level);
-                if (q == 0) break;
-                TriangleRun tri(tri_);
-                triangleRun(tri, out, 0, static_cast<int>(q), inc, triNorm_, inc > kTriangleSingleInc,
-                            [level](int) noexcept { return level; });
-                tri_ = TriangleState(tri);
-                break;
-            }
-        }
-        phase_ = ph + static_cast<Phase>(q) * inc;
-        return q;
-    }
-
     /** @brief Raw (pre-BLEP) slave waveform value at a given phase. */
     [[nodiscard]] T rawSlaveValue(Phase ph) const noexcept
     {
@@ -1865,7 +2249,7 @@ private:
             // the band-limited jumps and the slope stay time-aligned (see
             // MinBlepTable::dcDelay): without this the saw carries a DC offset
             // of 2 * dcDelay * f0 / fs. The term is kept ready (sawDelay_),
-            // one value for this path and for renderQuiet().
+            // one value for this path and for processBlock().
             const T out = (static_cast<T>(2.0 * old - 1.0) + pending) - sawDelay_;
             if (next >= 1.0) [[unlikely]] crossEdges(old);
             return out;
@@ -2873,6 +3257,7 @@ private:
         return 0.0;
     }
 
+
     /** @brief Centralized method to update phase increment and normalization. */
     void updatePhaseInc() noexcept
     {
@@ -3030,11 +3415,12 @@ private:
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
+    Phase    polySpan_   = kPolySpanPerLimit * kBlockPulseInc;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop (in the padding before tri_).
     TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
 
     // Set up by prepare() and the setters.
     double   sampleRate_ = 48000.0;
-    Phase    polyLimit_  = kBlockPulseInc;  ///< The highest increment PolyBLEP blocks are worth at.
+    Phase    polyLimit_  = kBlockPulseInc;  ///< The highest increment processBlock()'s own PolyBLEP loop takes.
     double   invSampleRate_ = 1.0 / 48000.0;
     T        nyquist_    = T(24000);
     T        frequency_  = T(440);
@@ -3107,3 +3493,4 @@ private:
 #undef DSPARK_OSC_OUTLINE
 #undef DSPARK_OSC_MSVC_INLINE
 #undef DSPARK_OSC_ROUNDED
+#undef DSPARK_OSC_X86_KERNELS

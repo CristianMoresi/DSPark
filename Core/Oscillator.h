@@ -675,12 +675,12 @@ public:
      *        registers.
      */
     template <Waveform W>
-    DSPARK_NOINLINE void renderPlainRun(T* out, size_t n) noexcept
+    DSPARK_OSC_INLINE void renderPlainRun(T* out, size_t n) noexcept
     {
         const Phase inc = phaseInc_;
         if constexpr (W != Waveform::Triangle)
         {
-            if (detail::plainBlepWide())
+            if (n >= kPlainBlepRun && detail::plainBlepWide())
             {
                 // Four samples at a time on the vector kernels. (The
                 // triangle's integrator runs one sample after another
@@ -817,6 +817,9 @@ public:
     [[nodiscard]] T getPulseWidth() const noexcept { return pulseWidth_; }
 
 private:
+    /// Shortest block the PolyBLEP vector kernels write: they cost some 17 ns
+    /// before their first sample, more than the per-sample loop's sixteen.
+    static constexpr size_t kPlainBlepRun = 32;
     /// Largest increments whose PolyBLEP stretches processBlock() renders in
     /// closed form: beyond them a stretch between corrections is too short
     /// to gain from it.
@@ -2079,14 +2082,16 @@ private:
         // Saw, pulse, square of half width, triangle: four samples to a
         // register (the sum is taken in double precision); two with a fused
         // multiply-add (NEON) and without (SSE2); no vector registers at all.
-        // Apple's cores: there getNextSample() costs some 5 ns a sample on
-        // any way (the phase's chain through memory), and a group of the
-        // sum, worked out at once every 64 samples, adds to it instead of
-        // running beside it: from nine terms a note as the sum took up to 38
-        // % more one sample at a time than on the table, however much less
-        // in blocks. The limits there are those where both cost less.
+        // One sample at a time a group of the sum, worked out at once every
+        // 64 samples, adds to getNextSample()'s own cost instead of running
+        // beside it, and that cost is high on NEON (some 5 ns a sample on
+        // Apple's cores, the phase's chain through memory): there the limits
+        // are those where the sum costs less one sample at a time too (on
+        // Apple's cores from nine terms a note as the sum took up to 38 %
+        // more one sample at a time than on the table, however much less in
+        // blocks; on Neoverse N2 from 15).
         static constexpr int kLimits[5][4] = {
-            { 15, 21, 18, 21 }, { 12, 18, 12, 15 }, { 9, 14, 7, 7 }, { 9, 14, 9, 14 }, { 6, 8, 6, 7 }
+            { 15, 21, 18, 21 }, { 11, 14, 12, 14 }, { 9, 14, 7, 7 }, { 9, 14, 9, 14 }, { 6, 8, 6, 7 }
         };
 #if defined(DSPARK_SIMD_NEON) && defined(__APPLE__)
         constexpr int kNarrow = 2;

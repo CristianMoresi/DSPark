@@ -2544,7 +2544,7 @@ DSPARK_TEST(Oscillator_steady_waveform_as_harmonics_continues_the_table)
     // From 533 Hz at 48 kHz up: the triangle and the square of half width
     // are sums of their odd harmonics from lower pitches than the others.
     // Between them every count of terms the kernels in use sum a waveform
-    // from (1 to 21 with four doubles to a register, 18 on NEON, 14 on
+    // from (1 to 21 with four doubles to a register, 14 on NEON and on
     // SSE2), so every size of the kernel's passes and the passes after a
     // full one.
     static constexpr Pitch kPitches[] = { { 1, 90 }, { 1, 60 }, { 1, 40 }, { 1, 38 }, { 1, 36 }, { 1, 34 },

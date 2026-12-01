@@ -6,6 +6,41 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator`: a steady note written as the sum of its harmonics runs its
+  passes with the harmonics there are, not in whole passes of seven; six
+  to a pass with MSVC on x86, where seven no longer fitted its registers;
+  and on NEON each step of a harmonic's recurrence is one fused
+  instruction, its values kept with alternating signs. Every value is the
+  same as before. The term counts up to which a note is summed rather than
+  kept on the correction table are measured per kernel set, term count by
+  term count, in blocks and one sample at a time (saw, pulse, square of
+  half width, triangle): 15, 21, 18, 21 with AVX2 (MSVC included); 11, 14,
+  12, 14 on NEON; 9, 14, 7, 7 on Apple's cores; 9, 14, 9, 14 with SSE2. At
+  48 kHz in blocks of 512, ns per sample before and after: saw at 7040 Hz
+  0.56 -> 0.37 on x64 (GCC), 2.23 -> 0.96 on Neoverse N2, 1.19 -> 0.64 on
+  Apple M1, 0.86 -> 0.37 with MSVC; saw at 2637 Hz 3.84 -> 2.17 on N2 and
+  3.18 -> 1.28 on M1; triangle at 1244 Hz 5.74 -> 2.31 on N2 and 1.24 ->
+  0.71 with MSVC.
+- `Oscillator::processBlock()` on the correction table: a block in which
+  no discontinuity falls is written with one kernel call by a short way of
+  its own (the general way cost some 11 ns before its first sample), tried
+  where a block more likely than not holds none. Blocks of 16, saw at 55 Hz:
+  0.69 -> 0.59 ns per sample on x64, 0.84 -> 0.55 on M1, 0.65 -> 0.52 with
+  MSVC. The triangle's integrator runs two samples a turn in blocks, which
+  keeps its chains in place (triangle at 220 Hz on N2, blocks of 512: 3.23
+  -> 2.25).
+- `Oscillator`, PolyBLEP above a sixteenth of the sample rate (an eighth for
+  the saw): processBlock() went through getNextSample() sample by sample;
+  now a loop per waveform with its state in registers, and with four
+  doubles to a register (AVX2) the saw and the pulse in blocks of 32 or
+  more on vector kernels that take each branch of the correction by a
+  selection, one division a sample. Every sample is the same as before,
+  except where x86 code is built with fused multiply-add enabled: there the
+  square in a correction is rounded on its own, as the vector kernels round
+  it. Blocks of 512, ns per sample: saw at 7040 Hz 3.45 -> 0.83 on x64,
+  3.10 -> 0.72 with MSVC, 2.81 -> 1.80 on N2, 5.75 -> 1.99 on M1; square at
+  3520 Hz 3.46 -> 1.49 on x64, 3.10 -> 1.13 with MSVC; triangle at 3520 Hz
+  4.13 -> 2.27 on x64, 6.07 -> 3.16 on M1.
 - `Oscillator`: the triangle's leaky integrator, y[n] = a[n] y[n-1] +
   inc[n] x[n], is taken from the value two samples back,
   y[n] = (a[n] a[n-1]) y[n-2] + (a[n] inc[n-1] x[n-1] + inc[n] x[n]): two

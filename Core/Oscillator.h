@@ -2361,6 +2361,20 @@ private:
             renderMinBlepBlock(out, n);
             return;
         }
+        // The commonest call in short blocks, what is left of the group in
+        // hand: copied, and the phase moved on in units of the grid (kept
+        // from the call before, as the table's blocks keep it).
+        if (n <= static_cast<size_t>(kHarmonicGroup - harmPos_)) [[likely]]
+        {
+            detail::copyBlep(out, harm_->buf.data() + harmPos_, static_cast<int>(n));
+            harmPos_ += static_cast<int>(n);
+            const std::uint64_t from = (phase_ == blockPhase_) ? blockUnits_ : unitsOf(phase_);
+            const std::uint64_t to = (from + static_cast<std::uint64_t>(n) * unitsOf(phaseInc_)) & (kCycleUnits - 1);
+            blockUnits_ = to;
+            blockPhase_ = phaseOf(to);
+            phase_ = blockPhase_;
+            return;
+        }
         // The phase of the sample i of this call, exact on the phase grid:
         // the same value getNextSample() has there.
         const std::uint64_t u0 = unitsOf(phase_), du = unitsOf(phaseInc_);

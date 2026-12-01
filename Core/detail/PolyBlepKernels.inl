@@ -49,9 +49,14 @@ inline Vec<double, kVecWidth<double>>::V plainBlepOf(Vec<double, kVecWidth<doubl
  * waveform is then Oscillator's per-sample formula on every lane (see
  * plainBlepOf()), and each sample is what getNextSample() returns, bit for
  * bit.
+ *
+ * Each register's samples go to `take(i, values, m)`: the m (at most a
+ * register's) samples from the i-th on, as doubles. The caller stores them,
+ * or runs the triangle's integrator over them, register by register: the
+ * integrator's chain then runs beside the next register's waveform.
  */
-template <int Kind, typename Out>
-inline void plainBlepKernel(Out* out, int n, double ph, double inc, double width, double dc) noexcept
+template <int Kind, typename Take>
+inline void plainBlepKernel(int n, double ph, double inc, double width, double dc, Take& take) noexcept
 {
     using L = Vec<double, kVecWidth<double>>;
     using V = L::V;
@@ -91,9 +96,7 @@ inline void plainBlepKernel(Out* out, int n, double ph, double inc, double width
             else value = raw;
         }
         L::store(lane, value);
-        const int m = (n - i < kWidth) ? n - i : kWidth;
-        for (int k = 0; k < m; ++k)
-            out[i + k] = static_cast<Out>(lane[k]);
+        take(i, lane, (n - i < kWidth) ? n - i : kWidth);
         p = L::add(p, step);
         p = L::select(L::lt(p, one), p, L::sub(p, one));
     }

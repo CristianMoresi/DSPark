@@ -206,34 +206,43 @@ inline void harmonicGroup(T* out, double* state, const double* turns, double* sl
     simd::harmonicGroupKernel(out, state, turns, slowState, slowFactors, still, fastSlots, slowPass);
 }
 
-/// Whether there are vector kernels for the PolyBLEP waveforms (see
-/// detail/PolyBlepKernels.inl): with two doubles or more to a register.
+/// Whether the PolyBLEP vector kernels are worth their cost on the kernel
+/// set in use: with four doubles to a register. They work out both branches
+/// of the per-sample formula on every lane; with two to a register (SSE2,
+/// NEON) that cost more than the per-sample formula's branches (NEON, high
+/// PolyBLEP notes: 1.4 to 1.9 times the per-sample loop's time).
+[[nodiscard]] inline bool plainBlepWide() noexcept
+{
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
-inline constexpr bool kPlainBlepKernels = true;
+  #if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::isRuntimeDispatchActive()) return true;
+  #endif
+    return simd::kVecWidth<double> >= 4;
 #else
-inline constexpr bool kPlainBlepKernels = false;
+    return false;
 #endif
+}
 
-/// simd::plainBlepKernel() on the kernel set in use.
-template <int Kind, typename Out>
-inline void plainBlepRun(Out* out, int n, double ph, double inc, double width, double dc) noexcept
+/// simd::plainBlepKernel() on the kernel set in use (see plainBlepWide()).
+template <int Kind, typename Take>
+inline void plainBlepRun(int n, double ph, double inc, double width, double dc, Take& take) noexcept
 {
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
   #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::isRuntimeDispatchActive())
     {
-        simd::avx2::plainBlepKernel<Kind>(out, n, ph, inc, width, dc);
+        simd::avx2::plainBlepKernel<Kind>(n, ph, inc, width, dc, take);
         return;
     }
   #endif
-    simd::plainBlepKernel<Kind>(out, n, ph, inc, width, dc);
+    simd::plainBlepKernel<Kind>(n, ph, inc, width, dc, take);
 #else
-    (void) out;
     (void) n;
     (void) ph;
     (void) inc;
     (void) width;
     (void) dc;
+    (void) take;
 #endif
 }
 
@@ -639,59 +648,60 @@ public:
     /**
      * @brief processBlock() for the PolyBLEP waveform W at pitches whose
      *        corrections leave no stretch worth a closed form: what @p n
-     *        calls of getNextSample() return, several samples at a time on
+     *        calls of getNextSample() return: four samples at a time on
      *        the vector kernels (detail/PolyBlepKernels.inl), every branch
-     *        of the per-sample formula taken by a selection; the triangle's
-     *        integrator then runs over the drive with its state in
-     *        registers.
+     *        of the per-sample formula taken by a selection, the triangle's
+     *        integrator running register by register; with fewer lanes, the
+     *        per-sample formula with the state in registers.
      */
     template <Waveform W>
     DSPARK_NOINLINE void renderPlainRun(T* out, size_t n) noexcept
     {
-        if constexpr (detail::kPlainBlepKernels)
+        const Phase inc = phaseInc_;
+        if (detail::plainBlepWide() && inc > kTriangleSingleInc)
         {
-            // Several samples at a time on the vector kernels; the triangle's
-            // drive in pieces, then its integrator.
-            const Phase inc = phaseInc_;
+            // Four samples at a time on the vector kernels, each register's
+            // stored, or run through the triangle's integrator (one chain
+            // above kTriangleSingleInc, as getNextSample() runs it there).
             const std::uint64_t from = unitsOf(phase_), du = unitsOf(inc);
             // The phase i samples on, exact (the sums wrap with the mask).
             const auto phaseAt = [from, du](size_t i) noexcept {
                 return phaseOf((from + static_cast<std::uint64_t>(i) * du) & (kCycleUnits - 1));
             };
-            if constexpr (W == Waveform::Saw || W == Waveform::Square)
+            [[maybe_unused]] TriangleRun tri(tri_);
+            [[maybe_unused]] const T norm = triNorm_;
+            [[maybe_unused]] const double leak = 1.0 - inc;
+            for (size_t i = 0; i < n; i += kQuietCap)
             {
-                for (size_t i = 0; i < n; i += kQuietCap)
+                const size_t m = std::min(kQuietCap, n - i);
+                T* const to = out + i;
+                if constexpr (W == Waveform::Triangle)
                 {
-                    const size_t m = std::min(kQuietCap, n - i);
-                    detail::plainBlepRun<W == Waveform::Saw ? 0 : 1>(out + i, static_cast<int>(m), phaseAt(i), inc,
+                    auto take = [to, &tri, inc, leak, norm](int at, const double* x, int count) noexcept {
+                        for (int k = 0; k < count; ++k)
+                            to[at + k] = static_cast<T>(tri.single(inc, leak, x[k])) * norm;
+                    };
+                    detail::plainBlepRun<2>(static_cast<int>(m), phaseAt(i), inc, 0.5, 0.0, take);
+                }
+                else
+                {
+                    auto take = [to](int at, const double* x, int count) noexcept {
+                        for (int k = 0; k < count; ++k)
+                            to[at + k] = static_cast<T>(x[k]);
+                    };
+                    detail::plainBlepRun<W == Waveform::Saw ? 0 : 1>(static_cast<int>(m), phaseAt(i), inc,
                                                                     static_cast<double>(pulseWidth_),
-                                                                    static_cast<double>(pulseDc_));
+                                                                    static_cast<double>(pulseDc_), take);
                 }
             }
-            else
-            {
-                constexpr size_t kPiece = 64;
-                double drive[kPiece];
-                TriangleRun tri(tri_);
-                const T norm = triNorm_;
-                const bool single = inc > kTriangleSingleInc;
-                for (size_t i = 0; i < n; i += kPiece)
-                {
-                    const size_t m = std::min(kPiece, n - i);
-                    detail::plainBlepRun<2>(drive, static_cast<int>(m), phaseAt(i), inc, 0.5, 0.0);
-                    triangleRun(tri, out + i, 0, static_cast<int>(m), inc, norm, single,
-                                [&drive](int k) noexcept { return drive[k]; });
-                }
-                tri_ = TriangleState(tri);
-            }
+            if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
             phase_ = phaseAt(n);
         }
         else
         {
-            // No vector registers: getNextSample()'s formula sample by
-            // sample, two a turn (see triangleRun()).
+            // Two doubles to a register or none: getNextSample()'s formula
+            // sample by sample, two a turn (see triangleRun()).
             Phase ph = phase_;
-            const Phase inc = phaseInc_;
             const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
             TriangleRun tri(tri_);
             const auto one = [&](size_t i) noexcept {
@@ -774,7 +784,7 @@ public:
         }
         if (path == kPathTable)
         {
-            if (!quietTableBlock(buffer, numSamples)) renderMinBlepBlock(buffer, numSamples);
+            renderTableBlock(buffer, numSamples);
             return;
         }
         if (harmonic_) renderHarmonic(buffer, numSamples);
@@ -1146,9 +1156,11 @@ private:
      *
      * What renderMinBlepBlock() does for such a block, without its frame:
      * a call of that function cost some 11 ns before its first sample (8 to
-     * 15 on the processors measured), most of a short block's time. In line,
-     * and tried only where a block is more likely than not to hold no
-     * discontinuity (quietReach_): at higher pitches the test that fails
+     * 15 on the processors measured), most of a short block's time. In line
+     * in renderTableBlock(), a call of its own (in processBlock() it made
+     * every other way's block dearer: PolyBLEP blocks of 16 at low pitches 9
+     * to 20 %), and tried only where a block is more likely than not to hold
+     * no discontinuity (quietReach_): at higher pitches the test that fails
      * cost blocks with one 4 to 6 %.
      */
     DSPARK_OSC_INLINE bool quietTableBlock(T* out, size_t n) noexcept
@@ -1179,6 +1191,14 @@ private:
         blockPhase_ = phaseOf(end);
         phase_ = blockPhase_;
         return true;
+    }
+
+    /** @brief processBlock() on the table: the short way for a block with
+     *         no discontinuity in it (quietTableBlock()), renderMinBlepBlock()
+     *         for any other. */
+    DSPARK_NOINLINE void renderTableBlock(T* out, size_t n) noexcept
+    {
+        if (!quietTableBlock(out, n)) renderMinBlepBlock(out, n);
     }
 
     void renderMinBlepBlock(T* out, size_t n) noexcept
@@ -2500,12 +2520,12 @@ private:
     [[nodiscard]] T nextSpecialSample() noexcept { return harmonic_ ? nextHarmonicSample() : nextSyncSample(); }
 
     /** @brief getNextSample() as a sum of harmonics: the next sample of the
-     *         group in hand, in line; the next group (and an oscillator
-     *         copied without the sum's state) out of line. What
-     *         nextHarmonicSample() returns, which went through two calls a
-     *         sample and cost more than the table's sample at the pitches
-     *         where the sum takes over. */
-    [[nodiscard]] DSPARK_OSC_INLINE T harmonicSample() noexcept
+     *         group in hand, one call from getNextSample() (in line it made
+     *         every other way's sample dearer); the next group, and an
+     *         oscillator copied without the sum's state, through
+     *         nextHarmonicSample(). What nextHarmonicSample() returns, which
+     *         went through two calls a sample. */
+    [[nodiscard]] DSPARK_NOINLINE T harmonicSample() noexcept
     {
         if (harmPos_ >= kHarmonicGroup || !harm_) [[unlikely]] return nextHarmonicSample();
         const T out = harm_->buf[static_cast<size_t>(harmPos_++)];

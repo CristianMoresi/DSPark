@@ -2052,7 +2052,7 @@ private:
         }
         harmCount_ = count;
         harmOdd_ = odd;
-        harmFastSlots_ = (fastCount + kHarmonicPass - 1) / kHarmonicPass * kHarmonicPass;
+        harmFastSlots_ = fastCount;
         harmSlowPass_ = (slowPlus + slowMinus) != 0;
         // The first group seeds the harmonics from the phase.
         harmGroups_ = kHarmonicReseed;
@@ -2778,7 +2778,7 @@ private:
     Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.
     T        steadyWidth_ = T(-1);
     T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.
-    int      harmFastSlots_ = 0;     ///< Slots of the plain recurrence in use (whole passes).
+    int      harmFastSlots_ = 0;     ///< Harmonics of the plain recurrence (its slots in use).
     bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
     int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
     detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.

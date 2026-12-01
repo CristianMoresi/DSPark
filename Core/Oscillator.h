@@ -133,6 +133,7 @@
 namespace dspark {
 namespace simd {
 #include "detail/HarmonicKernels.inl"
+#include "detail/PolyBlepKernels.inl"
 } // namespace simd
 } // namespace dspark
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
@@ -141,6 +142,7 @@ namespace dspark {
 namespace simd {
 namespace avx2 {
 #include "detail/HarmonicKernels.inl"
+#include "detail/PolyBlepKernels.inl"
 } // namespace avx2
 } // namespace simd
 } // namespace dspark
@@ -202,6 +204,37 @@ inline void harmonicGroup(T* out, double* state, const double* turns, double* sl
     }
 #endif
     simd::harmonicGroupKernel(out, state, turns, slowState, slowFactors, still, fastSlots, slowPass);
+}
+
+/// Whether there are vector kernels for the PolyBLEP waveforms (see
+/// detail/PolyBlepKernels.inl): with two doubles or more to a register.
+#if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
+inline constexpr bool kPlainBlepKernels = true;
+#else
+inline constexpr bool kPlainBlepKernels = false;
+#endif
+
+/// simd::plainBlepKernel() on the kernel set in use.
+template <int Kind, typename Out>
+inline void plainBlepRun(Out* out, int n, double ph, double inc, double width, double dc) noexcept
+{
+#if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
+  #if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::isRuntimeDispatchActive())
+    {
+        simd::avx2::plainBlepKernel<Kind>(out, n, ph, inc, width, dc);
+        return;
+    }
+  #endif
+    simd::plainBlepKernel<Kind>(out, n, ph, inc, width, dc);
+#else
+    (void) out;
+    (void) n;
+    (void) ph;
+    (void) inc;
+    (void) width;
+    (void) dc;
+#endif
 }
 
 } // namespace detail
@@ -605,34 +638,78 @@ public:
     /**
      * @brief processBlock() for the PolyBLEP waveform W at pitches whose
      *        corrections leave no stretch worth a closed form: what @p n
-     *        calls of getNextSample() return, the phase, the settings and
-     *        the triangle's integrator held in registers from one sample to
-     *        the next, and no choice of path at each.
+     *        calls of getNextSample() return, several samples at a time on
+     *        the vector kernels (detail/PolyBlepKernels.inl), every branch
+     *        of the per-sample formula taken by a selection; the triangle's
+     *        integrator then runs over the drive with its state in
+     *        registers.
      */
     template <Waveform W>
     DSPARK_NOINLINE void renderPlainRun(T* out, size_t n) noexcept
     {
-        Phase ph = phase_;
-        const Phase inc = phaseInc_;
-        const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
-        TriangleRun tri(tri_);
-        const auto one = [&](size_t i) noexcept {
-            const Phase now = ph;
-            Phase next = ph + inc;
-            if (next >= 1.0) [[unlikely]] next -= 1.0;
-            ph = next;
-            out[i] = plainValue<W>(now, inc, width, dc, norm, tri);
-        };
-        // Two samples a turn (see triangleRun()).
-        size_t i = 0;
-        for (; i + 1 < n; i += 2)
+        if constexpr (detail::kPlainBlepKernels)
         {
-            one(i);
-            one(i + 1);
+            // Several samples at a time on the vector kernels; the triangle's
+            // drive in pieces, then its integrator.
+            const Phase inc = phaseInc_;
+            const std::uint64_t from = unitsOf(phase_), du = unitsOf(inc);
+            // The phase i samples on, exact (the sums wrap with the mask).
+            const auto phaseAt = [from, du](size_t i) noexcept {
+                return phaseOf((from + static_cast<std::uint64_t>(i) * du) & (kCycleUnits - 1));
+            };
+            if constexpr (W == Waveform::Saw || W == Waveform::Square)
+            {
+                for (size_t i = 0; i < n; i += kQuietCap)
+                {
+                    const size_t m = std::min(kQuietCap, n - i);
+                    detail::plainBlepRun<W == Waveform::Saw ? 0 : 1>(out + i, static_cast<int>(m), phaseAt(i), inc,
+                                                                    static_cast<double>(pulseWidth_),
+                                                                    static_cast<double>(pulseDc_));
+                }
+            }
+            else
+            {
+                constexpr size_t kPiece = 64;
+                double drive[kPiece];
+                TriangleRun tri(tri_);
+                const T norm = triNorm_;
+                const bool single = inc > kTriangleSingleInc;
+                for (size_t i = 0; i < n; i += kPiece)
+                {
+                    const size_t m = std::min(kPiece, n - i);
+                    detail::plainBlepRun<2>(drive, static_cast<int>(m), phaseAt(i), inc, 0.5, 0.0);
+                    triangleRun(tri, out + i, 0, static_cast<int>(m), inc, norm, single,
+                                [&drive](int k) noexcept { return drive[k]; });
+                }
+                tri_ = TriangleState(tri);
+            }
+            phase_ = phaseAt(n);
         }
-        if (i < n) one(i);
-        phase_ = ph;
-        if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+        else
+        {
+            // No vector registers: getNextSample()'s formula sample by
+            // sample, two a turn (see triangleRun()).
+            Phase ph = phase_;
+            const Phase inc = phaseInc_;
+            const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
+            TriangleRun tri(tri_);
+            const auto one = [&](size_t i) noexcept {
+                const Phase now = ph;
+                Phase next = ph + inc;
+                if (next >= 1.0) [[unlikely]] next -= 1.0;
+                ph = next;
+                out[i] = plainValue<W>(now, inc, width, dc, norm, tri);
+            };
+            size_t i = 0;
+            for (; i + 1 < n; i += 2)
+            {
+                one(i);
+                one(i + 1);
+            }
+            if (i < n) one(i);
+            phase_ = ph;
+            if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+        }
     }
 
     /** @brief renderPlainRun() for the waveform as set (the PolyBLEP ones). */
@@ -661,9 +738,10 @@ public:
      * has held its pitch and width is written as the sum of its harmonics
      * where that costs less (see enterHarmonic()). The sine runs in a loop
      * of its own, its phase in a register. Hard sync is rendered sample by
-     * sample, and so are PolyBLEP pitches whose stretches are a few samples
-     * long (above a sixteenth of the sample rate, an eighth for the saw):
-     * there the closed form saves nothing.
+     * sample. PolyBLEP pitches whose stretches are a few samples long (above
+     * a sixteenth of the sample rate, an eighth for the saw), where the
+     * closed form saves nothing, go through vector kernels that take every
+     * branch of the per-sample formula by a selection.
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -2720,15 +2798,23 @@ private:
     {
         if (inc < 1e-10) [[unlikely]] return 0.0;
 
+        // The position over the increment as a product by its reciprocal,
+        // and each product rounded on its own: the vector kernels of
+        // processBlock() (detail/PolyBlepKernels.inl) take the same steps,
+        // with no division in their loop.
         if (phase < inc) [[unlikely]]
         {
-            Phase t = phase / inc;
-            return t + t - t * t - 1.0;
+            const Phase t = phase * (1.0 / inc);
+            Phase square = t * t;
+            DSPARK_OSC_ROUNDED(square);
+            return t + t - square - 1.0;
         }
         else if (phase > 1.0 - inc) [[unlikely]]
         {
-            Phase t = (phase - 1.0) / inc;
-            return t * t + t + t + 1.0;
+            const Phase t = (phase - 1.0) * (1.0 / inc);
+            Phase square = t * t;
+            DSPARK_OSC_ROUNDED(square);
+            return square + t + t + 1.0;
         }
         return 0.0;
     }

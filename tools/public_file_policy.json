@@ -525,6 +525,10 @@
     },
     {
       "kind": "first_party_ascii_text",
+      "path": "Core/detail/PolyBlepKernels.inl"
+    },
+    {
+      "kind": "first_party_ascii_text",
       "path": "Core/detail/StereoColor.h"
     },
     {

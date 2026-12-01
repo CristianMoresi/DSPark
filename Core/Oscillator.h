@@ -326,6 +326,7 @@ public:
             updateTriNorm();
             tri_.align(syncOn_ ? slaveInc_ : phaseInc_);
         }
+        refreshEdgeUnits();
         // The pending minBLEP tails belong to the previous waveform's edges.
         if (!syncOn_) primeMinBlep();
         markPrimed();
@@ -417,6 +418,7 @@ public:
         pulseWidth_ = w;
         pulseDc_ = T(2) * w - T(1);
         if (waveform_ != Waveform::Square) return;
+        refreshEdgeUnits();
 
         // The falling edge moved across the current phase: the naive value
         // flips at this very sample. Queue that flip as a minBLEP edge whose
@@ -690,7 +692,7 @@ public:
         }
         if (path == kPathTable)
         {
-            renderMinBlepBlock(buffer, numSamples);
+            if (!quietTableBlock(buffer, numSamples)) renderMinBlepBlock(buffer, numSamples);
             return;
         }
         if (harmonic_) renderHarmonic(buffer, numSamples);
@@ -1049,12 +1051,52 @@ private:
      * units from one block to the next too (blockUnits_), so that a run of
      * short blocks does not chain two conversions per block.
      */
+    /**
+     * @brief processBlock() on the table for a block whose samples all end
+     *        before the next discontinuity, the commonest block at every
+     *        pitch: written with one call of a kernel, the ramp, the level or
+     *        the integrator in closed form, over the pending corrections
+     *        when there are some. False, with nothing written, for any other
+     *        block (renderMinBlepBlock() takes it).
+     *
+     * What renderMinBlepBlock() does for such a block, without its frame:
+     * a call of that function cost some 11 ns before its first sample (8 to
+     * 15 on the processors measured), most of a short block's time.
+     */
+    DSPARK_NOINLINE bool quietTableBlock(T* out, size_t n) noexcept
+    {
+        // The phase as the last block left it, the increment the lanes were
+        // made for, and a block short enough for its sums.
+        if (phase_ != blockPhase_ || perCycleInc_ != phaseInc_ || n > kQuietCap) [[unlikely]]
+            return false;
+        const std::uint64_t u = blockUnits_, du = laneSteps_[1];
+        const std::uint64_t end = u + static_cast<std::uint64_t>(n) * du;
+        const bool high = u < edgeUnits_;
+        if (!(end < (high ? edgeUnits_ : kCycleUnits))) return false;
+        if (corrEnd_ == 0)
+        {
+            writeSettled(out, n, phase_, phaseInc_);
+        }
+        else
+        {
+            const int head = corrHead_;
+            const int m = static_cast<int>(n);
+            if (head + m > std::min(corrEnd_, kCorrHeadEnd)) return false;
+            writeOverStore(out, corrBase() + head, m, u, du, high, 0);
+            advanceCorrections(m);
+        }
+        blockUnits_ = end;
+        blockPhase_ = phaseOf(end);
+        phase_ = blockPhase_;
+        return true;
+    }
+
     void renderMinBlepBlock(T* out, size_t n) noexcept
     {
         constexpr int kGroup = detail::kBlepGroup<T>;
         const Phase inc = phaseInc_;
         const std::uint64_t du = unitsOf(inc);
-        const std::uint64_t edgeUnits = (waveform_ != Waveform::Saw) ? fallingEdgeUnits() : kCycleUnits;
+        const std::uint64_t edgeUnits = edgeUnits_;
         std::uint64_t u = blockUnits_;
         if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
         // Whether this block has written to the store: what it then reads
@@ -1419,6 +1461,14 @@ private:
         phase_ = phaseOf(phaseUnits);
         enterHarmonic();
         renderHarmonic(out, n);
+    }
+
+    /** @brief edgeUnits_ for the waveform and the width as set: where a
+     *         block on the table meets its next discontinuity from the start
+     *         of the cycle. */
+    void refreshEdgeUnits() noexcept
+    {
+        edgeUnits_ = (waveform_ != Waveform::Saw) ? fallingEdgeUnits() : kCycleUnits;
     }
 
     /** @brief The falling edge in units of the phase grid, rounded up: a
@@ -2852,6 +2902,7 @@ private:
     Phase    perCycle_   = 0.0;      ///< 1 / increment (see samplesPerCycle()).
     std::uint64_t blockUnits_ = 0;   ///< The phase in grid units as the last block left it.
     Phase    blockPhase_ = 0.0;      ///< The phase blockUnits_ stands for (its key).
+    std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
 
     // A steady waveform as the sum of its harmonics (see enterHarmonic()).

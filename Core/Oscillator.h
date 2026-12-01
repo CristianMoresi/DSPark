@@ -2079,14 +2079,24 @@ private:
         // Saw, pulse, square of half width, triangle: four samples to a
         // register (the sum is taken in double precision); two with a fused
         // multiply-add (NEON) and without (SSE2); no vector registers at all.
-        static constexpr int kLimits[4][4] = { { 15, 21, 18, 21 }, { 12, 18, 12, 15 }, { 9, 14, 9, 14 }, { 6, 8, 6, 7 } };
-#if defined(DSPARK_SIMD_NEON)
+        // Apple's cores: there getNextSample() costs some 5 ns a sample on
+        // any way (the phase's chain through memory), and a group of the
+        // sum, worked out at once every 64 samples, adds to it instead of
+        // running beside it: from nine terms a note as the sum took up to 38
+        // % more one sample at a time than on the table, however much less
+        // in blocks. The limits there are those where both cost less.
+        static constexpr int kLimits[5][4] = {
+            { 15, 21, 18, 21 }, { 12, 18, 12, 15 }, { 9, 14, 7, 7 }, { 9, 14, 9, 14 }, { 6, 8, 6, 7 }
+        };
+#if defined(DSPARK_SIMD_NEON) && defined(__APPLE__)
+        constexpr int kNarrow = 2;
+#elif defined(DSPARK_SIMD_NEON)
         constexpr int kNarrow = 1;
 #else
-        constexpr int kNarrow = 2;
+        constexpr int kNarrow = 3;
 #endif
         const int lanes = harmonicLanes();
-        const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? kNarrow : 3];
+        const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? kNarrow : 4];
         switch (waveform_)
         {
             case Waveform::Saw:      return limits[0];

@@ -543,6 +543,7 @@ public:
             case kSamplePlain + 1: return plainSample<Waveform::Saw>();
             case kSamplePlain + 2: return plainSample<Waveform::Square>();
             case kSamplePlain + 3: return plainSample<Waveform::Triangle>();
+            case kSampleHarmonic:  return harmonicSample();
             default:               return nextSpecialSample();
         }
     }
@@ -712,8 +713,11 @@ public:
         }
     }
 
-    /** @brief renderPlainRun() for the waveform as set (the PolyBLEP ones). */
-    void renderPlain(T* out, size_t n) noexcept
+    /** @brief renderPlainRun() for the waveform as set (the PolyBLEP ones),
+     *         out of line: processBlock() stays small for the blocks below
+     *         the PolyBLEP limit, which a choice of four calls in it made
+     *         some 2 ns dearer. */
+    DSPARK_NOINLINE void renderPlain(T* out, size_t n) noexcept
     {
         switch (waveform_)
         {
@@ -1076,10 +1080,12 @@ private:
     /// Which way getNextSample() takes (samplePath_): the table's code for
     /// the waveform w at kSampleTable + w, the PolyBLEP's or the sine's at
     /// kSamplePlain + w, nextSpecialSample() at kSampleSpecial (w the
-    /// Waveform's value).
+    /// Waveform's value), and the sum of harmonics' group at
+    /// kSampleHarmonic.
     static constexpr std::uint8_t kSampleTable = 0;
     static constexpr std::uint8_t kSamplePlain = 4;
     static constexpr std::uint8_t kSampleSpecial = 8;
+    static constexpr std::uint8_t kSampleHarmonic = 9;
 
     /** @brief blockPath_, samplePath_ and polyLimit_ for the settings as
      *         they are: after every change of the waveform, the correction
@@ -1092,7 +1098,8 @@ private:
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
         const auto w = static_cast<std::uint8_t>(waveform_);
-        if (special_) samplePath_ = kSampleSpecial;
+        if (harmonic_) samplePath_ = kSampleHarmonic;
+        else if (special_) samplePath_ = kSampleSpecial;
         else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
             samplePath_ = static_cast<std::uint8_t>(kSampleTable + w);
         else samplePath_ = static_cast<std::uint8_t>(kSamplePlain + w);
@@ -1139,16 +1146,21 @@ private:
      *
      * What renderMinBlepBlock() does for such a block, without its frame:
      * a call of that function cost some 11 ns before its first sample (8 to
-     * 15 on the processors measured), most of a short block's time.
+     * 15 on the processors measured), most of a short block's time. In line,
+     * and tried only where a block is more likely than not to hold no
+     * discontinuity (quietReach_): at higher pitches the test that fails
+     * cost blocks with one 4 to 6 %.
      */
-    DSPARK_NOINLINE bool quietTableBlock(T* out, size_t n) noexcept
+    DSPARK_OSC_INLINE bool quietTableBlock(T* out, size_t n) noexcept
     {
         // The phase as the last block left it, the increment the lanes were
         // made for, and a block short enough for its sums.
         if (phase_ != blockPhase_ || perCycleInc_ != phaseInc_ || n > kQuietCap) [[unlikely]]
             return false;
         const std::uint64_t u = blockUnits_, du = laneSteps_[1];
-        const std::uint64_t end = u + static_cast<std::uint64_t>(n) * du;
+        const std::uint64_t span = static_cast<std::uint64_t>(n) * du;
+        if (span >= quietReach_) return false;
+        const std::uint64_t end = u + span;
         const bool high = u < edgeUnits_;
         if (!(end < (high ? edgeUnits_ : kCycleUnits))) return false;
         if (corrEnd_ == 0)
@@ -1547,6 +1559,9 @@ private:
     void refreshEdgeUnits() noexcept
     {
         edgeUnits_ = (waveform_ != Waveform::Saw) ? fallingEdgeUnits() : kCycleUnits;
+        // Half the phase from one discontinuity to the next on average: the
+        // span of a block that more likely than not holds none.
+        quietReach_ = (waveform_ != Waveform::Saw) ? kCycleUnits / 4 : kCycleUnits / 2;
     }
 
     /** @brief The falling edge in units of the phase grid, rounded up: a
@@ -2484,6 +2499,22 @@ private:
     /** @brief getNextSample() under hard sync or as a sum of harmonics. */
     [[nodiscard]] T nextSpecialSample() noexcept { return harmonic_ ? nextHarmonicSample() : nextSyncSample(); }
 
+    /** @brief getNextSample() as a sum of harmonics: the next sample of the
+     *         group in hand, in line; the next group (and an oscillator
+     *         copied without the sum's state) out of line. What
+     *         nextHarmonicSample() returns, which went through two calls a
+     *         sample and cost more than the table's sample at the pitches
+     *         where the sum takes over. */
+    [[nodiscard]] DSPARK_OSC_INLINE T harmonicSample() noexcept
+    {
+        if (harmPos_ >= kHarmonicGroup || !harm_) [[unlikely]] return nextHarmonicSample();
+        const T out = harm_->buf[static_cast<size_t>(harmPos_++)];
+        Phase next = phase_ + phaseInc_;
+        if (next >= 1.0) next -= 1.0;
+        phase_ = next;
+        return out;
+    }
+
     /**
      * @brief Back on the correction table for an oscillator copied while it
      *        summed its harmonics, whose copy of the sum's state could not be
@@ -2995,6 +3026,7 @@ private:
     std::uint64_t blockUnits_ = 0;   ///< The phase in grid units as the last block left it.
     Phase    blockPhase_ = 0.0;      ///< The phase blockUnits_ stands for (its key).
     std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
+    std::uint64_t quietReach_ = kCycleUnits / 2;   ///< Half a stretch between discontinuities (see quietTableBlock()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
 
     // A steady waveform as the sum of its harmonics (see enterHarmonic()).

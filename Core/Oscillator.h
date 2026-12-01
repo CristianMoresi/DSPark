@@ -124,12 +124,11 @@
 #else
   #define DSPARK_OSC_ROUNDED(value) static_cast<void>(value)
 #endif
-// DSPARK_OSC_ROUNDED on x86 only, where the PolyBLEP vector kernels run.
+// Where the PolyBLEP vector kernels run and a compiler may fuse a product
+// with a sum across statements: x86 with GCC or Clang.
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) \
     && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
-  #define DSPARK_OSC_X86_ROUNDED(value) DSPARK_OSC_ROUNDED(value)
-#else
-  #define DSPARK_OSC_X86_ROUNDED(value) static_cast<void>(value)
+  #define DSPARK_OSC_X86_KERNELS 1
 #endif
 
 // The kernel that writes a steady waveform as the sum of its harmonics
@@ -651,6 +650,20 @@ public:
         }
     }
 
+    /** @brief One sample of plainValue() from the phase @p ph, which moves
+     *         on by @p inc: getNextSample()'s steps with the state in the
+     *         caller's registers (always in line: as a lambda Clang called it
+     *         at every sample). */
+    template <Waveform W, class Tri>
+    [[nodiscard]] static DSPARK_OSC_INLINE T plainNext(Phase& ph, Phase inc, T width, T dc, T norm, Tri& tri) noexcept
+    {
+        const Phase now = ph;
+        Phase next = ph + inc;
+        if (next >= 1.0) [[unlikely]] next -= 1.0;
+        ph = next;
+        return plainValue<W>(now, inc, width, dc, norm, tri);
+    }
+
     /**
      * @brief processBlock() for the PolyBLEP waveform W at pitches whose
      *        corrections leave no stretch worth a closed form: what @p n
@@ -693,20 +706,13 @@ public:
         Phase ph = phase_;
         const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
         TriangleRun tri(tri_);
-        const auto one = [&](size_t i) noexcept {
-            const Phase now = ph;
-            Phase next = ph + inc;
-            if (next >= 1.0) [[unlikely]] next -= 1.0;
-            ph = next;
-            out[i] = plainValue<W>(now, inc, width, dc, norm, tri);
-        };
         size_t i = 0;
         for (; i + 1 < n; i += 2)
         {
-            one(i);
-            one(i + 1);
+            out[i] = plainNext<W>(ph, inc, width, dc, norm, tri);
+            out[i + 1] = plainNext<W>(ph, inc, width, dc, norm, tri);
         }
-        if (i < n) one(i);
+        if (i < n) out[i] = plainNext<W>(ph, inc, width, dc, norm, tri);
         phase_ = ph;
         if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
     }
@@ -2818,23 +2824,33 @@ private:
     {
         if (inc < 1e-10) [[unlikely]] return 0.0;
 
-        // The square rounded on its own on x86, as the vector kernels of
+        // On x86 the square is rounded on its own, as the vector kernels of
         // processBlock() (detail/PolyBlepKernels.inl) round it: a compiler
         // with a fused multiply-add would fuse it with the sum here and not
-        // there. Elsewhere there are no such kernels to agree with.
+        // there. Elsewhere there are no such kernels to agree with, and the
+        // expression is left whole (in a statement of its own the square
+        // also changed how Clang compiled the branches around it).
         if (phase < inc) [[unlikely]]
         {
-            const Phase t = phase / inc;
+            Phase t = phase / inc;
+#if defined(DSPARK_OSC_X86_KERNELS)
             Phase square = t * t;
-            DSPARK_OSC_X86_ROUNDED(square);
+            DSPARK_OSC_ROUNDED(square);
             return t + t - square - 1.0;
+#else
+            return t + t - t * t - 1.0;
+#endif
         }
         else if (phase > 1.0 - inc) [[unlikely]]
         {
-            const Phase t = (phase - 1.0) / inc;
+            Phase t = (phase - 1.0) / inc;
+#if defined(DSPARK_OSC_X86_KERNELS)
             Phase square = t * t;
-            DSPARK_OSC_X86_ROUNDED(square);
+            DSPARK_OSC_ROUNDED(square);
             return square + t + t + 1.0;
+#else
+            return t * t + t + t + 1.0;
+#endif
         }
         return 0.0;
     }

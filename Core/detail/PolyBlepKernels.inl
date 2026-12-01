@@ -1,10 +1,11 @@
 // DSPark -- Professional Audio DSP Framework
 // Copyright (c) 2026 Cristian Moresi -- MIT License
 
-// PolyBlepKernels.inl - the PolyBLEP saw and pulse written several samples at
-// a time, on the vector abstraction of detail/SimdVec.inl. Written once and
-// included once per instruction set into the namespace of that copy of Vec
-// (no include guard on purpose): Oscillator.h includes it into dspark::simd
+// PolyBlepKernels.inl - the PolyBLEP saw and pulse (and the triangle's drive)
+// written several samples at a time, on the vector abstraction of
+// detail/SimdVec.inl. Written once and included once per instruction set
+// into the namespace of that copy of Vec (no include guard on purpose):
+// Oscillator.h includes it into dspark::simd
 // and, in x86-64 builds that select kernels at run time, again into
 // dspark::simd::avx2 inside SimdOps.h's AVX2+FMA region. Only where Vec has
 // at least two doubles to a register (SSE2, AVX2, NEON). The includer defines
@@ -21,7 +22,8 @@
 /// just after the discontinuity and 1 just before it, the same quotient the
 /// per-sample formula takes in either case. Each square is rounded on its
 /// own (a compiler fuses a vector product with the sum after it as readily
-/// as a scalar one).
+/// as a scalar one), or fused with the sum after it where the per-sample
+/// formula fuses it (Clang on Apple's cores, see Oscillator.h).
 inline Vec<double, kVecWidth<double>>::V plainBlepOf(Vec<double, kVecWidth<double>>::V x, Vec<double, kVecWidth<double>>::V inc,
                                                      Vec<double, kVecWidth<double>>::V top) noexcept
 {
@@ -29,11 +31,16 @@ inline Vec<double, kVecWidth<double>>::V plainBlepOf(Vec<double, kVecWidth<doubl
     const L::V one = L::set1(1.0), zero = L::set1(0.0);
     const L::M before = L::lt(top, x);
     const L::V t = L::div(L::sub(x, L::select(before, one, zero)), inc);
+    // Just after: t + t - t * t - 1; just before: t * t + t + t + 1.
+#if defined(DSPARK_SIMD_NEON) && defined(DSPARK_OSC_APPLE_KERNELS)
+    const L::V after = vsubq_f64(vfmsq_f64(L::add(t, t), t, t), one);
+    const L::V ahead = L::add(L::add(vfmaq_f64(t, t, t), t), one);
+#else
     L::V square = L::mul(t, t);
     DSPARK_OSC_ROUNDED(square);
-    // Just after: t + t - t * t - 1; just before: t * t + t + t + 1.
     const L::V after = L::sub(L::sub(L::add(t, t), square), one);
     const L::V ahead = L::add(L::add(L::add(square, t), t), one);
+#endif
     return L::select(L::lt(x, inc), after, L::select(before, ahead, zero));
 }
 
@@ -54,26 +61,67 @@ inline void plainBlepStore(double* out, typename Vec<double, W>::V v) noexcept
     Vec<double, W>::store(out, v);
 }
 
+/// Lane K of a register, as a double in a register: a register stored and
+/// read back lane by lane kept a loop over the lanes waiting.
+template <int K, int W = kVecWidth<double>>
+inline double plainBlepLane(typename Vec<double, W>::V v) noexcept
+{
+#if defined(DSPARK_SIMD_NEON)
+    return vgetq_lane_f64(v, K & 1);
+#else
+  #if defined(DSPARK_SIMD_AVX) || defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if constexpr (W == 4)
+    {
+        const __m128d half = (K < 2) ? _mm256_castpd256_pd128(v) : _mm256_extractf128_pd(v, 1);
+        return (K % 2 == 0) ? _mm_cvtsd_f64(half) : _mm_cvtsd_f64(_mm_unpackhi_pd(half, half));
+    }
+    else
+  #endif
+    {
+        return (K % 2 == 0) ? _mm_cvtsd_f64(v) : _mm_cvtsd_f64(_mm_unpackhi_pd(v, v));
+    }
+#endif
+}
+
+#if defined(DSPARK_SIMD_NEON)
+/**
+ * @brief A register of phases: lane k holds the phase of the grid units
+ *        u + k * du, wrapped (du the increment in units; every lane below
+ *        two cycles before the wrap).
+ *
+ * Integer sums and the conversion of a count of units below 2^52 to the
+ * double it is, all exact. The lane's multiple of du is put in a register
+ * here: read from memory just after it was stored for a new increment (a
+ * pitch that moves every block), the register waited for the store.
+ */
+template <int W = kVecWidth<double>>
+inline typename Vec<double, W>::V plainBlepLanes(std::uint64_t u, std::uint64_t du) noexcept
+{
+    constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
+    constexpr double kUnit = 1.0 / 4503599627370496.0;
+    const uint64x2_t steps = vsetq_lane_u64(du, vdupq_n_u64(0), 1);
+    const uint64x2_t x = vandq_u64(vaddq_u64(vdupq_n_u64(u), steps), vdupq_n_u64(kMask));
+    return vmulq_f64(vcvtq_f64_u64(x), vdupq_n_f64(kUnit));
+}
+#else
 /**
  * @brief A register of phases: lane k holds the phase of the grid units
  *        u + steps[k], wrapped (steps: multiples of the increment in units,
  *        kept by the caller; every lane below two cycles before the wrap).
  *
  * Integer sums and the conversion of a count of units below 2^52 to the
- * double it is, all exact: on x86 the units under the exponent of 2^52 make
- * that double plus 2^52, which one subtraction takes away. The steps are
- * read as a register from where the caller keeps them: written lane by lane
- * here, a register read back from the stack waited for the writes.
+ * double it is, all exact: the units under the exponent of 2^52 make that
+ * double plus 2^52, which one subtraction takes away. The steps are read as
+ * a register from where the caller keeps them: written lane by lane here, a
+ * register read back from the stack waited for the writes (and formed from
+ * the increment by masks and a shift, a block of 16 cost 3 to 6 % more with
+ * MSVC).
  */
 template <int W = kVecWidth<double>>
 inline typename Vec<double, W>::V plainBlepLanes(std::uint64_t u, const std::uint64_t* steps) noexcept
 {
     constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
     constexpr double kUnit = 1.0 / 4503599627370496.0;
-#if defined(DSPARK_SIMD_NEON)
-    const uint64x2_t x = vandq_u64(vaddq_u64(vdupq_n_u64(u), vld1q_u64(steps)), vdupq_n_u64(kMask));
-    return vmulq_f64(vcvtq_f64_u64(x), vdupq_n_f64(kUnit));
-#else
     constexpr long long kTwoTo52Bits = 0x4330000000000000LL;
   #if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
     // Only where the AVX2 types are declared: a type in a template is
@@ -97,8 +145,8 @@ inline typename Vec<double, W>::V plainBlepLanes(std::uint64_t u, const std::uin
                                      _mm_set1_pd(4503599627370496.0));
         return _mm_mul_pd(d, _mm_set1_pd(kUnit));
     }
-#endif
 }
+#endif
 
 /**
  * @brief One register of a PolyBLEP waveform at the phases `q`: Kind 0 the
@@ -164,7 +212,12 @@ inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, 
     constexpr int kWidth = kVecWidth<double>;
     constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
     const V incV = L::set1(inc), edge = L::set1(width), off = L::set1(dc), one = L::set1(1.0);
+#if defined(DSPARK_SIMD_NEON)
+    (void) steps;
+    V p = plainBlepLanes(u, du), r = plainBlepLanes(u + static_cast<std::uint64_t>(kWidth) * du, du);
+#else
     V p = plainBlepLanes(u, steps), r = plainBlepLanes(u, steps + kWidth);
+#endif
     const V step = L::set1(static_cast<double>(static_cast<std::int64_t>((static_cast<std::uint64_t>(2 * kWidth) * du) & kMask))
                            * (1.0 / 4503599627370496.0));
     alignas(32) double lane[kWidth];

@@ -130,6 +130,31 @@
     && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
   #define DSPARK_OSC_X86_KERNELS 1
 #endif
+// Where the PolyBLEP vector kernels run with two doubles to a register: Clang
+// on Apple's cores (elsewhere two lanes cost more than the per-sample
+// formula's branches). There the per-sample formula fuses each square with
+// the sum after it, as the kernels do: what Clang makes of the expression
+// whole by default, held whatever the flags (see polyBlep()).
+#if defined(__clang__) && !defined(_MSC_VER) && defined(__APPLE__) && defined(__aarch64__)
+  #define DSPARK_OSC_APPLE_KERNELS 1
+#endif
+// How renderPoly() is laid out, by the build (each measured against the
+// others): processBlock()'s own loop over a PolyBLEP block in a function of
+// its own, reached by a tail call, except on MSVC, where it ran faster in
+// line; the triangle's block in a function of its own too in x86 builds
+// without the AVX2 kernels. Each keeps the triangle's loop with the
+// registers it had.
+#if defined(_MSC_VER) && !defined(__clang__)
+  #define DSPARK_OSC_QUIET_APART 0
+#else
+  #define DSPARK_OSC_QUIET_APART 1
+#endif
+#if DSPARK_OSC_QUIET_APART && (defined(__x86_64__) || defined(__i386__)) && !defined(__AVX2__) \
+    && !defined(DSPARK_SIMD_DISPATCH_AVX2)
+  #define DSPARK_OSC_TRIANGLE_APART 1
+#else
+  #define DSPARK_OSC_TRIANGLE_APART 0
+#endif
 
 // The kernel that writes a steady waveform as the sum of its harmonics
 // (detail/HarmonicKernels.inl), once per copy of the vector abstraction: the
@@ -213,13 +238,15 @@ inline void harmonicGroup(T* out, double* state, const double* turns, double* sl
 }
 
 /// Whether the PolyBLEP vector kernels are worth their cost on the kernel
-/// set in use: with four doubles to a register. They work out both branches
-/// of the per-sample formula on every lane; with two to a register (SSE2,
-/// NEON) that cost more than the per-sample formula's branches (NEON, high
-/// PolyBLEP notes: 1.4 to 1.9 times the per-sample loop's time).
+/// set in use: with four doubles to a register, and on Apple's cores with
+/// two. They work out both branches of the per-sample formula on every lane;
+/// with two to a register elsewhere (SSE2, Neoverse) that costs more than the
+/// per-sample formula's branches (1.1 to 1.6 times its time at high notes).
 [[nodiscard]] inline bool plainBlepWide() noexcept
 {
-#if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    return true;
+#elif defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
   #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::isRuntimeDispatchActive()) return true;
   #endif
@@ -678,18 +705,58 @@ private:
     static constexpr int kPolyStretches = 0;
     static constexpr int kPolyVector = 1;
     static constexpr int kPolyLoop = 2;
+    /// processBlock()'s own loop (a block below the pitch where nearly every
+    /// sample is next to a discontinuity, which the kernels do not take).
+    static constexpr int kPolyQuiet = 3;
 
-    /// Increments above which a PolyBLEP block of the saw and the pulse goes
-    /// on the vector kernels, with four doubles to a register (blocks of
-    /// kPlainBlepRun or more). Below them by stretches. (The triangle's
-    /// drives on them, its integrator then over them in a second pass, cost
-    /// more than the per-sample formula with the one-sample recursion.)
+    /// Increments above which a PolyBLEP block of kPolyShortBlock samples or
+    /// more of the saw, the pulse and the triangle goes on the vector kernels
+    /// (see plainBlepWide()); below them by stretches. The triangle's drive
+    /// on them pays on Apple's cores only (see triangleLanes()): elsewhere
+    /// the two-lane drive costs more instructions a sample than the
+    /// per-sample formula with its branches.
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    static constexpr Phase kPolyVectorInc[3] = { 0.12, 0.1, 0.1 };
+    /// The pulse whose edges lie closer than two increments (see
+    /// polyApart()): both residuals on every lane.
+    static constexpr Phase kPolyVectorTightInc = 0.13;
+    /// The triangle's in blocks shorter than kPolyLongBlock.
+    static constexpr Phase kPolyTriangleMidInc = 0.08;
+    /// The saw's in blocks of kPolyLongBlock samples or more.
+    static constexpr Phase kPolyVectorSawLongInc = 0.14;
+#else
     static constexpr Phase kPolyVectorInc[3] = { 1.0 / 18.0, 1.0 / 20.0, 1.0 };
-    /// The same for blocks shorter than kPolyShortBlock: a call of the
-    /// kernels has a fixed cost (some 9 ns on a recent Intel core, against
-    /// 5 on AMD's), which a block of 16 repays only where the per-sample
-    /// formula takes many corrections.
-    static constexpr Phase kPolyVectorShortInc[3] = { 0.21, 0.08, 1.0 };
+    static constexpr Phase kPolyVectorTightInc = 1.0 / 20.0;
+    static constexpr Phase kPolyTriangleMidInc = 1.0;
+    static constexpr Phase kPolyVectorSawLongInc = 1.0 / 18.0;
+#endif
+    /// The same for blocks of kPlainBlepRun to kPolyShortBlock samples, which
+    /// processBlock() sends to renderPoly() from these increments (see
+    /// polyLimit_): above them a call of the kernels repays its fixed cost
+    /// against processBlock()'s own loop.
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    // None on Apple's cores: a block there that follows a change of pitch
+    // pays some 20 ns more on the kernels than in processBlock()'s own loop
+    // (a pitch moved every block of 16 ran 20 to 35 % slower).
+    static constexpr Phase kPolyVectorShortInc[3] = { 1.0, 1.0, 1.0 };
+#else
+    static constexpr Phase kPolyVectorShortInc[3] = { 0.05, 1.0 / 16.0, 1.0 };
+#endif
+    /// The saw's such blocks between these two increments go by the
+    /// per-sample formula one sample at a time, as before: above an eighth
+    /// (kBlockSawInc), where processBlock() no longer takes its own loop, a
+    /// core with a fast predictor runs that formula as fast as the kernels'
+    /// call costs (measured on a Xeon 6975P), up to where the corrections of
+    /// nearly every sample repay the call everywhere.
+    static constexpr Phase kPolySawShortLoopInc[2] = { 1.0 / 8.0, 0.21 };
+    /// Blocks from which the triangle's threshold is kPolyVectorInc[2].
+    static constexpr size_t kPolyLongBlock = 128;
+    /// Whether the triangle's drive goes on the vector kernels at all.
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    static constexpr bool kPolyTriangleLanes = true;
+#else
+    static constexpr bool kPolyTriangleLanes = false;
+#endif
     /// Discontinuities a block of kPolyShortBlock samples or more holds at
     /// most, on average, to go by processBlock()'s own loop (stretches found
     /// one at a time, see kPolySpanPerLimit): for so few, walking the edges'
@@ -709,19 +776,56 @@ private:
 #endif
 
     /** @brief Which way a PolyBLEP block of @p n samples of the waveform W
-     *         goes at the increment @p inc. */
+     *         goes at the increment @p inc (@p width the pulse's). */
     template <Waveform W>
-    [[nodiscard]] static int polyWay(Phase inc, size_t n) noexcept
+    [[nodiscard]] static int polyWay(Phase inc, size_t n, [[maybe_unused]] double width) noexcept
     {
         constexpr int w = (W == Waveform::Saw) ? 0 : (W == Waveform::Square) ? 1 : 2;
         // Asked about from kPlainBlepRun samples only.
         const bool wide = n >= kPlainBlepRun && detail::plainBlepWide();
-        if constexpr (W != Waveform::Triangle)
+        // The triangle takes the kernels on Apple's cores only: elsewhere its
+        // way is chosen as before, with no test that could never pass.
+        if constexpr (W != Waveform::Triangle || kPolyTriangleLanes)
         {
-            if (wide && inc > ((n < kPolyShortBlock) ? kPolyVectorShortInc[w] : kPolyVectorInc[w])) return kPolyVector;
+            if (wide)
+            {
+                Phase from = (n < kPolyShortBlock) ? kPolyVectorShortInc[w] : kPolyVectorInc[w];
+                if constexpr (W == Waveform::Saw)
+                {
+                    if (n >= kPolyLongBlock) from = kPolyVectorSawLongInc;
+                }
+                if constexpr (W == Waveform::Triangle)
+                {
+                    if (n >= kPolyShortBlock && n < kPolyLongBlock) from = kPolyTriangleMidInc;
+                }
+                if constexpr (W == Waveform::Saw)
+                {
+                    if (n < kPolyShortBlock && inc > kPolySawShortLoopInc[0] && inc <= kPolySawShortLoopInc[1])
+                        from = 1.0;
+                }
+                if (inc > from)
+                {
+                    // A pulse whose edges lie closer than two increments
+                    // takes both residuals on every lane: from a higher
+                    // pitch (asked about only here, out of the way of the
+                    // blocks below).
+                    bool take = true;
+                    if constexpr (W == Waveform::Square)
+                        take = n < kPolyShortBlock || inc > kPolyVectorTightInc || polyApart(width, inc);
+                    if (take) return kPolyVector;
+                }
+            }
+            // Below the pitch where nearly every sample is next to a
+            // discontinuity (processBlock() sends a block here from
+            // polyLimit_, lower than that where the kernels may take a short
+            // block): as processBlock() writes it itself, unless it holds many
+            // of them (see polySpan_).
+            constexpr Phase limit = (W == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
+            if (inc <= limit
+                && (n < kPolyShortBlock || static_cast<Phase>(static_cast<std::int64_t>(n)) * inc <= kPolySpanPerLimit * limit))
+                return kPolyQuiet;
         }
-        // Short blocks reach renderPoly() above processBlock()'s own loop
-        // only; polyStretches() takes increments below a third of a cycle.
+        // polyStretches() takes increments below a third of a cycle.
         if (n < kPolyShortBlock || !(inc < 0.3)) return kPolyLoop;
         if (inc > kPolyLoopInc[w] && (!wide || W == Waveform::Triangle)) return kPolyLoop;
         return kPolyStretches;
@@ -972,23 +1076,106 @@ private:
         if (i < n) out[i] = plainNext<W>(ph, inc, width, dc, norm, tri);
     }
 
+    /** @brief TriangleStateOf::single() on the output @p last held in a
+     *         register by the caller, the drive @p x, normalized by @p norm:
+     *         the same sums, operation for operation. */
+    static DSPARK_OSC_INLINE T triangleOut(double& last, double inc, double leak, double x, T norm) noexcept
+    {
+        double drive = inc * x;
+        DSPARK_OSC_ROUNDED(drive);
+        last = leak * last + drive;
+        return static_cast<T>(last) * norm;
+    }
+
+    /**
+     * @brief renderPolyRun() for the triangle on the vector kernels: the
+     *        drive of a register's samples at a time, every branch of the
+     *        per-sample formula taken by a selection (plainBlepValue() of the
+     *        square of half width with no dc: Kind 1, or 2 where its edges
+     *        lie apart), and the integrator over them one sample at a time:
+     *        @p n samples from the grid units @p u on, by @p du a sample. The
+     *        increment lies above kTriangleSingleInc.
+     *
+     * The build's own kernels, in line: the integrator stays out of the
+     * AVX2+FMA region, where a compiler would fuse its product with its sum
+     * as the per-sample path does not. No branch of the drive waits on a
+     * division, and the integrator's chain runs on.
+     */
+    template <int Kind, class Tri>
+    DSPARK_OSC_INLINE void triangleLanes(T* out, int n, std::uint64_t u, std::uint64_t du, Phase inc, Tri& tri) noexcept
+    {
+#if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
+        using L = simd::Vec<double, simd::kVecWidth<double>>;
+        using V = L::V;
+        constexpr int kWidth = simd::kVecWidth<double>;
+        const V incV = L::set1(inc), edge = L::set1(0.5), off = L::set1(0.0);
+        const std::uint64_t turn = static_cast<std::uint64_t>(kWidth) * du;
+#if defined(DSPARK_SIMD_NEON)
+        const std::uint64_t lanes = du;   // the lanes formed from it (see plainBlepLanes())
+#else
+        const std::uint64_t* const lanes = laneSteps_.data();
+#endif
+        const double leak = 1.0 - inc;
+        const T norm = triNorm_;
+        // The recursion's state in a register of its own (see triangleOut()).
+        double last = tri.last;
+        int k = 0;
+        for (; k + kWidth <= n; k += kWidth, u += turn)
+        {
+            const V d = simd::plainBlepValue<Kind>(simd::plainBlepLanes(u, lanes), incV, edge, off);
+            out[k] = triangleOut(last, inc, leak, simd::plainBlepLane<0>(d), norm);
+            out[k + 1] = triangleOut(last, inc, leak, simd::plainBlepLane<1>(d), norm);
+            if constexpr (kWidth == 4)
+            {
+                out[k + 2] = triangleOut(last, inc, leak, simd::plainBlepLane<2>(d), norm);
+                out[k + 3] = triangleOut(last, inc, leak, simd::plainBlepLane<3>(d), norm);
+            }
+        }
+        if (k < n)
+        {
+            const V d = simd::plainBlepValue<Kind>(simd::plainBlepLanes(u, lanes), incV, edge, off);
+            const int left = n - k;
+            out[k] = triangleOut(last, inc, leak, simd::plainBlepLane<0>(d), norm);
+            if (left > 1) out[k + 1] = triangleOut(last, inc, leak, simd::plainBlepLane<1>(d), norm);
+            if constexpr (kWidth == 4)
+            {
+                if (left > 2) out[k + 2] = triangleOut(last, inc, leak, simd::plainBlepLane<2>(d), norm);
+            }
+        }
+        tri.last = last;
+#else
+        // No vector kernels: never asked for here (see plainBlepWide()).
+        Phase ph = phaseOf(u & (kCycleUnits - 1));
+        (void) du;
+        polyLoop<Waveform::Triangle>(out, n, ph, inc, tri);
+#endif
+    }
+
     /**
      * @brief processBlock() for the PolyBLEP waveform W: what @p n calls of
      *        getNextSample() return, bit for bit, and the state they leave.
      *
      * Way kPolyStretches: by stretches (see polyStretches()), the residuals
      * worked out only for the samples next to an edge, where the branches
-     * the formula takes come in a pattern. Way kPolyVector (the saw and the
-     * pulse, with four doubles to a register): every sample's formula with
-     * its branches taken by selections on the vector kernels
-     * (detail/PolyBlepKernels.inl).
+     * the formula takes come in a pattern. Way kPolyVector (see
+     * plainBlepWide()): every sample's formula with its branches taken by
+     * selections on the vector kernels (detail/PolyBlepKernels.inl), the
+     * triangle's drive so (see triangleLanes()).
      */
     template <Waveform W, int Way>
     DSPARK_NOINLINE void renderPolyRun(T* out, size_t n) noexcept
     {
         const Phase inc = phaseInc_;
+#if defined(DSPARK_SIMD_NEON)
+        // The NEON kernels form their lanes from the increment (see
+        // plainBlepLanes()): samplesPerCycle() by stretches only, and a pitch
+        // that moves every block refreshes nothing for them.
+        [[maybe_unused]] const Phase perCycle = (Way == kPolyStretches) ? samplesPerCycle() : 0.0;
+        const std::uint64_t du = unitsOf(inc);
+#else
         [[maybe_unused]] const Phase perCycle = samplesPerCycle();   // and laneSteps_ for this increment
         const std::uint64_t du = laneSteps_[1];
+#endif
         const std::uint64_t u = unitsOf(phase_);
         [[maybe_unused]] const double width = (W == Waveform::Square) ? static_cast<double>(pulseWidth_) : 0.5;
         [[maybe_unused]] const bool apart = (W != Waveform::Saw) && polyApart(width, inc);
@@ -1019,6 +1206,11 @@ private:
                 else if (apart) detail::plainBlepRun<2>(out + i, m, at, du, steps, inc, width, dc);
                 else detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
             }
+            else
+            {
+                if (apart) triangleLanes<2>(out + i, m, at, du, inc, tri);
+                else triangleLanes<1>(out + i, m, at, du, inc, tri);
+            }
         }
         phase_ = phaseOf((u + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1));
         if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
@@ -1031,18 +1223,35 @@ private:
     template <Waveform W>
     DSPARK_OSC_INLINE void renderPolyOf(T* out, size_t n) noexcept
     {
-        const int way = polyWay<W>(phaseInc_, n);
+        const int way = polyWay<W>(phaseInc_, n, static_cast<double>(pulseWidth_));
         if (way == kPolyStretches)
         {
             renderPolyRun<W, kPolyStretches>(out, n);
         }
         else
         {
-            if constexpr (W != Waveform::Triangle)
+            // Off Apple's cores the triangle never takes these two ways: its
+            // function stays as it was (grown, its loop below ran slower).
+            if constexpr (W != Waveform::Triangle || kPolyTriangleLanes)
             {
                 if (way == kPolyVector)
                 {
                     renderPolyRun<W, kPolyVector>(out, n);
+                    return;
+                }
+                if (way == kPolyQuiet)
+                {
+                    // As processBlock() writes such a block itself (see there).
+#if DSPARK_OSC_QUIET_APART
+                    renderQuietBlock(out, n);
+#else
+                    size_t i = 0;
+                    while (i < n)
+                    {
+                        i += renderQuiet(out + i, n - i);
+                        if (i < n) out[i++] = nextPlainEdge();
+                    }
+#endif
                     return;
                 }
             }
@@ -1057,17 +1266,48 @@ private:
     }
 
     /** @brief renderPolyOf() for the waveform as set, out of line:
-     *         processBlock() stays small for the other ways. */
+     *         processBlock() stays small for the other ways. Every call
+     *         here is a tail call (see DSPARK_OSC_QUIET_APART): one that
+     *         returns here would make the function keep registers across it,
+     *         and the triangle's loop in line ran slower for it. */
     DSPARK_NOINLINE void renderPoly(T* out, size_t n) noexcept
     {
         switch (waveform_)
         {
             case Waveform::Saw:      renderPolyOf<Waveform::Saw>(out, n); break;
             case Waveform::Square:   renderPolyOf<Waveform::Square>(out, n); break;
+#if DSPARK_OSC_TRIANGLE_APART
+            case Waveform::Triangle: renderPolyTriangle(out, n); break;
+#else
             case Waveform::Triangle: renderPolyOf<Waveform::Triangle>(out, n); break;
+#endif
             case Waveform::Sine:     renderSine(out, n); break;
         }
     }
+
+#if DSPARK_OSC_QUIET_APART
+    /** @brief processBlock()'s own loop over a PolyBLEP block (way
+     *         kPolyQuiet), out of line: renderPolyOf() reaches it by a
+     *         tail call. */
+    DSPARK_NOINLINE void renderQuietBlock(T* out, size_t n) noexcept
+    {
+        size_t i = 0;
+        while (i < n)
+        {
+            i += renderQuiet(out + i, n - i);
+            if (i < n) out[i++] = nextPlainEdge();
+        }
+    }
+#endif
+
+#if DSPARK_OSC_TRIANGLE_APART
+    /** @brief renderPolyOf() for the triangle, in a function of its own
+     *         (see DSPARK_OSC_TRIANGLE_APART). */
+    DSPARK_NOINLINE void renderPolyTriangle(T* out, size_t n) noexcept
+    {
+        renderPolyOf<Waveform::Triangle>(out, n);
+    }
+#endif
 
     /// Blocks shorter than this go as processBlock() wrote them before the
     /// edges' windows: by stretches found one at a time up to kBlockSawInc
@@ -1203,8 +1443,9 @@ public:
      * sample. A PolyBLEP block is written by stretches: those clear of every
      * correction in closed form, the samples next to each edge by the
      * per-sample formula, the edges found by integer sums on the phase grid;
-     * or, at high pitches, with every branch of that formula taken by a
-     * selection (see renderPolyRun()).
+     * or, at high pitches and in short blocks where a call of them repays
+     * its cost, on the vector kernels with every branch of that formula
+     * taken by a selection (see renderPolyRun()).
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -1216,12 +1457,14 @@ public:
         const std::uint8_t path = blockPath_;
         if (path == kPathPoly)
         {
-            // Above the pitch where nearly every sample is next to a
-            // discontinuity, and a block with many of them (see polySpan_),
-            // by renderPoly(); the others by stretches found one at a time
-            // and the samples next to a discontinuity, here. The second test
-            // is laid out of the way of short blocks: their path costs one
-            // comparison more.
+            // Above polyLimit_ (where nearly every sample is next to a
+            // discontinuity, or lower where the vector kernels take a short
+            // block, see refreshBlockPath()), and a block with many of them
+            // (see polySpan_), by renderPoly(); the others by stretches found
+            // one at a time and the samples next to a discontinuity, here.
+            // The second test is laid out of the way of short blocks: their
+            // path costs one comparison more. (This function stays this
+            // small: grown, it is no longer inlined into a caller's loop.)
             if (phaseInc_ > polyLimit_)
             {
                 renderPoly(buffer, numSamples);
@@ -1547,14 +1790,19 @@ private:
     static constexpr std::uint8_t kSampleSpecial = 8;
 
     /** @brief blockPath_, samplePath_, polyLimit_ and polySpan_ for the
-     *         settings as they are: after every change of the waveform, the
-     *         correction or special_. */
+     *         settings as they are (and the kernel set in use): after every
+     *         change of the waveform, the correction or special_. */
     void refreshBlockPath() noexcept
     {
         if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
         else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
-        polyLimit_ = (waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
-        polySpan_ = kPolySpanPerLimit * polyLimit_;
+        // polySpan_ from the pitch where nearly every sample is next to a
+        // discontinuity; polyLimit_ the pitch from which a short block goes
+        // on the vector kernels where they pay, that one where they do not.
+        const Phase limit = (waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
+        polySpan_ = kPolySpanPerLimit * limit;
+        const int way = (waveform_ == Waveform::Saw) ? 0 : (waveform_ == Waveform::Square) ? 1 : 2;
+        polyLimit_ = detail::plainBlepWide() ? std::min(limit, kPolyVectorShortInc[way]) : limit;
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
         const auto w = static_cast<std::uint8_t>(waveform_);
@@ -3224,14 +3472,23 @@ private:
      */
     static DSPARK_OSC_MSVC_INLINE Phase polyBlep(Phase phase, Phase inc) noexcept
     {
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+        // Each square fused with the sum after it, whatever the flags: what
+        // Clang makes of the expressions below by default, and what the
+        // vector kernels compute (written as fused calls instead, the branches
+        // around them compiled otherwise and cost a tenth more on Apple's
+        // cores).
+  #pragma clang fp contract(on)
+#endif
         if (inc < 1e-10) [[unlikely]] return 0.0;
 
         // On x86 the square is rounded on its own, as the vector kernels of
         // processBlock() (detail/PolyBlepKernels.inl) round it: a compiler
         // with a fused multiply-add would fuse it with the sum here and not
-        // there. Elsewhere there are no such kernels to agree with, and the
-        // expression is left whole (in a statement of its own the square
-        // also changed how Clang compiled the branches around it).
+        // there. On Apple's cores it is fused with the sum after it, there
+        // too (see above). Elsewhere there are no such kernels to agree with,
+        // and the expression is left whole (in a statement of its own the
+        // square also changed how Clang compiled the branches around it).
         if (phase < inc) [[unlikely]]
         {
             Phase t = phase / inc;
@@ -3494,3 +3751,4 @@ private:
 #undef DSPARK_OSC_MSVC_INLINE
 #undef DSPARK_OSC_ROUNDED
 #undef DSPARK_OSC_X86_KERNELS
+#undef DSPARK_OSC_APPLE_KERNELS

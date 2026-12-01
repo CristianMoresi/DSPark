@@ -1966,31 +1966,23 @@ private:
      * the table also go through an integrator one by one. The sum costs a
      * product for every term and four samples: with half as many samples to
      * a register, or without a fused multiply-add, it pays for fewer terms.
-     * MSVC's code for the wide kernels takes six harmonics a pass to GCC's
-     * and Clang's seven (see simd::kHarmonicPass), so it has a row of its
-     * own.
+     * The table is taken at positions that do not repeat, as a played note
+     * has them, and the limit is the lowest that two processors of each kind
+     * gave (x86-64 with GCC and with MSVC, Neoverse N2 and Apple M1).
      */
     [[nodiscard]] int harmonicLimit() const noexcept
     {
         // Saw, pulse, square of half width, triangle: four samples to a
-        // register (the sum is taken in double precision), with GCC or Clang
-        // and with MSVC; two with a fused multiply-add (NEON) and without
-        // (SSE2); no vector registers at all.
-        static constexpr int kLimits[5][4] = {
-            { 18, 21, 21, 21 }, { 14, 21, 14, 21 }, { 12, 18, 12, 17 }, { 11, 15, 12, 14 }, { 6, 8, 6, 7 }
-        };
-#if defined(_MSC_VER) && !defined(__clang__)
-        constexpr int kWide = 1;
-#else
-        constexpr int kWide = 0;
-#endif
+        // register (the sum is taken in double precision); two with a fused
+        // multiply-add (NEON) and without (SSE2); no vector registers at all.
+        static constexpr int kLimits[4][4] = { { 15, 21, 18, 21 }, { 12, 18, 12, 15 }, { 9, 14, 9, 14 }, { 6, 8, 6, 7 } };
 #if defined(DSPARK_SIMD_NEON)
-        constexpr int kNarrow = 2;
+        constexpr int kNarrow = 1;
 #else
-        constexpr int kNarrow = 3;
+        constexpr int kNarrow = 2;
 #endif
         const int lanes = harmonicLanes();
-        const int* const limits = kLimits[lanes >= 4 ? kWide : lanes >= 2 ? kNarrow : 4];
+        const int* const limits = kLimits[lanes >= 4 ? 0 : lanes >= 2 ? kNarrow : 3];
         switch (waveform_)
         {
             case Waveform::Saw:      return limits[0];

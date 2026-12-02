@@ -6,6 +6,21 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator`, PolyBLEP blocks: the way `processBlock()` writes a block
+  (its own loop, stretches between the edges' windows, the per-sample
+  formula on the phase in units, the vector kernels) is chosen from one table
+  of bounds per target, read off a sweep of every way over the increments
+  and block lengths on several processors of each target; where processors
+  disagree (two AMD generations against an Intel Xeon with the AVX2
+  kernels), the bounds that are slower on none. The output is the same, bit
+  for bit. At 48 kHz, ns per sample: Neoverse N2 saw 5274 Hz in blocks of 16
+  2.27 -> 1.32, square 5274 Hz in blocks of 64 2.89 -> 1.86, triangle
+  5274 Hz 3.50 -> 2.32; Apple M1 saw 5274 Hz in blocks of 16 3.25 -> 1.03,
+  square 1760 Hz 2.73 -> 1.02; x64 without the AVX2 kernels saw 5274 Hz in
+  blocks of 16 3.17 -> 1.28 (EPYC 7763), 2.76 -> 1.41 (Xeon 8573C); the
+  triangle from 1760 Hz on every x64 (3520 Hz in blocks of 64
+  3.08 -> 2.20). The triangle no longer takes the vector kernels on Apple's
+  cores, where the per-sample formula on the units costs less.
 - `Oscillator`, PolyBLEP vector kernels: the selections against zero, the
   wrap of the falling edge's phase and the sign of its residual are taken
   by masks (one bitwise operation each) instead of variable blends, which

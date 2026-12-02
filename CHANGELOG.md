@@ -6,6 +6,21 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator::processBlock()`, PolyBLEP: a block written by the per-sample
+  formula (short blocks at high pitches, and every block without the wide
+  vector kernels) carries its phase in units of the phase grid. A sample
+  more than an increment from every edge is the ramp or the pulse's level,
+  found by one integer comparison an edge, with no floating-point work; a
+  sample near an edge takes that edge's residual alone. The phase and the
+  increment stay in units from one block to the next. Every sample is the
+  same as before. At 48 kHz, ns per sample before and after: without AVX2
+  (AMD EPYC 7763, blocks of 512) square at 7040 Hz 3.00 -> 2.32, saw at
+  14080 Hz 1.98 -> 1.52, triangle at 7040 Hz 3.30 -> 2.65, and with AVX2
+  the triangle 3.40 -> 2.71; on Neoverse N2 (blocks of 512) square at
+  7040 Hz 3.13 -> 2.16, saw 1.59 -> 1.16, triangle 3.99 -> 2.77; on Apple
+  M1 (blocks of 16) square at 3520 Hz 3.27 -> 1.64, triangle at 7040 Hz
+  3.72 -> 2.06; with MSVC the triangle at 3520 Hz in blocks of 16
+  3.09 -> 2.31.
 - `Oscillator::processBlock()`, PolyBLEP: a block of 16 to 31 samples goes
   on the vector kernels with four doubles to a register (AVX2) where a call
   repays its cost against the block's own loop: the saw from 0.05 of a

@@ -6,6 +6,27 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator`, PolyBLEP: the residual of the sample just before an edge is
+  worked out from the quotient the sample after the edge takes, d = (phase
+  - (1 - increment)) / increment, as d squared: the same polynomial, now
+  from one division an edge instead of two. A block by the per-sample
+  formula divides once at each edge and hands the sample after it its
+  residual; the vector kernels drop three sums a lane. On Apple's cores the
+  residual keeps its form in the sample's own place, as before (there a
+  division whose numerator waits for an increment set just before it cost
+  more than the division it saves), and the per-sample blocks gain from
+  their test on the units alone: Apple M1 square at 14080 Hz in blocks of
+  16 2.76 -> 2.21 ns a sample. `getNextSample()` and `processBlock()` still
+  agree bit for bit. Only the sample before each edge changes, in the
+  rounding of its last bit: against the residual
+  worked out exactly its error stays within a unit in the last place, as
+  before (a double saw swept from 27.5 Hz to 19 kHz: rms 1.41e-17 ->
+  1.50e-17, largest 1.35e-16 -> 1.58e-16; square rms 2.00e-17 -> 2.24e-17,
+  largest 2.13e-16 -> 2.08e-16); a float sample changes only where that bit
+  decides its rounding. At 48 kHz in blocks of 512, ns per sample before
+  and after: AMD EPYC 7763 triangle at 14080 Hz 3.54 -> 2.42 (AVX2), square
+  without AVX2 3.29 -> 2.46; Intel Xeon 6975P square without AVX2 2.25 ->
+  1.80; Neoverse N2 square 3.17 -> 2.45, triangle 3.59 -> 2.72.
 - `Oscillator::processBlock()`, PolyBLEP: a block written by the per-sample
   formula (short blocks at high pitches, and every block without the wide
   vector kernels) carries its phase in units of the phase grid. A sample

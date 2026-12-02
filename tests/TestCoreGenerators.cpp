@@ -2329,6 +2329,63 @@ DSPARK_TEST(Oscillator_float_phase_keeps_slow_rates_exact)
     EXPECT_NEAR(period / expected, 1.0, 2e-6);
 }
 
+// The PolyBLEP residual just before an edge is the square of d, the place of
+// the sample after the edge over the increment: the quotient that sample
+// divides for its own residual, so that one division serves the two samples
+// of an edge. Every sample before a wrap of a double saw must be 2 p - 1 - d^2
+// exactly, d = (p - (1 - inc)) / inc, at pitches from the lowest to Nyquist;
+// and d must be the next sample's phase over the increment, bit for bit. On
+// Apple's cores (DSPARK_OSC_SHARED_QUOTIENT off) the residual keeps the
+// sample's own place t = (p - 1) / inc: t * t + t + t + 1, the square fused.
+DSPARK_TEST(Oscillator_PolyBLEP_residual_before_an_edge_shares_the_quotient_after_it)
+{
+    long checked = 0, bad = 0;
+    for (const double rate : { 48000.0, 44100.0 })
+        for (const double f : { 27.5, 440.0, 1234.5678, 5274.0, 9600.0, 14080.0, 19000.0, 23990.0 })
+        {
+            Oscillator<double> osc;
+            osc.prepare(rate);
+            osc.setWaveform(Oscillator<double>::Waveform::Saw);
+            osc.setAntiAliasing(Oscillator<double>::AntiAliasing::PolyBLEP);
+            osc.setFrequency(f);
+            osc.reset();
+            osc.setPhase(0.123456789);
+            double inc = 0.0;
+            for (int i = 0; i < 20000; ++i)
+            {
+                const double p = osc.getPhase();
+                const double y = osc.getNextSample();
+                const double next = osc.getPhase();
+                if (inc == 0.0)
+                {
+                    inc = next - p;
+                    if (inc < 0.0) inc += 1.0;
+                }
+                if (p > 1.0 - inc)
+                {
+#if DSPARK_OSC_SHARED_QUOTIENT
+                    const double d = (p - (1.0 - inc)) / inc;
+                    // Held apart so that no compiler fuses the square into
+                    // the difference.
+                    volatile double square = d * d;
+                    const double residual = square;
+                    const bool shared = d == next / inc;
+#else
+                    const double t = (p - 1.0) / inc;
+                    const double residual = (std::fma(t, t, t) + t) + 1.0;
+                    const bool shared = true;
+#endif
+                    const double expected = 2.0 * p - 1.0 - residual;
+                    ++checked;
+                    if (std::bit_cast<std::uint64_t>(y) != std::bit_cast<std::uint64_t>(expected) || !shared) ++bad;
+                }
+            }
+        }
+    std::cout << "  samples before an edge checked: " << checked << ", off the shared quotient: " << bad << "\n";
+    EXPECT_GT(checked, 10000L);
+    EXPECT_EQ(bad, 0L);
+}
+
 DSPARK_TEST(Oscillator_phase_accumulator_is_exact)
 {
     // The phase and its increment lie on a grid of 2^-52 of a cycle, where

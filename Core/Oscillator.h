@@ -169,6 +169,18 @@
 #else
   #define DSPARK_OSC_UNITS_APART 0
 #endif
+// Whether the PolyBLEP residual just before an edge takes the quotient of the
+// sample after the edge (see blepAhead()), so that one division serves both:
+// everywhere but on Apple's cores, which keep the form of that residual in
+// the sample's own place t = (phase - 1) / increment. There, with the pitch
+// set before every sample, a division whose numerator waits for the new
+// increment cost a pulse at 14 kHz a tenth to a quarter more a sample, and
+// the per-sample blocks gain as much without sharing the quotient.
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+  #define DSPARK_OSC_SHARED_QUOTIENT 0
+#else
+  #define DSPARK_OSC_SHARED_QUOTIENT 1
+#endif
 
 // The kernel that writes a steady waveform as the sum of its harmonics
 // (detail/HarmonicKernels.inl), once per copy of the vector abstraction: the
@@ -1101,13 +1113,16 @@ private:
      * or the pulse's level less its dc, written as such (every sample, at
      * an increment below the least that polyBlep() corrects). Which samples
      * those are is found on the units, one integer comparison an edge: the
-     * phase the next sample takes, (u + du) wrapped, lies in (0, 2 du)
+     * phase the next sample takes, (u + du) wrapped, lies below 2 du
      * exactly when u lies within an increment of the wrap, and then u below
      * du is the side after it (polyBlep()'s first branch); likewise from
      * the falling edge, on the grid (a width in double off it goes a few
      * units wider, and polyBlep() decides). plainValue()'s sums take each
      * residual where the sample lies near its edge: the other, zero, leaves
-     * the sum as it is.
+     * the sum as it is. One division an edge on the grid: the sample before
+     * it divides the phase the next sample takes, which is the quotient the
+     * sample after it divides (see blepAhead()), and hands that sample its
+     * residual from it.
      */
     template <Waveform W, class Tri>
     DSPARK_OSC_INLINE void polyLoopUnits(T* out, int n, std::uint64_t& at, std::uint64_t du, Phase inc,
@@ -1115,22 +1130,31 @@ private:
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         [[maybe_unused]] const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
-        // Near the wrap: (next - 1) below this (none below polyBlep()'s
-        // least increment).
+        // Near the wrap: next below this (none below polyBlep()'s least
+        // increment). Where the sample just before an edge takes the
+        // quotient of the one after it (DSPARK_OSC_SHARED_QUOTIENT), that
+        // sample's residual is handed on, except to a block's first sample,
+        // which divides for itself.
+        constexpr bool kShared = DSPARK_OSC_SHARED_QUOTIENT;
         const bool none = inc < 1e-10;
-        const std::uint64_t reach = none ? 0 : du + du - 1;
+        const std::uint64_t reach = none ? 0 : du + du;
         std::uint64_t u = at;
         if constexpr (W == Waveform::Saw)
         {
+            Phase wrapAfter = 0.0;
             for (int i = 0; i < n; ++i)
             {
                 const std::uint64_t next = (u + du) & kMask;
-                if (next - 1 < reach)
+                if (next < reach)
                 {
                     // plainValue()'s saw with the residual of the side of
                     // the wrap the sample lies on.
                     const Phase ph = phaseOf(u);
-                    const Phase b = (u < du) ? blepAfter(ph / inc) : blepBefore((ph - 1.0) / inc);
+                    Phase b;
+                    if (u < du)
+                        b = (kShared && i != 0) ? wrapAfter : blepAfter(ph / inc);
+                    else
+                        b = blepBeforeEdge(ph, next, inc, wrapAfter);
                     out[i] = static_cast<T>(2.0 * ph - 1.0 - b);
                 }
                 else
@@ -1156,12 +1180,13 @@ private:
             std::uint64_t h = (u + kCycleUnits - below) & kMask;
             [[maybe_unused]] const T highOut = static_cast<T>(1.0 - static_cast<Phase>(dc));
             [[maybe_unused]] const T lowOut = static_cast<T>(-1.0 - static_cast<Phase>(dc));
+            Phase wrapAfter = 0.0, fallAfter = 0.0;
             for (int i = 0; i < n; ++i)
             {
                 const std::uint64_t next = (u + du) & kMask;
                 const std::uint64_t hNext = (h + du) & kMask;
-                const bool nearWrap = next - 1 < reach;
-                const bool nearFall = fallOnGrid ? (hNext - 1 < reach) : (((hNext + 2) & kMask) < fallReach);
+                const bool nearWrap = next < reach;
+                const bool nearFall = fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < fallReach);
                 if constexpr (W == Waveform::Square)
                 {
                     if (!(nearWrap || nearFall))
@@ -1177,18 +1202,27 @@ private:
                 Phase raw = (u < below) ? 1.0 : -1.0;
                 if (nearWrap)
                 {
-                    const Phase ph = phaseOf(u);
-                    raw += (u < du) ? blepAfter(ph / inc) : blepBefore((ph - 1.0) / inc);
+                    if (u < du)
+                        raw += (kShared && i != 0) ? wrapAfter : blepAfter(phaseOf(u) / inc);
+                    else
+                        raw += blepBeforeEdge(phaseOf(u), next, inc, wrapAfter);
                 }
                 if (nearFall)
                 {
-                    const Phase ph = phaseOf(u);
-                    Phase halfPhase = ph + (1.0 - edgeAt);
-                    if (halfPhase >= 1.0) halfPhase -= 1.0;
                     if (fallOnGrid)
-                        raw -= (h < du) ? blepAfter(halfPhase / inc) : blepBefore((halfPhase - 1.0) / inc);
+                    {
+                        // The half phase is the phase of the units h.
+                        if (h < du)
+                            raw -= (kShared && i != 0) ? fallAfter : blepAfter(phaseOf(h) / inc);
+                        else
+                            raw -= blepBeforeEdge(phaseOf(h), hNext, inc, fallAfter);
+                    }
                     else
+                    {
+                        Phase halfPhase = phaseOf(u) + (1.0 - edgeAt);
+                        if (halfPhase >= 1.0) halfPhase -= 1.0;
                         raw -= polyBlep(halfPhase, inc);
+                    }
                 }
                 if constexpr (W == Waveform::Square)
                     out[i] = static_cast<T>(raw - static_cast<Phase>(dc));
@@ -1230,19 +1264,59 @@ private:
 #endif
     }
 
-    /** @brief polyBlep()'s residual just before an edge, t = (phase - 1) /
-     *         increment in (-1, 0) (see blepAfter()). */
+    /**
+     * @brief polyBlep()'s residual just before an edge, from d = (phase -
+     *        (1 - increment)) / increment in [0, 1): d squared, rounded on
+     *        its own (the polynomial (t + 1)^2 of the sample's place t = d - 1
+     *        before the edge).
+     *
+     * The numerator is exact (both terms within a factor of two), and on
+     * the grid it is the phase the sample after the edge takes: d is then,
+     * bit for bit, the quotient that sample divides for its own residual
+     * (blepAfter()), and one division serves both. Against the residual
+     * worked out exactly its error stays within a unit in the last place of
+     * the output, as the form in t's does (blepBefore(), on Apple's cores,
+     * see DSPARK_OSC_SHARED_QUOTIENT).
+     */
+    static DSPARK_OSC_MSVC_INLINE Phase blepAhead(Phase d) noexcept
+    {
+        // d held as it is: GCC would take one product d * d for this and
+        // for blepAfter(d) at the same edge, and then fuse it with neither.
+        DSPARK_OSC_ROUNDED(d);
+        Phase square = d * d;
+        DSPARK_OSC_ROUNDED(square);
+        return square;
+    }
+
+#if !DSPARK_OSC_SHARED_QUOTIENT
+    /** @brief polyBlep()'s residual just before an edge in the sample's own
+     *         place t = (phase - 1) / increment in (-1, 0), on Apple's cores
+     *         (see DSPARK_OSC_SHARED_QUOTIENT): t * t + t + t + 1, the square
+     *         fused with the sum after it, as the vector kernels fuse it. */
     static DSPARK_OSC_MSVC_INLINE Phase blepBefore(Phase t) noexcept
     {
-#if defined(DSPARK_OSC_APPLE_KERNELS)
   #pragma clang fp contract(on)
-#endif
-#if defined(DSPARK_OSC_X86_KERNELS)
-        Phase square = t * t;
-        DSPARK_OSC_ROUNDED(square);
-        return square + t + t + 1.0;
-#else
         return t * t + t + t + 1.0;
+    }
+#endif
+
+    /**
+     * @brief The residual of a sample just before an edge, @p ph its phase
+     *        relative to the edge and @p next the units of the phase the next
+     *        sample takes; where one quotient serves both samples
+     *        (DSPARK_OSC_SHARED_QUOTIENT), the residual of the sample after
+     *        the edge to @p after.
+     */
+    static DSPARK_OSC_INLINE Phase blepBeforeEdge([[maybe_unused]] Phase ph, [[maybe_unused]] std::uint64_t next,
+                                                  Phase inc, [[maybe_unused]] Phase& after) noexcept
+    {
+#if DSPARK_OSC_SHARED_QUOTIENT
+        const Phase d = phaseOf(next) / inc;
+        const Phase residual = blepAhead(d);
+        after = blepAfter(d);
+        return residual;
+#else
+        return blepBefore((ph - 1.0) / inc);
 #endif
     }
 
@@ -3710,6 +3784,9 @@ private:
         // too (see above). Elsewhere there are no such kernels to agree with,
         // and the expression is left whole (in a statement of its own the
         // square also changed how Clang compiled the branches around it).
+        // Just before an edge the residual takes the quotient of the sample
+        // after it (see blepAhead()), except on Apple's cores (see
+        // DSPARK_OSC_SHARED_QUOTIENT).
         if (phase < inc) [[unlikely]]
         {
             Phase t = phase / inc;
@@ -3723,12 +3800,10 @@ private:
         }
         else if (phase > 1.0 - inc) [[unlikely]]
         {
-            Phase t = (phase - 1.0) / inc;
-#if defined(DSPARK_OSC_X86_KERNELS)
-            Phase square = t * t;
-            DSPARK_OSC_ROUNDED(square);
-            return square + t + t + 1.0;
+#if DSPARK_OSC_SHARED_QUOTIENT
+            return blepAhead((phase - (1.0 - inc)) / inc);
 #else
+            Phase t = (phase - 1.0) / inc;
             return t * t + t + t + 1.0;
 #endif
         }

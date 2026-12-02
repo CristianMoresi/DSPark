@@ -18,28 +18,34 @@
 /// The PolyBLEP residual of every lane's phase x (`inc` the increment,
 /// `top` = 1 - inc): what Oscillator's polyBlep() returns for each,
 /// operation for operation, with the branch taken by a selection. One
-/// division a lane: the position over the increment is (x - c) / inc, c 0
-/// just after the discontinuity and 1 just before it, the same quotient the
-/// per-sample formula takes in either case. Each square is rounded on its
-/// own (a compiler fuses a vector product with the sum after it as readily
-/// as a scalar one), or fused with the sum after it where the per-sample
-/// formula fuses it (Clang on Apple's cores, see Oscillator.h).
+/// division a lane: (x - c) / inc, c 0 just after the discontinuity and
+/// `top` just before it (1 on Apple's cores), the same quotient the
+/// per-sample formula takes in either case (before it, the place of the
+/// sample after the edge, whose square is the residual; on Apple's cores the
+/// sample's own place). Each square is rounded on its own (a compiler
+/// fuses a vector product with the sum after it as readily as a scalar one),
+/// or fused with the sum after it where the per-sample formula fuses it
+/// (Clang on Apple's cores, see Oscillator.h).
 inline Vec<double, kVecWidth<double>>::V plainBlepOf(Vec<double, kVecWidth<double>>::V x, Vec<double, kVecWidth<double>>::V inc,
                                                      Vec<double, kVecWidth<double>>::V top) noexcept
 {
     using L = Vec<double, kVecWidth<double>>;
     const L::V one = L::set1(1.0), zero = L::set1(0.0);
     const L::M before = L::lt(top, x);
-    const L::V t = L::div(L::sub(x, L::select(before, one, zero)), inc);
-    // Just after: t + t - t * t - 1; just before: t * t + t + t + 1.
 #if defined(DSPARK_SIMD_NEON) && defined(DSPARK_OSC_APPLE_KERNELS)
+    // Apple's cores (DSPARK_OSC_SHARED_QUOTIENT off): c is 1 just before the
+    // discontinuity. Just after: t + t - t * t - 1; just before:
+    // t * t + t + t + 1.
+    const L::V t = L::div(L::sub(x, L::select(before, one, zero)), inc);
     const L::V after = vsubq_f64(vfmsq_f64(L::add(t, t), t, t), one);
     const L::V ahead = L::add(L::add(vfmaq_f64(t, t, t), t), one);
 #else
+    // Just after: t + t - t * t - 1; just before: t * t.
+    const L::V t = L::div(L::sub(x, L::select(before, top, zero)), inc);
     L::V square = L::mul(t, t);
     DSPARK_OSC_ROUNDED(square);
     const L::V after = L::sub(L::sub(L::add(t, t), square), one);
-    const L::V ahead = L::add(L::add(L::add(square, t), t), one);
+    const L::V ahead = square;
 #endif
     return L::select(L::lt(x, inc), after, L::select(before, ahead, zero));
 }

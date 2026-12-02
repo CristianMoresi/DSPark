@@ -6,6 +6,16 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator`, PolyBLEP vector kernels: the selections against zero, the
+  wrap of the falling edge's phase and the sign of its residual are taken
+  by masks (one bitwise operation each) instead of variable blends, which
+  cost three operations on some x86 cores; with MSVC the kernels' own phase
+  registers wrap so too. The output is the same, bit for bit. Square in
+  blocks of 512 at 48 kHz, ns per sample: EPYC 7763 1.22 -> 1.09, EPYC 9V74
+  1.29 -> 1.09, EPYC 9V45 0.81 -> 0.73 (blocks of 16: 1.98 -> 1.72 on the
+  7763); with MSVC 1.80 -> 1.42, the pulse 2.06 -> 1.65 and the saw
+  1.07 -> 0.87. `simd::Vec` gains `keep()`, `keepNot()` and
+  `negateUnless()` on every vector width.
 - `Oscillator`, PolyBLEP: the residual of the sample just before an edge is
   worked out from the quotient the sample after the edge takes, d = (phase
   - (1 - increment)) / increment, as d squared: the same polynomial, now

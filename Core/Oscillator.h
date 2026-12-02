@@ -62,6 +62,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -154,6 +155,19 @@
   #define DSPARK_OSC_TRIANGLE_APART 1
 #else
   #define DSPARK_OSC_TRIANGLE_APART 0
+#endif
+// Where the PolyBLEP block by the per-sample formula on the phase in units
+// goes (see polyLoopUnits()): in line in renderPolyOf(), except on MSVC,
+// where it ran faster in a function of its own (renderPolyUnits()) for every
+// waveform (2), and for the saw and the pulse in x86 builds with the AVX2
+// kernels (1): there those blocks are mostly the kernels', and the loop in
+// line made renderPoly() keep more registers for every way through it.
+#if defined(_MSC_VER) && !defined(__clang__)
+  #define DSPARK_OSC_UNITS_APART 2
+#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2))
+  #define DSPARK_OSC_UNITS_APART 1
+#else
+  #define DSPARK_OSC_UNITS_APART 0
 #endif
 
 // The kernel that writes a steady waveform as the sum of its harmonics
@@ -1076,6 +1090,178 @@ private:
         if (i < n) out[i] = plainNext<W>(ph, inc, width, dc, norm, tri);
     }
 
+    /**
+     * @brief polyLoop() on the phase in units of the grid: @p n samples from
+     *        the units @p at on (left at the phase after them), by @p du a
+     *        sample, the increment @p inc.
+     *
+     * Every sample is what plainValue() returns for it, bit for bit. Where
+     * its phase lies more than an increment from every edge, all its
+     * residuals are zero and that is the ramp (exact as a count of units)
+     * or the pulse's level less its dc, written as such (every sample, at
+     * an increment below the least that polyBlep() corrects). Which samples
+     * those are is found on the units, one integer comparison an edge: the
+     * phase the next sample takes, (u + du) wrapped, lies in (0, 2 du)
+     * exactly when u lies within an increment of the wrap, and then u below
+     * du is the side after it (polyBlep()'s first branch); likewise from
+     * the falling edge, on the grid (a width in double off it goes a few
+     * units wider, and polyBlep() decides). plainValue()'s sums take each
+     * residual where the sample lies near its edge: the other, zero, leaves
+     * the sum as it is.
+     */
+    template <Waveform W, class Tri>
+    DSPARK_OSC_INLINE void polyLoopUnits(T* out, int n, std::uint64_t& at, std::uint64_t du, Phase inc,
+                                         [[maybe_unused]] Tri& tri) noexcept
+    {
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        [[maybe_unused]] const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
+        // Near the wrap: (next - 1) below this (none below polyBlep()'s
+        // least increment).
+        const bool none = inc < 1e-10;
+        const std::uint64_t reach = none ? 0 : du + du - 1;
+        std::uint64_t u = at;
+        if constexpr (W == Waveform::Saw)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const std::uint64_t next = (u + du) & kMask;
+                if (next - 1 < reach)
+                {
+                    // plainValue()'s saw with the residual of the side of
+                    // the wrap the sample lies on.
+                    const Phase ph = phaseOf(u);
+                    const Phase b = (u < du) ? blepAfter(ph / inc) : blepBefore((ph - 1.0) / inc);
+                    out[i] = static_cast<T>(2.0 * ph - 1.0 - b);
+                }
+                else
+                {
+                    out[i] = static_cast<T>(static_cast<Phase>(static_cast<std::int64_t>(u + u) - static_cast<std::int64_t>(kCycleUnits))
+                                            * (1.0 / kGridUnits));
+                }
+                u = next;
+            }
+        }
+        else
+        {
+            // The level: a phase on the grid lies below the edge exactly when
+            // its units lie below edgeUnits_ (rounded up). The edge lies on
+            // the grid for the triangle and for a width in float (at least
+            // kMinPulseWidth, whose units are whole); the half phase is then
+            // the phase of the units h, exactly.
+            const std::uint64_t below = edgeUnits_;
+            constexpr bool kOnGrid = (W == Waveform::Triangle) || std::is_same_v<T, float>;
+            const bool fallOnGrid = kOnGrid || phaseOf(below) == static_cast<Phase>(width);
+            const Phase edgeAt = (W == Waveform::Square) ? static_cast<Phase>(width) : 0.5;
+            const std::uint64_t fallReach = none ? 0 : du + du + 4;
+            std::uint64_t h = (u + kCycleUnits - below) & kMask;
+            [[maybe_unused]] const T highOut = static_cast<T>(1.0 - static_cast<Phase>(dc));
+            [[maybe_unused]] const T lowOut = static_cast<T>(-1.0 - static_cast<Phase>(dc));
+            for (int i = 0; i < n; ++i)
+            {
+                const std::uint64_t next = (u + du) & kMask;
+                const std::uint64_t hNext = (h + du) & kMask;
+                const bool nearWrap = next - 1 < reach;
+                const bool nearFall = fallOnGrid ? (hNext - 1 < reach) : (((hNext + 2) & kMask) < fallReach);
+                if constexpr (W == Waveform::Square)
+                {
+                    if (!(nearWrap || nearFall))
+                    {
+                        out[i] = (u < below) ? highOut : lowOut;
+                        u = next;
+                        h = hNext;
+                        continue;
+                    }
+                }
+                // plainValue()'s sums, each residual where it is not zero
+                // (see above).
+                Phase raw = (u < below) ? 1.0 : -1.0;
+                if (nearWrap)
+                {
+                    const Phase ph = phaseOf(u);
+                    raw += (u < du) ? blepAfter(ph / inc) : blepBefore((ph - 1.0) / inc);
+                }
+                if (nearFall)
+                {
+                    const Phase ph = phaseOf(u);
+                    Phase halfPhase = ph + (1.0 - edgeAt);
+                    if (halfPhase >= 1.0) halfPhase -= 1.0;
+                    if (fallOnGrid)
+                        raw -= (h < du) ? blepAfter(halfPhase / inc) : blepBefore((halfPhase - 1.0) / inc);
+                    else
+                        raw -= polyBlep(halfPhase, inc);
+                }
+                if constexpr (W == Waveform::Square)
+                    out[i] = static_cast<T>(raw - static_cast<Phase>(dc));
+                else
+                    out[i] = triangleOutOf(raw, inc, norm, tri);
+                u = next;
+                h = hNext;
+            }
+        }
+        at = u;
+    }
+
+    /** @brief plainValue()'s triangle from its drive @p raw: the integrator
+     *         at the increment @p inc, normalized by @p norm. */
+    template <class Tri>
+    static DSPARK_OSC_INLINE T triangleOutOf(Phase raw, Phase inc, T norm, Tri& tri) noexcept
+    {
+        const double y = (inc > kTriangleSingleInc) ? tri.single(inc, 1.0 - inc, raw) : tri.step(inc, 1.0 - inc, raw);
+        return static_cast<T>(y) * norm;
+    }
+
+    /**
+     * @brief polyBlep()'s residual just after an edge, t = phase / increment
+     *        in [0, 1): the same expression as there (and so the same
+     *        rounding, on every target), written again rather than called
+     *        from there, where Clang laid out the branches otherwise.
+     */
+    static DSPARK_OSC_MSVC_INLINE Phase blepAfter(Phase t) noexcept
+    {
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+  #pragma clang fp contract(on)
+#endif
+#if defined(DSPARK_OSC_X86_KERNELS)
+        Phase square = t * t;
+        DSPARK_OSC_ROUNDED(square);
+        return t + t - square - 1.0;
+#else
+        return t + t - t * t - 1.0;
+#endif
+    }
+
+    /** @brief polyBlep()'s residual just before an edge, t = (phase - 1) /
+     *         increment in (-1, 0) (see blepAfter()). */
+    static DSPARK_OSC_MSVC_INLINE Phase blepBefore(Phase t) noexcept
+    {
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+  #pragma clang fp contract(on)
+#endif
+#if defined(DSPARK_OSC_X86_KERNELS)
+        Phase square = t * t;
+        DSPARK_OSC_ROUNDED(square);
+        return square + t + t + 1.0;
+#else
+        return t * t + t + t + 1.0;
+#endif
+    }
+
+    /** @brief The PolyBLEP block of the waveform W by the per-sample formula
+     *         on the phase in units (see polyLoopUnits()), out of line (see
+     *         DSPARK_OSC_UNITS_APART). */
+    template <Waveform W>
+    DSPARK_NOINLINE void renderPolyUnits(T* out, size_t n) noexcept
+    {
+        std::uint64_t u = blockUnits_;
+        if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
+        TriangleRun tri(tri_);
+        polyLoopUnits<W>(out, static_cast<int>(n), u, blockIncUnits(), phaseInc_, tri);
+        blockUnits_ = u;
+        blockPhase_ = phaseOf(u);
+        phase_ = blockPhase_;
+        if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+    }
+
     /** @brief TriangleStateOf::single() on the output @p last held in a
      *         register by the caller, the drive @p x, normalized by @p norm:
      *         the same sums, operation for operation. */
@@ -1255,13 +1441,26 @@ private:
                     return;
                 }
             }
-            // The per-sample formula with the state in registers, here: for
-            // a short block at a high pitch, what it costs is the samples.
-            Phase ph = phase_;
-            TriangleRun tri(tri_);
-            polyLoop<W>(out, static_cast<int>(n), ph, phaseInc_, tri);
-            phase_ = ph;
-            if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+            // The per-sample formula on the phase in units (see
+            // polyLoopUnits()), with the state in registers: for a short
+            // block at a high pitch, what it costs is the samples.
+            if constexpr (DSPARK_OSC_UNITS_APART == 2 || (DSPARK_OSC_UNITS_APART == 1 && W != Waveform::Triangle))
+            {
+                renderPolyUnits<W>(out, n);
+            }
+            else
+            {
+                // The phase in units as the last block left it, unless a
+                // sample or a setter has moved it since (see blockUnits_).
+                std::uint64_t u = blockUnits_;
+                if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
+                TriangleRun tri(tri_);
+                polyLoopUnits<W>(out, static_cast<int>(n), u, blockIncUnits(), phaseInc_, tri);
+                blockUnits_ = u;
+                blockPhase_ = phaseOf(u);
+                phase_ = blockPhase_;
+                if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+            }
         }
     }
 
@@ -2290,6 +2489,28 @@ private:
         std::uint64_t units = unitsOf(edge);
         if (phaseOf(units) < edge) ++units;
         return units;
+    }
+
+    /** @brief A phase or an increment on the grid below 1, in units of it,
+     *         with no conversion: the significand of 1 + x, which holds it
+     *         exactly (an addition and a move where unitsOf() takes a product
+     *         and a conversion, on the way into a block). */
+    [[nodiscard]] static std::uint64_t unitsOnGrid(Phase x) noexcept
+    {
+        return std::bit_cast<std::uint64_t>(1.0 + x) - std::bit_cast<std::uint64_t>(1.0);
+    }
+
+    /** @brief The increment in units for a block: as the last block took
+     *         it, unless a setter has changed it since (a setter that sets
+     *         the pitch it had leaves the block nothing to wait for). */
+    [[nodiscard]] DSPARK_OSC_INLINE std::uint64_t blockIncUnits() noexcept
+    {
+        if (phaseInc_ != blockInc_) [[unlikely]]
+        {
+            blockInc_ = phaseInc_;
+            blockIncUnits_ = unitsOnGrid(phaseInc_);
+        }
+        return blockIncUnits_;
     }
 
     /** @brief A phase or an increment on the grid, in units of it. */
@@ -3691,6 +3912,8 @@ private:
     Phase    perCycle_   = 0.0;      ///< 1 / increment (see samplesPerCycle()).
     std::uint64_t blockUnits_ = 0;   ///< The phase in grid units as the last block left it.
     Phase    blockPhase_ = 0.0;      ///< The phase blockUnits_ stands for (its key).
+    std::uint64_t blockIncUnits_ = 0;   ///< The increment in grid units as the last block took it.
+    Phase    blockInc_ = 0.0;        ///< The increment blockIncUnits_ stands for (its key).
     std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
     std::uint64_t quietReach_ = kCycleUnits / 2;   ///< Half a stretch between discontinuities (see quietTableBlock()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).

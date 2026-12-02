@@ -2443,8 +2443,8 @@ template <typename T>
     for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
         for (const AA mode : { AA::MinBLEP, AA::PolyBLEP })
             for (const double rate : { 48000.0, 44100.0 })
-                for (const double f : { 0.0, 0.37, 27.5, 440.0, 1234.5678, 2600.0, 5000.0, 7000.0, 9600.0, 11000.0, 19000.0,
-                                        23990.0 })
+                for (const double f : { 0.0, 1e-6, 0.37, 27.5, 440.0, 1234.5678, 2600.0, 5000.0, 7000.0, 9600.0, 11000.0,
+                                        19000.0, 23990.0 })
                     for (const double width : { 0.5, 0.07, 0.93 })
                     {
                         if (width != 0.5 && wave != WF::Square) continue;

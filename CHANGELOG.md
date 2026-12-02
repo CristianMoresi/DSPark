@@ -6,6 +6,18 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator::processBlock()`, PolyBLEP: a block of 16 to 31 samples goes
+  on the vector kernels with four doubles to a register (AVX2) where a call
+  repays its cost against the block's own loop: the saw from 0.05 of a
+  cycle a sample up to an eighth and from 0.21, the pulse from a
+  sixteenth. On Apple's cores the saw, the pulse and the triangle's drive
+  run on two-lane NEON kernels in blocks of 32 or more. Every sample is the
+  same as before. At 48 kHz in blocks of 16, ns per sample before and
+  after: saw at 5274 Hz 2.66 -> 1.16 on x64 (AMD EPYC 9V74), 2.98 -> 1.63
+  on an Intel Xeon 8573C, 3.77 -> 1.65 with MSVC; square at 3520 Hz 2.42 ->
+  1.67 (EPYC 9V74) and 3.71 -> 2.49 (MSVC). In blocks of 64 on Apple M2
+  Pro: square at 7040 Hz 2.80 -> 1.59, triangle 2.88 -> 2.19; saw at 7040
+  Hz on Neoverse N2 1.85 -> 1.64.
 - `Oscillator`: a steady note written as the sum of its harmonics runs its
   passes with the harmonics there are, not in whole passes of seven; six
   to a pass with MSVC on x86, where seven no longer fitted its registers;

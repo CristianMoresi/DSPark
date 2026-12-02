@@ -735,70 +735,80 @@ private:
     /// sample is next to a discontinuity, which the kernels do not take).
     static constexpr int kPolyQuiet = 3;
 
-    /// Increments above which a PolyBLEP block of kPolyShortBlock samples or
-    /// more of the saw, the pulse and the triangle goes on the vector kernels
-    /// (see plainBlepWide()); below them by stretches. The triangle's drive
-    /// on them pays on Apple's cores only (see triangleLanes()): elsewhere
-    /// the two-lane drive costs more instructions a sample than the
-    /// per-sample formula with its branches.
+    /**
+     * @brief Where each way of writing a PolyBLEP block pays, for one
+     *        waveform (see polyWay()).
+     *
+     * Chosen from a sweep of every way over the increments, in blocks of 16,
+     * 64 and 512 with the pitch steady and moved before every block, and from
+     * the cells of a fixed set of notes, on several processors of each
+     * target: where they disagree, the bounds that are slower on none. A
+     * block shorter than kPolyShortBlock goes by processBlock()'s own loop up
+     * to `own`, on the vector kernels above `shortVector`, through the
+     * per-sample formula on the phase in units between. A longer block that
+     * spans `ownSpan` cycles at most (and lies below kBlockSawInc or
+     * kBlockPulseInc) goes by processBlock()'s own loop; another on the vector
+     * kernels above `midVector` (`longVector` from kPolyLongBlock samples),
+     * through the formula on the units above `midUnits` (`longUnits`), by
+     * stretches below.
+     */
+    struct PolyBounds
+    {
+        Phase own, shortVector, midUnits, midVector, longUnits, longVector, ownSpan;
+    };
+    /// A bound no increment reaches.
+    static constexpr Phase kPolyNever = 1.0;
+    /// The bounds by kernel set (without the vector kernels, then with them,
+    /// see plainBlepWide()) and waveform (saw, pulse, triangle). The triangle
+    /// never takes the vector kernels: its leaky integrator runs one sample
+    /// at a time, and the formula on the units costs less there.
 #if defined(DSPARK_OSC_APPLE_KERNELS)
-    static constexpr Phase kPolyVectorInc[3] = { 0.12, 0.1, 0.1 };
-    /// The pulse whose edges lie closer than two increments (see
-    /// polyApart()): both residuals on every lane.
-    static constexpr Phase kPolyVectorTightInc = 0.13;
-    /// The triangle's in blocks shorter than kPolyLongBlock.
-    static constexpr Phase kPolyTriangleMidInc = 0.08;
-    /// The saw's in blocks of kPolyLongBlock samples or more.
-    static constexpr Phase kPolyVectorSawLongInc = 0.14;
-#else
-    static constexpr Phase kPolyVectorInc[3] = { 1.0 / 18.0, 1.0 / 20.0, 1.0 };
-    static constexpr Phase kPolyVectorTightInc = 1.0 / 20.0;
-    static constexpr Phase kPolyTriangleMidInc = 1.0;
-    static constexpr Phase kPolyVectorSawLongInc = 1.0 / 18.0;
-#endif
-    /// The same for blocks of kPlainBlepRun to kPolyShortBlock samples, which
-    /// processBlock() sends to renderPoly() from these increments (see
-    /// polyLimit_): above them a call of the kernels repays its fixed cost
-    /// against processBlock()'s own loop.
-#if defined(DSPARK_OSC_APPLE_KERNELS)
-    // None on Apple's cores: a block there that follows a change of pitch
-    // pays some 20 ns more on the kernels than in processBlock()'s own loop
-    // (a pitch moved every block of 16 ran 20 to 35 % slower).
-    static constexpr Phase kPolyVectorShortInc[3] = { 1.0, 1.0, 1.0 };
-#else
-    static constexpr Phase kPolyVectorShortInc[3] = { 0.05, 1.0 / 16.0, 1.0 };
-#endif
-    /// The saw's such blocks between these two increments go by the
-    /// per-sample formula one sample at a time, as before: above an eighth
-    /// (kBlockSawInc), where processBlock() no longer takes its own loop, a
-    /// core with a fast predictor runs that formula as fast as the kernels'
-    /// call costs (measured on a Xeon 6975P), up to where the corrections of
-    /// nearly every sample repay the call everywhere.
-    static constexpr Phase kPolySawShortLoopInc[2] = { 1.0 / 8.0, 0.21 };
-    /// Blocks from which the triangle's threshold is kPolyVectorInc[2].
-    static constexpr size_t kPolyLongBlock = 128;
-    /// Whether the triangle's drive goes on the vector kernels at all.
-#if defined(DSPARK_OSC_APPLE_KERNELS)
-    static constexpr bool kPolyTriangleLanes = true;
-#else
-    static constexpr bool kPolyTriangleLanes = false;
-#endif
-    /// Discontinuities a block of kPolyShortBlock samples or more holds at
-    /// most, on average, to go by processBlock()'s own loop (stretches found
-    /// one at a time, see kPolySpanPerLimit): for so few, walking the edges'
-    /// windows costs more.
-    static constexpr Phase kPolyShortEdges = 3.0;
-    /// Increments above which, with fewer lanes (and for the triangle on
-    /// every kernel set), a PolyBLEP block goes through the per-sample
-    /// formula one sample at a time: there nearly every sample is next to an
-    /// edge, and the stretches cost more than the formula's branches. Below
-    /// them by stretches.
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-    static constexpr Phase kPolyLoopInc[3] = { 0.25, 0.2, 0.2 };
+    static constexpr PolyBounds kPolyBounds[2][3] = {
+        { { 1.0 / 32.0, kPolyNever, 0.06, kPolyNever, 0.1, kPolyNever, 1.25 },
+          { 0.01, kPolyNever, 0.02, kPolyNever, 0.04, kPolyNever, 0.5 },
+          { 1.0 / 32.0, kPolyNever, 1.0 / 32.0, kPolyNever, 0.035, kPolyNever, 0.5 } },
+        { { 1.0 / 32.0, kPolyNever, 0.06, kPolyNever, 0.1, kPolyNever, 1.25 },
+          { 0.01, kPolyNever, 0.02, 0.2, 0.04, 0.2, 0.5 },
+          { 1.0 / 32.0, kPolyNever, 1.0 / 32.0, kPolyNever, 0.035, kPolyNever, 0.5 } } };
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    static constexpr Phase kPolyLoopInc[3] = { 0.12, 0.13, 0.12 };
+    static constexpr PolyBounds kPolyBounds[2][3] = {
+        { { 0.035, kPolyNever, 0.07, kPolyNever, 0.1, kPolyNever, 1.25 },
+          { 0.02, kPolyNever, 0.045, kPolyNever, 0.06, kPolyNever, 0.5 },
+          { 1.0 / 32.0, kPolyNever, 1.0 / 32.0, kPolyNever, 0.045, kPolyNever, 0.5 } },
+        { { 0.035, kPolyNever, 0.07, kPolyNever, 0.1, kPolyNever, 1.25 },
+          { 0.02, kPolyNever, 0.045, kPolyNever, 0.06, kPolyNever, 0.5 },
+          { 1.0 / 32.0, kPolyNever, 1.0 / 32.0, kPolyNever, 0.045, kPolyNever, 0.5 } } };
 #else
-    static constexpr Phase kPolyLoopInc[3] = { 0.12, 0.1, 0.08 };
+    static constexpr PolyBounds kPolyBounds[2][3] = {
+        { { 0.04, kPolyNever, 0.055, kPolyNever, 0.075, kPolyNever, 3.0 },
+          { 0.02, kPolyNever, 0.085, kPolyNever, 0.085, kPolyNever, 0.5 },
+          { 1.0 / 32.0, kPolyNever, 1.0 / 32.0, kPolyNever, 0.045, kPolyNever, 1.5 } },
+        { { 0.05, 0.05, 1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0, 3.0 },
+          { 1.0 / 16.0, 1.0 / 16.0, 0.05, 0.05, 0.05, 0.05, 0.5 },
+          { 1.0 / 32.0, kPolyNever, 1.0 / 32.0, kPolyNever, 0.045, kPolyNever, 1.5 } } };
+#endif
+    /// The pulse whose edges lie closer than two increments (see
+    /// polyApart()) takes both residuals on every lane: on the kernels in
+    /// longer blocks only from this increment.
+    static constexpr Phase kPolyVectorTightInc = 1.0 / 20.0;
+    /// The saw's short blocks between these two increments go by the
+    /// per-sample formula on the units where the kernels would take them:
+    /// above an eighth, a core with a fast predictor runs that formula as
+    /// fast as the kernels' call costs (measured on a Xeon 6975P), up to
+    /// where the corrections of nearly every sample repay the call
+    /// everywhere.
+    static constexpr Phase kPolySawShortLoopInc[2] = { 1.0 / 8.0, 0.21 };
+    /// Blocks from which the long bounds hold.
+    static constexpr size_t kPolyLongBlock = 128;
+    /// Whether polyWay() sends a short block to the per-sample formula before
+    /// any other test: on Apple's cores, where no short block takes the
+    /// kernels, the block function so laid out ran up to a tenth faster;
+    /// elsewhere the tests in the order below did (the per-sample loop in
+    /// line in an x86 build without the AVX2 kernels up to a fifth).
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    static constexpr bool kPolyShortFirst = true;
+#else
+    static constexpr bool kPolyShortFirst = false;
 #endif
 
     /** @brief Which way a PolyBLEP block of @p n samples of the waveform W
@@ -807,53 +817,47 @@ private:
     [[nodiscard]] static int polyWay(Phase inc, size_t n, [[maybe_unused]] double width) noexcept
     {
         constexpr int w = (W == Waveform::Saw) ? 0 : (W == Waveform::Square) ? 1 : 2;
-        // Asked about from kPlainBlepRun samples only.
-        const bool wide = n >= kPlainBlepRun && detail::plainBlepWide();
-        // The triangle takes the kernels on Apple's cores only: elsewhere its
-        // way is chosen as before, with no test that could never pass.
-        if constexpr (W != Waveform::Triangle || kPolyTriangleLanes)
+        // Where the build has no vector kernels this is known when it is
+        // compiled, and their ways drop out of the code. The order of the
+        // tests decides how the compiler lays out the block function around
+        // the per-sample loop in line (see kPolyShortFirst).
+        const bool wide = detail::plainBlepWide();
+        const PolyBounds& b = kPolyBounds[wide ? 1 : 0][w];
+        if constexpr (kPolyShortFirst)
         {
-            if (wide)
+            if (n < kPolyShortBlock) return kPolyLoop;
+        }
+        if constexpr (W != Waveform::Triangle)
+        {
+            if (wide && n >= kPlainBlepRun)
             {
-                Phase from = (n < kPolyShortBlock) ? kPolyVectorShortInc[w] : kPolyVectorInc[w];
-                if constexpr (W == Waveform::Saw)
+                if (n < kPolyShortBlock)
                 {
-                    if (n >= kPolyLongBlock) from = kPolyVectorSawLongInc;
+                    if (inc > b.shortVector)
+                    {
+                        bool take = true;
+                        if constexpr (W == Waveform::Saw)
+                            take = !(inc > kPolySawShortLoopInc[0] && inc <= kPolySawShortLoopInc[1]);
+                        if (take) return kPolyVector;
+                    }
                 }
-                if constexpr (W == Waveform::Triangle)
+                else if (inc > ((n < kPolyLongBlock) ? b.midVector : b.longVector))
                 {
-                    if (n >= kPolyShortBlock && n < kPolyLongBlock) from = kPolyTriangleMidInc;
-                }
-                if constexpr (W == Waveform::Saw)
-                {
-                    if (n < kPolyShortBlock && inc > kPolySawShortLoopInc[0] && inc <= kPolySawShortLoopInc[1])
-                        from = 1.0;
-                }
-                if (inc > from)
-                {
-                    // A pulse whose edges lie closer than two increments
-                    // takes both residuals on every lane: from a higher
-                    // pitch (asked about only here, out of the way of the
-                    // blocks below).
-                    bool take = true;
-                    if constexpr (W == Waveform::Square)
-                        take = n < kPolyShortBlock || inc > kPolyVectorTightInc || polyApart(width, inc);
-                    if (take) return kPolyVector;
+                    if constexpr (W == Waveform::Saw) return kPolyVector;
+                    else if (inc > kPolyVectorTightInc || polyApart(width, inc)) return kPolyVector;
                 }
             }
-            // Below the pitch where nearly every sample is next to a
-            // discontinuity (processBlock() sends a block here from
-            // polyLimit_, lower than that where the kernels may take a short
-            // block): as processBlock() writes it itself, unless it holds many
-            // of them (see polySpan_).
+            // processBlock() sends a short block here from `own` (see
+            // polyLimit_).
             constexpr Phase limit = (W == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
             if (inc <= limit
-                && (n < kPolyShortBlock || static_cast<Phase>(static_cast<std::int64_t>(n)) * inc <= kPolySpanPerLimit * limit))
+                && ((n < kPolyShortBlock) ? inc <= b.own
+                                          : static_cast<Phase>(static_cast<std::int64_t>(n)) * inc <= b.ownSpan))
                 return kPolyQuiet;
         }
         // polyStretches() takes increments below a third of a cycle.
         if (n < kPolyShortBlock || !(inc < 0.3)) return kPolyLoop;
-        if (inc > kPolyLoopInc[w] && (!wide || W == Waveform::Triangle)) return kPolyLoop;
+        if (inc > ((n < kPolyLongBlock) ? b.midUnits : b.longUnits)) return kPolyLoop;
         return kPolyStretches;
     }
 
@@ -1336,81 +1340,6 @@ private:
         if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
     }
 
-    /** @brief TriangleStateOf::single() on the output @p last held in a
-     *         register by the caller, the drive @p x, normalized by @p norm:
-     *         the same sums, operation for operation. */
-    static DSPARK_OSC_INLINE T triangleOut(double& last, double inc, double leak, double x, T norm) noexcept
-    {
-        double drive = inc * x;
-        DSPARK_OSC_ROUNDED(drive);
-        last = leak * last + drive;
-        return static_cast<T>(last) * norm;
-    }
-
-    /**
-     * @brief renderPolyRun() for the triangle on the vector kernels: the
-     *        drive of a register's samples at a time, every branch of the
-     *        per-sample formula taken by a selection (plainBlepValue() of the
-     *        square of half width with no dc: Kind 1, or 2 where its edges
-     *        lie apart), and the integrator over them one sample at a time:
-     *        @p n samples from the grid units @p u on, by @p du a sample. The
-     *        increment lies above kTriangleSingleInc.
-     *
-     * The build's own kernels, in line: the integrator stays out of the
-     * AVX2+FMA region, where a compiler would fuse its product with its sum
-     * as the per-sample path does not. No branch of the drive waits on a
-     * division, and the integrator's chain runs on.
-     */
-    template <int Kind, class Tri>
-    DSPARK_OSC_INLINE void triangleLanes(T* out, int n, std::uint64_t u, std::uint64_t du, Phase inc, Tri& tri) noexcept
-    {
-#if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
-        using L = simd::Vec<double, simd::kVecWidth<double>>;
-        using V = L::V;
-        constexpr int kWidth = simd::kVecWidth<double>;
-        const V incV = L::set1(inc), edge = L::set1(0.5), off = L::set1(0.0);
-        const std::uint64_t turn = static_cast<std::uint64_t>(kWidth) * du;
-#if defined(DSPARK_SIMD_NEON)
-        const std::uint64_t lanes = du;   // the lanes formed from it (see plainBlepLanes())
-#else
-        const std::uint64_t* const lanes = laneSteps_.data();
-#endif
-        const double leak = 1.0 - inc;
-        const T norm = triNorm_;
-        // The recursion's state in a register of its own (see triangleOut()).
-        double last = tri.last;
-        int k = 0;
-        for (; k + kWidth <= n; k += kWidth, u += turn)
-        {
-            const V d = simd::plainBlepValue<Kind>(simd::plainBlepLanes(u, lanes), incV, edge, off);
-            out[k] = triangleOut(last, inc, leak, simd::plainBlepLane<0>(d), norm);
-            out[k + 1] = triangleOut(last, inc, leak, simd::plainBlepLane<1>(d), norm);
-            if constexpr (kWidth == 4)
-            {
-                out[k + 2] = triangleOut(last, inc, leak, simd::plainBlepLane<2>(d), norm);
-                out[k + 3] = triangleOut(last, inc, leak, simd::plainBlepLane<3>(d), norm);
-            }
-        }
-        if (k < n)
-        {
-            const V d = simd::plainBlepValue<Kind>(simd::plainBlepLanes(u, lanes), incV, edge, off);
-            const int left = n - k;
-            out[k] = triangleOut(last, inc, leak, simd::plainBlepLane<0>(d), norm);
-            if (left > 1) out[k + 1] = triangleOut(last, inc, leak, simd::plainBlepLane<1>(d), norm);
-            if constexpr (kWidth == 4)
-            {
-                if (left > 2) out[k + 2] = triangleOut(last, inc, leak, simd::plainBlepLane<2>(d), norm);
-            }
-        }
-        tri.last = last;
-#else
-        // No vector kernels: never asked for here (see plainBlepWide()).
-        Phase ph = phaseOf(u & (kCycleUnits - 1));
-        (void) du;
-        polyLoop<Waveform::Triangle>(out, n, ph, inc, tri);
-#endif
-    }
-
     /**
      * @brief processBlock() for the PolyBLEP waveform W: what @p n calls of
      *        getNextSample() return, bit for bit, and the state they leave.
@@ -1419,8 +1348,8 @@ private:
      * worked out only for the samples next to an edge, where the branches
      * the formula takes come in a pattern. Way kPolyVector (see
      * plainBlepWide()): every sample's formula with its branches taken by
-     * selections on the vector kernels (detail/PolyBlepKernels.inl), the
-     * triangle's drive so (see triangleLanes()).
+     * selections on the vector kernels (detail/PolyBlepKernels.inl): the
+     * saw and the pulse only.
      */
     template <Waveform W, int Way>
     DSPARK_NOINLINE void renderPolyRun(T* out, size_t n) noexcept
@@ -1458,18 +1387,14 @@ private:
                     polyStretches<W>(out + i, m, at, du, inc, perCycle * (1.0 / kGridUnits), apart, tri);
                 }
             }
-            else if constexpr (W != Waveform::Triangle)
+            else
             {
+                static_assert(W != Waveform::Triangle, "the triangle never takes the vector kernels");
                 const double dc = (W == Waveform::Square) ? static_cast<double>(pulseDc_) : 0.0;
                 const std::uint64_t* const steps = laneSteps_.data();
                 if constexpr (W == Waveform::Saw) detail::plainBlepRun<0>(out + i, m, at, du, steps, inc, width, dc);
                 else if (apart) detail::plainBlepRun<2>(out + i, m, at, du, steps, inc, width, dc);
                 else detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
-            }
-            else
-            {
-                if (apart) triangleLanes<2>(out + i, m, at, du, inc, tri);
-                else triangleLanes<1>(out + i, m, at, du, inc, tri);
             }
         }
         phase_ = phaseOf((u + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1));
@@ -1492,7 +1417,7 @@ private:
         {
             // Off Apple's cores the triangle never takes these two ways: its
             // function stays as it was (grown, its loop below ran slower).
-            if constexpr (W != Waveform::Triangle || kPolyTriangleLanes)
+            if constexpr (W != Waveform::Triangle)
             {
                 if (way == kPolyVector)
                 {
@@ -1582,12 +1507,10 @@ private:
     }
 #endif
 
-    /// Blocks shorter than this go as processBlock() wrote them before the
-    /// edges' windows: by stretches found one at a time up to kBlockSawInc
-    /// and kBlockPulseInc, through the per-sample formula above (with four
-    /// lanes, the saw and the pulse on the vector kernels from kPlainBlepRun
-    /// samples). For so few samples walking the windows costs more than it
-    /// saves.
+    /// Blocks shorter than this never go by the edges' windows (stretches):
+    /// for so few samples walking them costs more than it saves. They go by
+    /// processBlock()'s own loop, through the per-sample formula or on the
+    /// vector kernels (see kPolyBounds).
     static constexpr size_t kPolyShortBlock = 32;
 
     /** @brief getNextSample() for the PolyBLEP waveform as set, for
@@ -1730,11 +1653,10 @@ public:
         const std::uint8_t path = blockPath_;
         if (path == kPathPoly)
         {
-            // Above polyLimit_ (where nearly every sample is next to a
-            // discontinuity, or lower where the vector kernels take a short
-            // block, see refreshBlockPath()), and a block with many of them
-            // (see polySpan_), by renderPoly(); the others by stretches found
-            // one at a time and the samples next to a discontinuity, here.
+            // Above polyLimit_, and a longer block that spans more than
+            // polySpan_ cycles (see kPolyBounds), by renderPoly(); the others
+            // by stretches found one at a time and the samples next to a
+            // discontinuity, here.
             // The second test is laid out of the way of short blocks: their
             // path costs one comparison more. (This function stays this
             // small: grown, it is no longer inlined into a caller's loop.)
@@ -1810,13 +1732,6 @@ private:
     /// gain from it.
     static constexpr Phase kBlockSawInc = 1.0 / 8.0;
     static constexpr Phase kBlockPulseInc = 1.0 / 16.0;
-    /// A block of kPolyShortBlock samples or more that spans more cycles than
-    /// this many times polyLimit_ (polySpan_) goes by renderPoly():
-    /// kPolyShortEdges discontinuities on average, for the saw (one a cycle,
-    /// its limit an eighth) and the pulse (two, a sixteenth) alike.
-    static constexpr Phase kPolySpanPerLimit = kPolyShortEdges / kBlockSawInc;
-    static_assert(kPolyShortEdges / kBlockSawInc == (kPolyShortEdges / 2.0) / kBlockPulseInc,
-                  "one span for the saw and the pulse");
     /// Shortest block the PolyBLEP vector kernels write (see polyWay()).
     static constexpr size_t kPlainBlepRun = 16;
     /// kPolyGuard in units of the phase grid, rounded up.
@@ -2069,13 +1984,12 @@ private:
     {
         if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
         else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
-        // polySpan_ from the pitch where nearly every sample is next to a
-        // discontinuity; polyLimit_ the pitch from which a short block goes
-        // on the vector kernels where they pay, that one where they do not.
-        const Phase limit = (waveform_ == Waveform::Saw) ? kBlockSawInc : kBlockPulseInc;
-        polySpan_ = kPolySpanPerLimit * limit;
+        // polyLimit_ and polySpan_: below them processBlock() writes a
+        // PolyBLEP block itself (see kPolyBounds).
         const int way = (waveform_ == Waveform::Saw) ? 0 : (waveform_ == Waveform::Square) ? 1 : 2;
-        polyLimit_ = detail::plainBlepWide() ? std::min(limit, kPolyVectorShortInc[way]) : limit;
+        const PolyBounds& bounds = kPolyBounds[detail::plainBlepWide() ? 1 : 0][way];
+        polyLimit_ = bounds.own;
+        polySpan_ = bounds.ownSpan;
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
         const auto w = static_cast<std::uint8_t>(waveform_);
@@ -3968,7 +3882,7 @@ private:
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
-    Phase    polySpan_   = kPolySpanPerLimit * kBlockPulseInc;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop (in the padding before tri_).
+    Phase    polySpan_   = 0.0;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop (in the padding before tri_).
     TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
 
     // Set up by prepare() and the setters.

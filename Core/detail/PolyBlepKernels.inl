@@ -1,8 +1,8 @@
 // DSPark -- Professional Audio DSP Framework
 // Copyright (c) 2026 Cristian Moresi -- MIT License
 
-// PolyBlepKernels.inl - the PolyBLEP saw and pulse (and the triangle's drive)
-// written several samples at a time, on the vector abstraction of
+// PolyBlepKernels.inl - the PolyBLEP saw and pulse written several samples
+// at a time, on the vector abstraction of
 // detail/SimdVec.inl. Written once and included once per instruction set
 // into the namespace of that copy of Vec (no include guard on purpose):
 // Oscillator.h includes it into dspark::simd
@@ -67,28 +67,6 @@ template <int W = kVecWidth<double>>
 inline void plainBlepStore(double* out, typename Vec<double, W>::V v) noexcept
 {
     Vec<double, W>::store(out, v);
-}
-
-/// Lane K of a register, as a double in a register: a register stored and
-/// read back lane by lane kept a loop over the lanes waiting.
-template <int K, int W = kVecWidth<double>>
-inline double plainBlepLane(typename Vec<double, W>::V v) noexcept
-{
-#if defined(DSPARK_SIMD_NEON)
-    return vgetq_lane_f64(v, K & 1);
-#else
-  #if defined(DSPARK_SIMD_AVX) || defined(DSPARK_SIMD_DISPATCH_AVX2)
-    if constexpr (W == 4)
-    {
-        const __m128d half = (K < 2) ? _mm256_castpd256_pd128(v) : _mm256_extractf128_pd(v, 1);
-        return (K % 2 == 0) ? _mm_cvtsd_f64(half) : _mm_cvtsd_f64(_mm_unpackhi_pd(half, half));
-    }
-    else
-  #endif
-    {
-        return (K % 2 == 0) ? _mm_cvtsd_f64(v) : _mm_cvtsd_f64(_mm_unpackhi_pd(v, v));
-    }
-#endif
 }
 
 #if defined(DSPARK_SIMD_NEON)

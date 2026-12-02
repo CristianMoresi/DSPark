@@ -2533,6 +2533,80 @@ DSPARK_TEST(Oscillator_processBlock_matches_getNextSample_bit_for_bit)
     simd::setRuntimeDispatch(dispatch);
 }
 
+namespace {
+
+// Mismatches of processBlock() against getNextSample() for the PolyBLEP
+// waveform `wave` (pulse width `width`) at increments k / 200 of a cycle
+// (k = 1 .. 70), in blocks of `block` samples, the pitch steady or moved a
+// little before every block.
+template <typename T>
+[[nodiscard]] long polyWayMismatches(typename Oscillator<T>::Waveform wave, double width, int block, bool moved)
+{
+    using Osc = Oscillator<T>;
+    long bad = 0;
+    std::vector<T> a(static_cast<size_t>(block)), b(static_cast<size_t>(block));
+    for (int k = 1; k <= 70; ++k)
+    {
+        const double f = 48000.0 * k / 200.0;
+        Osc single, blocked;
+        for (Osc* o : { &single, &blocked })
+        {
+            o->prepare(48000.0);
+            o->setWaveform(wave);
+            o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+            o->setPulseWidth(static_cast<T>(width));
+            o->setFrequency(static_cast<T>(f));
+            o->reset();
+        }
+        for (int j = 0; j < 1024 / block + 2; ++j)
+        {
+            if (moved)
+            {
+                const auto g = static_cast<T>(f * (1.0 + 0.0005 * (j % 16)));
+                single.setFrequency(g);
+                blocked.setFrequency(g);
+            }
+            for (auto& v : a) v = single.getNextSample();
+            blocked.processBlock(b.data(), b.size());
+            for (size_t i = 0; i < a.size(); ++i)
+                if (sampleBits(a[i]) != sampleBits(b[i])) ++bad;
+            if (sampleBits(single.getPhase()) != sampleBits(blocked.getPhase())) ++bad;
+        }
+    }
+    return bad;
+}
+
+} // namespace
+
+// processBlock() takes one of several ways for a PolyBLEP block (its own
+// loop, stretches between the edges' windows, the per-sample formula on the
+// phase in units, the vector kernels), chosen from bounds on the increment
+// and the block's length. Every way gives what getNextSample() gives, bit for
+// bit: the increment swept in steps of 1/200 of a cycle across all the
+// bounds, in blocks of 16, 64 and 512, with the pitch steady and moved before
+// every block, on both kernel sets.
+DSPARK_TEST(Oscillator_PolyBLEP_blocks_match_samples_across_every_way_bound)
+{
+    using WF = Oscillator<float>::Waveform;
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        for (const int block : { 16, 64, 512 })
+            for (const bool moved : { false, true })
+            {
+                bad += polyWayMismatches<float>(WF::Saw, 0.5, block, moved);
+                bad += polyWayMismatches<float>(WF::Square, 0.5, block, moved);
+                bad += polyWayMismatches<float>(WF::Square, 0.1, block, moved);
+                bad += polyWayMismatches<float>(WF::Triangle, 0.5, block, moved);
+                bad += polyWayMismatches<double>(Oscillator<double>::Waveform::Square, 0.1, block, moved);
+            }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
+
 // getNextSample() takes its way from one byte kept with the settings (the
 // waveform, the correction, hard sync, the sum of harmonics). After any of
 // them changes and a reset(), it must give what an oscillator set that way

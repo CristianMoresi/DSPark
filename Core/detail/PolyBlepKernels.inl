@@ -17,7 +17,9 @@
 
 /// The PolyBLEP residual of every lane's phase x (`inc` the increment,
 /// `top` = 1 - inc): what Oscillator's polyBlep() returns for each,
-/// operation for operation, with the branch taken by a selection. One
+/// operation for operation, with the branch taken by a selection (where one
+/// side is zero, by a mask: a variable blend costs three operations on some
+/// x86 cores, a mask one). One
 /// division a lane: (x - c) / inc, c 0 just after the discontinuity and
 /// `top` just before it (1 on Apple's cores), the same quotient the
 /// per-sample formula takes in either case (before it, the place of the
@@ -30,24 +32,24 @@ inline Vec<double, kVecWidth<double>>::V plainBlepOf(Vec<double, kVecWidth<doubl
                                                      Vec<double, kVecWidth<double>>::V top) noexcept
 {
     using L = Vec<double, kVecWidth<double>>;
-    const L::V one = L::set1(1.0), zero = L::set1(0.0);
+    const L::V one = L::set1(1.0);
     const L::M before = L::lt(top, x);
 #if defined(DSPARK_SIMD_NEON) && defined(DSPARK_OSC_APPLE_KERNELS)
     // Apple's cores (DSPARK_OSC_SHARED_QUOTIENT off): c is 1 just before the
     // discontinuity. Just after: t + t - t * t - 1; just before:
     // t * t + t + t + 1.
-    const L::V t = L::div(L::sub(x, L::select(before, one, zero)), inc);
+    const L::V t = L::div(L::sub(x, L::keep(before, one)), inc);
     const L::V after = vsubq_f64(vfmsq_f64(L::add(t, t), t, t), one);
     const L::V ahead = L::add(L::add(vfmaq_f64(t, t, t), t), one);
 #else
     // Just after: t + t - t * t - 1; just before: t * t.
-    const L::V t = L::div(L::sub(x, L::select(before, top, zero)), inc);
+    const L::V t = L::div(L::sub(x, L::keep(before, top)), inc);
     L::V square = L::mul(t, t);
     DSPARK_OSC_ROUNDED(square);
     const L::V after = L::sub(L::sub(L::add(t, t), square), one);
     const L::V ahead = square;
 #endif
-    return L::select(L::lt(x, inc), after, L::select(before, ahead, zero));
+    return L::select(L::lt(x, inc), after, L::keep(before, ahead));
 }
 
 /// A register's samples to `out`, converted to float in the register.
@@ -163,8 +165,10 @@ inline typename Vec<double, W>::V plainBlepLanes(std::uint64_t u, const std::uin
  * plainBlepOf()), bit for bit. Kind 2 takes one division a lane: a lane is
  * near one edge at most, so only that edge's residual can be other than
  * zero, and the formula's sum with the other one's zero is the same sum
- * without it (the falling edge's is subtracted, which adding its negation
- * equals).
+ * without it (the falling edge's is subtracted, which adding it with its
+ * sign flipped equals: a zero so flipped added to the level of 1 or -1 gives
+ * the level too). The wrap of the falling edge's phase subtracts 1 or 0,
+ * which is the same sum.
  */
 template <int Kind>
 inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<double>>::V q, Vec<double, kVecWidth<double>>::V inc,
@@ -183,7 +187,7 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
     {
         const V level = L::select(L::lt(q, edge), one, L::set1(-1.0));
         V half = L::add(q, L::sub(one, edge));
-        half = L::select(L::lt(half, one), half, L::sub(half, one));
+        half = L::sub(half, L::keepNot(L::lt(half, one), one));
         if constexpr (Kind == 1)
         {
             const V raw = L::add(level, plainBlepOf(q, inc, top));
@@ -193,7 +197,7 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
         {
             const auto nearWrap = L::either(L::lt(q, inc), L::lt(top, q));
             const V b = plainBlepOf(L::select(nearWrap, q, half), inc, top);
-            return L::sub(L::add(level, L::select(nearWrap, b, L::sub(L::set1(0.0), b))), off);
+            return L::sub(L::add(level, L::negateUnless(nearWrap, b)), off);
         }
     }
 }
@@ -207,7 +211,10 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
  * by the samples of two at once: every sum is exact on the grid and below 2,
  * so every lane holds the phase the per-sample recursion reaches. Two
  * registers a turn, each moving on by both: the phases' chain of sums and
- * selections is half as long.
+ * selections is half as long. A register wraps by a selection, and with MSVC
+ * by subtracting 1 or 0 (the same sum): there the kernels ran a fifth faster
+ * so, while elsewhere the subtraction lengthens the chain and slowed the saw
+ * (4 to 5 % on x64, 9 to 11 % on Apple's cores).
  */
 template <int Kind, typename Out>
 inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, const std::uint64_t* steps, double inc,
@@ -232,10 +239,17 @@ inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, 
     {
         plainBlepStore(out + i, plainBlepValue<Kind>(p, incV, edge, off));
         plainBlepStore(out + i + kWidth, plainBlepValue<Kind>(r, incV, edge, off));
+#if defined(_MSC_VER) && !defined(__clang__)
+        p = L::add(p, step);
+        p = L::sub(p, L::keepNot(L::lt(p, one), one));
+        r = L::add(r, step);
+        r = L::sub(r, L::keepNot(L::lt(r, one), one));
+#else
         p = L::add(p, step);
         p = L::select(L::lt(p, one), p, L::sub(p, one));
         r = L::add(r, step);
         r = L::select(L::lt(r, one), r, L::sub(r, one));
+#endif
     }
     if (i + kWidth <= n)
     {

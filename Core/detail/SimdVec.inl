@@ -89,10 +89,13 @@ struct Vec<float, 4>
     /// Comparisons give a mask M (all bits of a lane set where it holds; false
     /// where an operand is not a number); both() and either() combine two,
     /// any() tells whether a lane is set and select() takes a where the mask
-    /// is set, b elsewhere. maxOf(a, b) is std::max(a, b): a unless a < b, so
-    /// a value that is not a number is ignored in b and kept in a.
-    /// maxNum(a, b) is the larger of two numbers in one instruction; with a
-    /// value that is not a number its result depends on the target.
+    /// is set, b elsewhere. keep(m, a) is select(m, a, +0) and keepNot(m, a)
+    /// select(m, +0, a), each a single bitwise operation; negateUnless(m, a)
+    /// is a with its sign bit flipped where the mask is clear (-a, and -0 for
+    /// +0). maxOf(a, b) is std::max(a, b): a unless a < b, so a value that is
+    /// not a number is ignored in b and kept in a. maxNum(a, b) is the larger
+    /// of two numbers in one instruction; with a value that is not a number
+    /// its result depends on the target.
     using M = __m128;
     static V abs(V v) noexcept { return _mm_andnot_ps(_mm_set1_ps(-0.0f), v); }
     static V div(V a, V b) noexcept { return _mm_div_ps(a, b); }
@@ -104,6 +107,9 @@ struct Vec<float, 4>
     static M either(M a, M b) noexcept { return _mm_or_ps(a, b); }
     static bool any(M m) noexcept { return _mm_movemask_ps(m) != 0; }
     static V select(M m, V a, V b) noexcept { return _mm_or_ps(_mm_and_ps(m, a), _mm_andnot_ps(m, b)); }
+    static V keep(M m, V a) noexcept { return _mm_and_ps(m, a); }
+    static V keepNot(M m, V a) noexcept { return _mm_andnot_ps(m, a); }
+    static V negateUnless(M m, V a) noexcept { return _mm_xor_ps(a, _mm_andnot_ps(m, _mm_set1_ps(-0.0f))); }
     static V reverse(V v) noexcept { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 1, 2, 3)); }
     /// Transposes W vectors in place: v[k] receives lane k of each, in order.
     static void transpose(V* v) noexcept
@@ -182,6 +188,9 @@ struct Vec<double, 2>
     static M either(M a, M b) noexcept { return _mm_or_pd(a, b); }
     static bool any(M m) noexcept { return _mm_movemask_pd(m) != 0; }
     static V select(M m, V a, V b) noexcept { return _mm_or_pd(_mm_and_pd(m, a), _mm_andnot_pd(m, b)); }
+    static V keep(M m, V a) noexcept { return _mm_and_pd(m, a); }
+    static V keepNot(M m, V a) noexcept { return _mm_andnot_pd(m, a); }
+    static V negateUnless(M m, V a) noexcept { return _mm_xor_pd(a, _mm_andnot_pd(m, _mm_set1_pd(-0.0))); }
     static V reverse(V v) noexcept { return _mm_shuffle_pd(v, v, 1); }
     /// transpose() as in Vec<float, 4>.
     static void transpose(V* v) noexcept
@@ -262,10 +271,13 @@ struct Vec<float, 4>
     /// Comparisons give a mask M (all bits of a lane set where it holds; false
     /// where an operand is not a number); both() and either() combine two,
     /// any() tells whether a lane is set and select() takes a where the mask
-    /// is set, b elsewhere. maxOf(a, b) is std::max(a, b): a unless a < b, so
-    /// a value that is not a number is ignored in b and kept in a.
-    /// maxNum(a, b) is the larger of two numbers in one instruction; with a
-    /// value that is not a number its result depends on the target.
+    /// is set, b elsewhere. keep(m, a) is select(m, a, +0) and keepNot(m, a)
+    /// select(m, +0, a), each a single bitwise operation; negateUnless(m, a)
+    /// is a with its sign bit flipped where the mask is clear (-a, and -0 for
+    /// +0). maxOf(a, b) is std::max(a, b): a unless a < b, so a value that is
+    /// not a number is ignored in b and kept in a. maxNum(a, b) is the larger
+    /// of two numbers in one instruction; with a value that is not a number
+    /// its result depends on the target.
     using M = uint32x4_t;
     static V abs(V v) noexcept { return vabsq_f32(v); }
     static V div(V a, V b) noexcept { return vdivq_f32(a, b); }
@@ -277,6 +289,12 @@ struct Vec<float, 4>
     static M either(M a, M b) noexcept { return vorrq_u32(a, b); }
     static bool any(M m) noexcept { return vmaxvq_u32(m) != 0; }
     static V select(M m, V a, V b) noexcept { return vbslq_f32(m, a, b); }
+    static V keep(M m, V a) noexcept { return vreinterpretq_f32_u32(vandq_u32(m, vreinterpretq_u32_f32(a))); }
+    static V keepNot(M m, V a) noexcept { return vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(a), m)); }
+    static V negateUnless(M m, V a) noexcept
+    {
+        return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(a), vbicq_u32(vdupq_n_u32(0x80000000u), m)));
+    }
     static V reverse(V v) noexcept { const V r = vrev64q_f32(v); return vextq_f32(r, r, 2); }
     /// Transposes W vectors in place: v[k] receives lane k of each, in order.
     static void transpose(V* v) noexcept
@@ -346,6 +364,12 @@ struct Vec<double, 2>
     static M either(M a, M b) noexcept { return vorrq_u64(a, b); }
     static bool any(M m) noexcept { return (vgetq_lane_u64(m, 0) | vgetq_lane_u64(m, 1)) != 0; }
     static V select(M m, V a, V b) noexcept { return vbslq_f64(m, a, b); }
+    static V keep(M m, V a) noexcept { return vreinterpretq_f64_u64(vandq_u64(m, vreinterpretq_u64_f64(a))); }
+    static V keepNot(M m, V a) noexcept { return vreinterpretq_f64_u64(vbicq_u64(vreinterpretq_u64_f64(a), m)); }
+    static V negateUnless(M m, V a) noexcept
+    {
+        return vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(a), vbicq_u64(vdupq_n_u64(0x8000000000000000ull), m)));
+    }
     static V reverse(V v) noexcept { return vextq_f64(v, v, 1); }
     /// transpose() as in Vec<float, 4>.
     static void transpose(V* v) noexcept
@@ -441,6 +465,9 @@ struct Vec<float, 8>
     static M either(M a, M b) noexcept { return _mm256_or_ps(a, b); }
     static bool any(M m) noexcept { return _mm256_movemask_ps(m) != 0; }
     static V select(M m, V a, V b) noexcept { return _mm256_blendv_ps(b, a, m); }
+    static V keep(M m, V a) noexcept { return _mm256_and_ps(m, a); }
+    static V keepNot(M m, V a) noexcept { return _mm256_andnot_ps(m, a); }
+    static V negateUnless(M m, V a) noexcept { return _mm256_xor_ps(a, _mm256_andnot_ps(m, _mm256_set1_ps(-0.0f))); }
     static V reverse(V v) noexcept
     {
 #if defined(DSPARK_VEC_AVX2)
@@ -632,6 +659,9 @@ struct Vec<double, 4>
     static M either(M a, M b) noexcept { return _mm256_or_pd(a, b); }
     static bool any(M m) noexcept { return _mm256_movemask_pd(m) != 0; }
     static V select(M m, V a, V b) noexcept { return _mm256_blendv_pd(b, a, m); }
+    static V keep(M m, V a) noexcept { return _mm256_and_pd(m, a); }
+    static V keepNot(M m, V a) noexcept { return _mm256_andnot_pd(m, a); }
+    static V negateUnless(M m, V a) noexcept { return _mm256_xor_pd(a, _mm256_andnot_pd(m, _mm256_set1_pd(-0.0))); }
     static V reverse(V v) noexcept
     {
 #if defined(DSPARK_VEC_AVX2)

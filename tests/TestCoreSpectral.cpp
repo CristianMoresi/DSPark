@@ -26,6 +26,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1128,6 +1129,59 @@ DSPARK_TEST(FFT_vectors_transpose_their_lanes_and_subtract_a_product)
                                     simd::kVecNarrowWidth<float>>();
     checkTransposeAndNegatedProduct<simd::Vec<double, simd::kVecNarrowWidth<double>>, double,
                                     simd::kVecNarrowWidth<double>>();
+}
+
+// A mask keeps a lane or clears it to +0 (keep(), and keepNot() the other
+// way round) and leaves a lane or flips its sign bit (negateUnless()): bit
+// for bit what select() gives with a zero and the negation, signed zeros
+// included, for every split of the lanes. Widths of the build's baseline with
+// masks (more than one lane).
+template <typename O, typename T, int W>
+static void checkMaskedLanes()
+{
+    if constexpr (W > 1)
+    {
+        using Bits = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+        constexpr Bits kSign = Bits(1) << (8 * sizeof(T) - 1);
+        const auto bits = [](T x) noexcept {
+            Bits b = 0;
+            std::memcpy(&b, &x, sizeof(T));
+            return b;
+        };
+        const T values[4] = { static_cast<T>(1.5), static_cast<T>(-2.25), static_cast<T>(0.0),
+                              -static_cast<T>(0.0) };
+        bool ok = true;
+        for (int split = 0; split <= W; ++split)
+        {
+            T a[8] = {}, index[8] = {}, kept[8] = {}, dropped[8] = {}, flipped[8] = {}, chosen[8] = {};
+            for (int j = 0; j < W; ++j)
+            {
+                a[j] = values[(j + split) & 3];
+                index[j] = static_cast<T>(j);
+            }
+            const auto m = O::lt(O::load(index), O::set1(static_cast<T>(split)));   // lanes below split
+            O::store(kept, O::keep(m, O::load(a)));
+            O::store(dropped, O::keepNot(m, O::load(a)));
+            O::store(flipped, O::negateUnless(m, O::load(a)));
+            O::store(chosen, O::select(m, O::load(a), O::set1(static_cast<T>(0.0))));
+            for (int j = 0; j < W; ++j)
+            {
+                const bool set = j < split;
+                ok = ok && bits(kept[j]) == (set ? bits(a[j]) : Bits(0)) && bits(kept[j]) == bits(chosen[j]);
+                ok = ok && bits(dropped[j]) == (set ? Bits(0) : bits(a[j]));
+                ok = ok && bits(flipped[j]) == (set ? bits(a[j]) : (bits(a[j]) ^ kSign));
+            }
+        }
+        EXPECT_TRUE(ok);
+    }
+}
+
+DSPARK_TEST(SIMD_vectors_keep_clear_and_flip_lanes_by_a_mask)
+{
+    checkMaskedLanes<simd::Vec<float, simd::kVecWidth<float>>, float, simd::kVecWidth<float>>();
+    checkMaskedLanes<simd::Vec<double, simd::kVecWidth<double>>, double, simd::kVecWidth<double>>();
+    checkMaskedLanes<simd::Vec<float, simd::kVecNarrowWidth<float>>, float, simd::kVecNarrowWidth<float>>();
+    checkMaskedLanes<simd::Vec<double, simd::kVecNarrowWidth<double>>, double, simd::kVecNarrowWidth<double>>();
 }
 
 // Along a vector of 32 bytes the step that joins the lanes holds the bins of

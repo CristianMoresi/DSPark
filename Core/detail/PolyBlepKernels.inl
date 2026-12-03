@@ -243,4 +243,251 @@ inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, 
     }
 }
 
+/**
+ * @brief The increments of the frequencies f[0 .. n), each what Oscillator's
+ *        setFrequency() makes of it: in units of the phase grid (`du`) and
+ *        as a phase (`inc`), `most` the largest in units. False where one is
+ *        NaN or below `least` units (no residual there), and then nothing
+ *        written is to be relied on.
+ *
+ * The frequency clamped to [0, `top`] in its own type, times `scale` (the
+ * reciprocal of the sample rate times 2^52, the exact product of the two),
+ * at most 2^51 (half a cycle), plus one half, truncated: the per-sample
+ * formula's steps on the same values (its product times a power of two is
+ * this one exactly, and every step after it is exact), so the units and the
+ * increment it reaches, bit for bit. Past n the arrays are padded to a whole
+ * register (units 0, increment one half) for movingBlepKernel().
+ */
+template <int W = kVecWidth<double>, typename F>
+inline bool movingBlepUnits(const F* f, int n, double scale, F top, double least, std::uint64_t* du, double* inc,
+                            double& most) noexcept
+{
+    constexpr double kCap = 2251799813685248.0;   // 2^51
+    constexpr double kTwoTo52 = 4503599627370496.0;
+    constexpr double kUnit = 1.0 / kTwoTo52;
+    int i = 0;
+    bool bad = false;
+    double best = 0.0;
+#if defined(DSPARK_SIMD_NEON)
+    {
+        const float64x2_t scaleV = vdupq_n_f64(scale), capV = vdupq_n_f64(kCap), halfV = vdupq_n_f64(0.5);
+        const float64x2_t leastV = vdupq_n_f64(least), unitV = vdupq_n_f64(kUnit);
+        uint64x2_t low = vdupq_n_u64(0), ordered = vdupq_n_u64(~std::uint64_t(0));
+        uint32x2_t orderedF = vdup_n_u32(~std::uint32_t(0));
+        float64x2_t mostV = vdupq_n_f64(0.0);
+        for (; i + 2 <= n; i += 2)
+        {
+            float64x2_t x;
+            if constexpr (std::is_same_v<F, float>)
+            {
+                const float32x2_t v = vld1_f32(f + i);
+                orderedF = vand_u32(orderedF, vceq_f32(v, v));
+                x = vcvt_f64_f32(vmin_f32(vmax_f32(v, vdup_n_f32(0.0f)), vdup_n_f32(top)));
+            }
+            else
+            {
+                const float64x2_t v = vld1q_f64(f + i);
+                ordered = vandq_u64(ordered, vceqq_f64(v, v));
+                x = vminq_f64(vmaxq_f64(v, vdupq_n_f64(0.0)), vdupq_n_f64(top));
+            }
+            const uint64x2_t k = vcvtq_u64_f64(vaddq_f64(vminq_f64(vmulq_f64(x, scaleV), capV), halfV));
+            const float64x2_t t = vcvtq_f64_u64(k);
+            low = vorrq_u64(low, vcltq_f64(t, leastV));
+            mostV = vmaxq_f64(mostV, t);
+            vst1q_f64(inc + i, vmulq_f64(t, unitV));
+            vst1q_u64(du + i, k);
+        }
+        bad = (vgetq_lane_u64(low, 0) | vgetq_lane_u64(low, 1)) != 0
+              || (vgetq_lane_u64(ordered, 0) & vgetq_lane_u64(ordered, 1)) != ~std::uint64_t(0)
+              || (vget_lane_u32(orderedF, 0) & vget_lane_u32(orderedF, 1)) != ~std::uint32_t(0);
+        best = std::max(vgetq_lane_f64(mostV, 0), vgetq_lane_f64(mostV, 1));
+    }
+#else
+    constexpr long long kTwoTo52Bits = 0x4330000000000000LL;
+  #if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if constexpr (W == 4)
+    {
+        const __m256d scaleV = _mm256_set1_pd(scale), capV = _mm256_set1_pd(kCap), halfV = _mm256_set1_pd(0.5);
+        const __m256d leastV = _mm256_set1_pd(least), unitV = _mm256_set1_pd(kUnit), magicV = _mm256_set1_pd(kTwoTo52);
+        const __m256i magicBits = _mm256_set1_epi64x(kTwoTo52Bits);
+        __m256d flags = _mm256_setzero_pd(), mostV = _mm256_setzero_pd();
+        __m128 flagsF = _mm_setzero_ps();
+        for (; i + 4 <= n; i += 4)
+        {
+            __m256d x;
+            if constexpr (std::is_same_v<F, float>)
+            {
+                const __m128 v = _mm_loadu_ps(f + i);
+                flagsF = _mm_or_ps(flagsF, _mm_cmpunord_ps(v, v));
+                x = _mm256_cvtps_pd(_mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(top)));
+            }
+            else
+            {
+                const __m256d v = _mm256_loadu_pd(f + i);
+                flags = _mm256_or_pd(flags, _mm256_cmp_pd(v, v, _CMP_UNORD_Q));
+                x = _mm256_min_pd(_mm256_max_pd(v, _mm256_setzero_pd()), _mm256_set1_pd(top));
+            }
+            const __m256d t = _mm256_round_pd(_mm256_add_pd(_mm256_min_pd(_mm256_mul_pd(x, scaleV), capV), halfV),
+                                              _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            flags = _mm256_or_pd(flags, _mm256_cmp_pd(t, leastV, _CMP_LT_OQ));
+            mostV = _mm256_max_pd(mostV, t);
+            _mm256_storeu_pd(inc + i, _mm256_mul_pd(t, unitV));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i),
+                                _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(t, magicV)), magicBits));
+        }
+        bad = (_mm256_movemask_pd(flags) | _mm_movemask_ps(flagsF)) != 0;
+        const __m128d pair = _mm_max_pd(_mm256_castpd256_pd128(mostV), _mm256_extractf128_pd(mostV, 1));
+        best = std::max(_mm_cvtsd_f64(pair), _mm_cvtsd_f64(_mm_unpackhi_pd(pair, pair)));
+    }
+    else
+  #endif
+    {
+        // No rounding instruction in SSE2: y + 2^52 holds y rounded to the
+        // nearest integer in its low bits, one less where that rounded up.
+        const __m128d scaleV = _mm_set1_pd(scale), capV = _mm_set1_pd(kCap), halfV = _mm_set1_pd(0.5);
+        const __m128d leastV = _mm_set1_pd(least), unitV = _mm_set1_pd(kUnit), magicV = _mm_set1_pd(kTwoTo52);
+        const __m128d oneV = _mm_set1_pd(1.0);
+        const __m128i magicBits = _mm_set1_epi64x(kTwoTo52Bits);
+        __m128d flags = _mm_setzero_pd(), mostV = _mm_setzero_pd();
+        __m128 flagsF = _mm_setzero_ps();
+        for (; i + 2 <= n; i += 2)
+        {
+            __m128d x;
+            if constexpr (std::is_same_v<F, float>)
+            {
+                const __m128 v = _mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(f + i)));
+                flagsF = _mm_or_ps(flagsF, _mm_cmpunord_ps(v, v));
+                x = _mm_cvtps_pd(_mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(top)));
+            }
+            else
+            {
+                const __m128d v = _mm_loadu_pd(f + i);
+                flags = _mm_or_pd(flags, _mm_cmpunord_pd(v, v));
+                x = _mm_min_pd(_mm_max_pd(v, _mm_setzero_pd()), _mm_set1_pd(top));
+            }
+            const __m128d y = _mm_add_pd(_mm_min_pd(_mm_mul_pd(x, scaleV), capV), halfV);
+            const __m128d s = _mm_add_pd(y, magicV);
+            const __m128d over = _mm_cmpgt_pd(_mm_sub_pd(s, magicV), y);
+            const __m128d t = _mm_sub_pd(_mm_sub_pd(s, magicV), _mm_and_pd(over, oneV));
+            flags = _mm_or_pd(flags, _mm_cmplt_pd(t, leastV));
+            mostV = _mm_max_pd(mostV, t);
+            _mm_storeu_pd(inc + i, _mm_mul_pd(t, unitV));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(du + i),
+                             _mm_add_epi64(_mm_sub_epi64(_mm_castpd_si128(s), magicBits), _mm_castpd_si128(over)));
+        }
+        bad = (_mm_movemask_pd(flags) | _mm_movemask_ps(flagsF)) != 0;
+        best = std::max(_mm_cvtsd_f64(mostV), _mm_cvtsd_f64(_mm_unpackhi_pd(mostV, mostV)));
+    }
+#endif
+    if (bad) return false;
+    for (; i < n; ++i)
+    {
+        const F v = f[i];
+        if (v != v) return false;
+        const double y = std::min(static_cast<double>(std::clamp(v, F(0), top)) * scale, kCap) + 0.5;
+        const std::int64_t k = static_cast<std::int64_t>(y);
+        const double t = static_cast<double>(k);
+        if (t < least) return false;
+        best = std::max(best, t);
+        inc[i] = t * kUnit;
+        du[i] = static_cast<std::uint64_t>(k);
+    }
+    for (; i % W != 0; ++i)
+    {
+        inc[i] = 0.5;
+        du[i] = 0;
+    }
+    most = best;
+    return true;
+}
+
+/**
+ * @brief A register of phases for a pitch that moves: lane k holds the phase
+ *        of the grid units u + du[0] + ... + du[k - 1], wrapped (du each
+ *        sample's own increment in units, see movingBlepUnits()).
+ *
+ * A prefix sum of integers across the register and the conversion of a count
+ * of units below 2^52 to the double it is, all exact, as in plainBlepLanes().
+ */
+template <int W = kVecWidth<double>>
+inline typename Vec<double, W>::V movingBlepLanes(std::uint64_t u, const std::uint64_t* du) noexcept
+{
+    constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
+    constexpr double kUnit = 1.0 / 4503599627370496.0;
+#if defined(DSPARK_SIMD_NEON)
+    const uint64x2_t d = vld1q_u64(du);
+    const uint64x2_t before = vextq_u64(vdupq_n_u64(0), d, 1);
+    const uint64x2_t x = vandq_u64(vaddq_u64(vdupq_n_u64(u), before), vdupq_n_u64(kMask));
+    return vmulq_f64(vcvtq_f64_u64(x), vdupq_n_f64(kUnit));
+#else
+    constexpr long long kTwoTo52Bits = 0x4330000000000000LL;
+  #if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if constexpr (W == 4)
+    {
+        // The sums of the lanes up to each (by one lane, then by two), less
+        // the lane's own.
+        const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(du));
+        const __m256i byOne = _mm256_add_epi64(
+            d, _mm256_blend_epi32(_mm256_permute4x64_epi64(d, _MM_SHUFFLE(2, 1, 0, 0)), _mm256_setzero_si256(), 0x03));
+        const __m256i upTo = _mm256_add_epi64(byOne, _mm256_permute2x128_si256(byOne, byOne, 0x08));
+        const __m256i before = _mm256_sub_epi64(upTo, d);
+        const __m256i x = _mm256_and_si256(_mm256_add_epi64(_mm256_set1_epi64x(static_cast<long long>(u)), before),
+                                           _mm256_set1_epi64x(static_cast<long long>(kMask)));
+        const __m256d v = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(x, _mm256_set1_epi64x(kTwoTo52Bits))),
+                                        _mm256_set1_pd(4503599627370496.0));
+        return _mm256_mul_pd(v, _mm256_set1_pd(kUnit));
+    }
+    else
+  #endif
+    {
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(du));
+        const __m128i x = _mm_and_si128(_mm_add_epi64(_mm_set1_epi64x(static_cast<long long>(u)), _mm_slli_si128(d, 8)),
+                                        _mm_set1_epi64x(static_cast<long long>(kMask)));
+        const __m128d v = _mm_sub_pd(_mm_castsi128_pd(_mm_or_si128(x, _mm_set1_epi64x(kTwoTo52Bits))),
+                                     _mm_set1_pd(4503599627370496.0));
+        return _mm_mul_pd(v, _mm_set1_pd(kUnit));
+    }
+#endif
+}
+
+/**
+ * @brief n samples of plainBlepValue() for a pitch that moves, from the grid
+ *        units `u` on: sample k at the units u + du[0] + ... + du[k - 1]
+ *        (wrapped) and at its own increment inc[k] (from movingBlepUnits()),
+ *        each what setFrequency() and getNextSample() return for it, bit for
+ *        bit. Returns the units after the n samples.
+ *
+ * plainBlepValue() takes the increment as a register: each lane is the
+ * per-sample formula at its own. The units move on by a register's sum of
+ * increments at a time (integer sums, exact).
+ */
+template <int Kind, typename Out>
+inline std::uint64_t movingBlepKernel(Out* out, int n, std::uint64_t u, const std::uint64_t* du, const double* inc,
+                                      double width, double dc) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    constexpr int kWidth = kVecWidth<double>;
+    constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
+    const L::V edge = L::set1(width), off = L::set1(dc);
+    int i = 0;
+    for (; i + kWidth <= n; i += kWidth)
+    {
+        plainBlepStore(out + i, plainBlepValue<Kind>(movingBlepLanes(u, du + i), L::load(inc + i), edge, off));
+        std::uint64_t sum = du[i];
+        for (int k = 1; k < kWidth; ++k) sum += du[i + k];
+        u = (u + sum) & kMask;
+    }
+    if (i < n)
+    {
+        alignas(32) double lane[kWidth];
+        L::store(lane, plainBlepValue<Kind>(movingBlepLanes(u, du + i), L::load(inc + i), edge, off));
+        for (int k = 0; i + k < n; ++k)
+        {
+            out[i + k] = static_cast<Out>(lane[k]);
+            u = (u + du[i + k]) & kMask;
+        }
+    }
+    return u;
+}
+
 #endif

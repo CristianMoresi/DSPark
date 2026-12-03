@@ -78,7 +78,29 @@
         // MSVC accepts AVX2/FMA intrinsics in any function.
         #define DSPARK_SIMD_AVX2_BEGIN
         #define DSPARK_SIMD_AVX2_END
+        // Without /arch:AVX it encodes the code around them, and a kernel's
+        // saving and restoring of xmm6 to xmm15, without VEX; run while the
+        // upper halves of the registers are in use, such code cost 130 ns a
+        // call on an EPYC 7763 and twice its own time on an EPYC 9V74. The
+        // vzeroupper that should end a kernel's 256-bit steps MSVC may move
+        // ahead of a 256-bit reload of a value it keeps across it, which
+        // leaves them in use again. A kernel whose last step is a store
+        // clears them there (DSPARK_SIMD_AVX2_LEAVE()); one that hands
+        // scalars back to such code keeps to 128-bit registers
+        // (DSPARK_SIMD_AVX2_NARROW).
+        #define DSPARK_SIMD_AVX2_LEAVE() _mm256_zeroupper()
+        #define DSPARK_SIMD_AVX2_NARROW 1
     #endif
+#endif
+// Where an AVX2 kernel clears the upper halves of the registers after its
+// last vector step, and whether one that hands scalars back keeps to 128-bit
+// registers (see above); nothing for the compilers that insert the
+// vzeroupper themselves. Only in code that runs on the AVX2 copy.
+#if !defined(DSPARK_SIMD_AVX2_LEAVE)
+    #define DSPARK_SIMD_AVX2_LEAVE() static_cast<void>(0)
+#endif
+#if !defined(DSPARK_SIMD_AVX2_NARROW)
+    #define DSPARK_SIMD_AVX2_NARROW 0
 #endif
 
 // --- AVX2 without FMA --------------------------------------------------------

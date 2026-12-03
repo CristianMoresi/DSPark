@@ -319,10 +319,13 @@ inline __m128i movingUnitsOf(__m128d y, __m128d half, __m128d magic, __m128i mag
  * zero (AVX2), by the conversion's own (NEON, which saturates), and in SSE2
  * as movingUnitsOf() does. NEON's least and largest carry a NaN on; on x86
  * they pass one over, and the sum of the frequencies, NaN with any of them,
- * tells it (also, and harmlessly, with infinities of both signs).
+ * tells it (also, and harmlessly, with infinities of both signs). Narrow
+ * keeps the AVX2 copy to 128-bit registers, for code MSVC builds without
+ * /arch:AVX (see DSPARK_SIMD_AVX2_NARROW); MSVC forces the function into its
+ * callers, so that a kernel's own clears the upper halves after it.
  */
-template <int W = kVecWidth<double>, typename F>
-inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi) noexcept
+template <int W = kVecWidth<double>, bool Narrow = false, typename F>
+DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi) noexcept
 {
     F least = f[0], most = f[0];
     bool clean = true;
@@ -373,8 +376,66 @@ inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F&
     constexpr double kTwoTo52 = 4503599627370496.0;
     constexpr long long kTwoTo52Bits = 0x4330000000000000LL;
   #if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
-    // Only where the AVX2 types are declared (see plainBlepLanes()).
-    if constexpr (W == 4)
+    // Only where the AVX2 types are declared (see plainBlepLanes()). Narrow:
+    // the steps of the SSE2 kernel below, each product's units by a rounding
+    // toward zero.
+    if constexpr (W == 4 && Narrow)
+    {
+        const __m128d s = _mm_set1_pd(scale), half = _mm_set1_pd(0.5), magic = _mm_set1_pd(kTwoTo52);
+        const __m128i magicBits = _mm_set1_epi64x(kTwoTo52Bits);
+        if constexpr (std::is_same_v<F, float>)
+        {
+            if (n >= 4)
+            {
+                __m128 mn = _mm_loadu_ps(f), mx = mn, sum = _mm_setzero_ps();
+                for (; i + 4 <= n; i += 4)
+                {
+                    const __m128 v = _mm_loadu_ps(f + i);
+                    mn = _mm_min_ps(mn, v);
+                    mx = _mm_max_ps(mx, v);
+                    sum = _mm_add_ps(sum, v);
+                    __m128d y0 = _mm_mul_pd(_mm_cvtps_pd(v), s);
+                    __m128d y1 = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(v, v)), s);
+                    DSPARK_OSC_ROUNDED(y0);
+                    DSPARK_OSC_ROUNDED(y1);
+                    const __m128d t0 = _mm_round_pd(_mm_add_pd(y0, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+                    const __m128d t1 = _mm_round_pd(_mm_add_pd(y1, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(du + i),
+                                     _mm_sub_epi64(_mm_castpd_si128(_mm_add_pd(t0, magic)), magicBits));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(du + i + 2),
+                                     _mm_sub_epi64(_mm_castpd_si128(_mm_add_pd(t1, magic)), magicBits));
+                }
+                least = movingLeastOf(mn);
+                most = movingMostOf(mx);
+                const float total = movingSumOf(sum);
+                clean = total == total;
+            }
+        }
+        else
+        {
+            if (n >= 2)
+            {
+                __m128d mn = _mm_loadu_pd(f), mx = mn, sum = _mm_setzero_pd();
+                for (; i + 2 <= n; i += 2)
+                {
+                    const __m128d v = _mm_loadu_pd(f + i);
+                    mn = _mm_min_pd(mn, v);
+                    mx = _mm_max_pd(mx, v);
+                    sum = _mm_add_pd(sum, v);
+                    __m128d y = _mm_mul_pd(v, s);
+                    DSPARK_OSC_ROUNDED(y);
+                    const __m128d t = _mm_round_pd(_mm_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(du + i),
+                                     _mm_sub_epi64(_mm_castpd_si128(_mm_add_pd(t, magic)), magicBits));
+                }
+                least = movingLeastOf(mn);
+                most = movingMostOf(mx);
+                const double total = movingSumOf(sum);
+                clean = total == total;
+            }
+        }
+    }
+    else if constexpr (W == 4)
     {
         const __m256d s = _mm256_set1_pd(scale), half = _mm256_set1_pd(0.5), magic = _mm256_set1_pd(kTwoTo52);
         const __m256i magicBits = _mm256_set1_epi64x(kTwoTo52Bits);
@@ -767,12 +828,22 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
     {
         const int m = (whole - c < kRun) ? whole - c : kRun;
         F lo, hi;
-        if (!movingPrepare(f + c, m, s.scale, du, lo, hi)) return c;
+        // Each way out clears the upper halves (see DSPARK_SIMD_AVX2_LEAVE();
+        // MSVC forces movingPrepare() in, which leaves no call in the loop).
+        if (!movingPrepare(f + c, m, s.scale, du, lo, hi))
+        {
+            if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
+            return c;
+        }
         double least = static_cast<double>(lo) * s.scale;
         double most = static_cast<double>(hi) * s.scale;
         DSPARK_OSC_ROUNDED(least);
         DSPARK_OSC_ROUNDED(most);
-        if (!(least >= s.least) || !(static_cast<double>(hi) <= s.top) || !(most <= 2251799813685248.0)) return c;
+        if (!(least >= s.least) || !(static_cast<double>(hi) <= s.top) || !(most <= 2251799813685248.0))
+        {
+            if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
+            return c;
+        }
         // Both in range: the units of the least and of the largest increment.
         const std::uint64_t low = static_cast<std::uint64_t>(static_cast<std::int64_t>(least + 0.5));
         const std::uint64_t top = static_cast<std::uint64_t>(static_cast<std::int64_t>(most + 0.5));
@@ -816,6 +887,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
         }
         last = du[m - 1];
     }
+    if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
     return whole;
 }
 

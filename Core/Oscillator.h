@@ -348,12 +348,15 @@ inline std::uint64_t movingUnitOf(F v, double scale) noexcept
 /// units of the phase grid of the frequencies f[0 .. n) into du[0 .. n)
 /// (those in range as movingUnitOf() makes them, the others any value), and
 /// the least and the largest frequency; false where one of them may be NaN.
+/// The AVX2 copy on 128-bit registers where MSVC builds the code around it
+/// without VEX (see DSPARK_SIMD_AVX2_NARROW).
 template <typename F>
 inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi) noexcept
 {
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
   #if defined(DSPARK_SIMD_DISPATCH_AVX2)
-    if (simd::isRuntimeDispatchActive()) return simd::avx2::movingPrepare(f, n, scale, du, lo, hi);
+    if (simd::isRuntimeDispatchActive())
+        return simd::avx2::movingPrepare<4, DSPARK_SIMD_AVX2_NARROW != 0>(f, n, scale, du, lo, hi);
   #endif
     return simd::movingPrepare(f, n, scale, du, lo, hi);
 #else

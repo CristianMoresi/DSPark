@@ -2464,6 +2464,22 @@ private:
 #endif
     }
 
+    /** @brief blepBeforeOwn() and, to @p after, the residual the sample after
+     *         the edge takes from the same step: blepAfter() of the quotient
+     *         of the units @p next it takes and @p inc, the one polyBlepStep()
+     *         divides for it. One division where the quotient is shared
+     *         (DSPARK_OSC_SHARED_QUOTIENT), two on Apple's cores. */
+    static DSPARK_OSC_INLINE Phase blepBeforeCarry([[maybe_unused]] Phase ph, std::uint64_t next, Phase inc,
+                                                   Phase& after) noexcept
+    {
+#if DSPARK_OSC_SHARED_QUOTIENT
+        return blepBeforeEdge(ph, next, inc, after);
+#else
+        after = blepAfter(phaseOf(next) / inc);
+        return blepBefore((ph - 1.0) / inc);
+#endif
+    }
+
     /// What processBlock() with frequencies reads of the pulse, the same for
     /// every sample (see movingPolyValue()).
     struct MovingPulse
@@ -2659,6 +2675,96 @@ private:
     }
 
     /**
+     * @brief movingPolyRun() in one pass that carries each edge's residual on
+     *        to the sample after it, for the saw and a pulse whose falling
+     *        edge lies on the grid: one quotient an edge where it is shared
+     *        (DSPARK_OSC_SHARED_QUOTIENT), worked out by the sample before it.
+     *
+     * A sample whose own step takes the phase over an edge (the sum of its
+     * units and the step's at or past a cycle, the falling edge's on the half
+     * phase h) takes its residual and leaves the residual of the sample after
+     * it, the one that sample's step in gives it (polyBlepStep()); the first
+     * sample takes its own from du[-1]. A sample is never past and before the
+     * same edge (each increment at most half a cycle), and the sum of a
+     * residual and zero is the residual: every sample is movingPolyValue()'s,
+     * bit for bit. A sample clear of every edge and carrying nothing is the
+     * ramp or the level as it is, one branch a sample that is rarely taken at
+     * low pitches.
+     */
+    template <Waveform W>
+    static DSPARK_OSC_INLINE std::uint64_t movingPolyCarry(T* out, int n, std::uint64_t u, const std::uint64_t* du,
+                                                           [[maybe_unused]] const MovingPulse& p) noexcept
+    {
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        const std::uint64_t lag = du[-1];
+        Phase wrapCarry = 0.0;
+        [[maybe_unused]] Phase fallCarry = 0.0;
+        bool carried = false;
+        if (u < lag) [[unlikely]]
+        {
+            wrapCarry = blepAfter(phaseOf(u) / phaseOf(lag));
+            carried = true;
+        }
+        if constexpr (W != Waveform::Saw)
+        {
+            const std::uint64_t h = (u - p.below) & kMask;
+            if (h < lag) [[unlikely]]
+            {
+                fallCarry = blepAfter(phaseOf(h) / phaseOf(lag));
+                carried = true;
+            }
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            const std::uint64_t d = du[i];
+            const std::uint64_t run = u + d;
+            if constexpr (W == Waveform::Saw)
+            {
+                if (run >= kCycleUnits || carried) [[unlikely]]
+                {
+                    const Phase ph = phaseOf(u);
+                    Phase after = 0.0;
+                    const Phase residual =
+                        (run >= kCycleUnits) ? blepBeforeCarry(ph, run - kCycleUnits, phaseOf(d), after) : wrapCarry;
+                    out[i] = static_cast<T>(2.0 * ph - 1.0 - residual);
+                    wrapCarry = after;
+                    carried = run >= kCycleUnits;
+                }
+                else
+                {
+                    out[i] = rampOf(u);
+                }
+            }
+            else
+            {
+                const std::uint64_t h = (u - p.below) & kMask;
+                const std::uint64_t hRun = h + d;
+                // Both sums below 2^53: either at or past a cycle where their
+                // bits together are.
+                if ((run | hRun) >= kCycleUnits || carried) [[unlikely]]
+                {
+                    Phase raw = (u < p.below) ? 1.0 : -1.0;
+                    Phase wrapAfter = 0.0, fallAfter = 0.0;
+                    raw += (run >= kCycleUnits) ? blepBeforeCarry(phaseOf(u), run - kCycleUnits, phaseOf(d), wrapAfter)
+                                                : wrapCarry;
+                    raw -= (hRun >= kCycleUnits) ? blepBeforeCarry(phaseOf(h), hRun - kCycleUnits, phaseOf(d), fallAfter)
+                                                 : fallCarry;
+                    out[i] = static_cast<T>(raw - p.dc);
+                    wrapCarry = wrapAfter;
+                    fallCarry = fallAfter;
+                    carried = (run | hRun) >= kCycleUnits;
+                }
+                else
+                {
+                    out[i] = (u < p.below) ? p.highOut : p.lowOut;
+                }
+            }
+            u = run & kMask;
+        }
+        return u;
+    }
+
+    /**
      * @brief movingPolyRun() without a branch per sample, for pitches where
      *        many samples lie next to an edge (there the branch was
      *        mispredicted about one sample in three): every sample's clear
@@ -2810,8 +2916,10 @@ private:
      * (detail::movingBlepRun(), reading movingBlepSetup()); elsewhere
      * (renderMovingPolySteps()) each piece of up to kMovingPiece samples has
      * its units worked out several at a time (movingPieceTest()) and is
-     * written by the per-sample formula on them (movingPolyRun(), or
-     * movingPolyList() from kMovingListUnits on). What neither takes (a
+     * written by the per-sample formula on them in one pass that carries each
+     * edge's residual on (movingPolyCarry(); a pulse whose falling edge is off
+     * the grid by movingPolyRun(), or movingPolyList() from kMovingListUnits
+     * on). What neither takes (a
      * frequency that is NaN or out of range, an increment below polyBlep()'s
      * least, samples past the kernels' last whole register) takes its
      * frequencies one by one.
@@ -2898,8 +3006,13 @@ private:
                 movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
                 continue;
             }
-            u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
-                                                 : movingPolyRun<W>(out + i, count, u, du, p);
+            if constexpr (W == Waveform::Saw)
+                u = movingPolyCarry<W>(out + i, count, u, du, p);
+            else if (p.fallOnGrid)
+                u = movingPolyCarry<W>(out + i, count, u, du, p);
+            else
+                u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
+                                                     : movingPolyRun<W>(out + i, count, u, du, p);
             inc = phaseOf(du[m - 1]);
             freq = f[m - 1];
         }

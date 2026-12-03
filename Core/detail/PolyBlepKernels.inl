@@ -1130,7 +1130,8 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
                 if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
                 return c;
             }
-            apart = (test & 2) != 0 && static_cast<double>(last) <= s.apart;
+            // last below 2^52: the signed conversion, one instruction.
+            apart = (test & 2) != 0 && static_cast<double>(static_cast<std::int64_t>(last)) <= s.apart;
             dense = du[0] >= s.dense;
         }
         else

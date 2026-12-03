@@ -2549,7 +2549,7 @@ private:
     /// least), zero below: movingPolyValue()'s lead and lag.
     static DSPARK_OSC_INLINE std::uint64_t movingReach(std::uint64_t d) noexcept
     {
-        return (static_cast<double>(d) < kLeastUnits) ? 0 : d;
+        return (d < kLeastWhole) ? 0 : d;
     }
 
     /** @brief movingPolyValue() for @p n samples, each at the increment
@@ -2893,7 +2893,7 @@ private:
             const T* f = frequencies + i;
             MovingRange range;
             du[-1] = movingReach(unitsOnGrid(inc));
-            if (!movingPieceTest(f, count, scale, range, du) || static_cast<double>(range.low) < kLeastUnits) [[unlikely]]
+            if (!movingPieceTest(f, count, scale, range, du) || range.low < kLeastWhole) [[unlikely]]
             {
                 movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
                 continue;
@@ -3169,6 +3169,11 @@ private:
     /// polyBlep()'s least increment in units of the grid: an increment below
     /// it has no residual (see polyLoopUnits()).
     static constexpr double kLeastUnits = 1e-10 * kGridUnits;
+    /// The same as a count of units: d < kLeastWhole exactly where the double
+    /// of d (exact below 2^53) is below kLeastUnits, with no conversion.
+    static constexpr std::uint64_t kLeastWhole =
+        static_cast<std::uint64_t>(kLeastUnits)
+        + ((static_cast<double>(static_cast<std::uint64_t>(kLeastUnits)) < kLeastUnits) ? 1 : 0);
     /// The least product of a frequency and the scale (the reciprocal of the
     /// sample rate times 2^52) whose increment has polyBlep()'s residuals:
     /// its units, the product plus one half truncated, reach kLeastUnits.

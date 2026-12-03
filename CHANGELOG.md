@@ -360,7 +360,10 @@ All notable user-facing changes to DSPark are documented here.
   pitch jumping by a fifth every 37 samples, 110 Hz to 14 kHz at 48 kHz).
   The sample past the edge now takes the quotient of the step that crossed
   it, the one the sample before took: one place for both. A held pitch is
-  unchanged to the bit.
+  unchanged to the bit. `processBlock()` with frequencies pays for the step
+  into each sample: 4 to 8 % more per sample at the median of the measured
+  cells on x64 (AVX2 and SSE2), Apple M1 and MSVC, at most 13 to 18 % on x64
+  at high pitches, and nothing at the median on Neoverse N2.
 
 ## [1.9.0] - 2026-11-24
 

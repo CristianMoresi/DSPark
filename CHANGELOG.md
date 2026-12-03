@@ -30,7 +30,17 @@ All notable user-facing changes to DSPark are documented here.
   110 Hz 16.07 -> 1.91, minBLEP saw 110 Hz 5.45 -> 1.23; MSVC x64 (EPYC
   7763) PolyBLEP saw 110 Hz 6.65 -> 1.06 (2.56), square 3520 Hz 10.63 ->
   1.94 (4.02), minBLEP saw 110 Hz 7.62 -> 2.03 (2.90), sine 10.27 -> 5.13
-  (6.07).
+  (6.07). Short blocks cost less still: the AVX2 kernels test a run's
+  frequencies once, at its end, and the PolyBLEP saw and pulse take, from the
+  block's first frequency, the cheaper of the kernels and the per-sample
+  formula on the grid's units (the formula below a quarter of the sample
+  rate on Apple's cores, and for a pulse whose edges meet below a seventh of
+  it with SSE2), with the same samples either way. Blocks of 16, ns per
+  sample: Apple M1 PolyBLEP saw 110 Hz 1.60 -> 1.25, square 440 Hz 2.47 ->
+  1.64, 10 % pulse 110 Hz 2.18 -> 1.38; x64 with the AVX2 kernels (EPYC
+  9V74) saw 110 Hz 1.61 -> 1.45, square 110 Hz 2.01 -> 1.69, with SSE2 10 %
+  pulse 3520 Hz 4.22 -> 3.21; MSVC x64 (EPYC 7763) saw 110 Hz 2.58 -> 2.38,
+  square 3520 Hz 4.00 -> 3.71.
 
 ### Changed
 

@@ -561,6 +561,112 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
     return clean;
 }
 
+#if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
+/**
+ * @brief movingPrepare()'s units of the frequencies f[0 .. n) (n a whole
+ *        number of registers) into du[0 .. n), with the test of the run:
+ *        bit 0 where no frequency is NaN, every one is at most the Nyquist
+ *        frequency and every product with the scale lies from the least with
+ *        residuals to half a cycle, where the units are movingUnitOf()'s;
+ *        bit 1 where, besides, every product is at most the one up to which
+ *        the pulse's edges lie apart (Kind 1; see MovingBlepSetup::apart).
+ *
+ * Each register adds its frequencies to their least, their largest and their
+ * sum lane by lane, as movingPrepare() does (the sum is NaN with any of
+ * them); the tests are made once, at the end, on every lane, with no
+ * reduction across lanes. A product rounds a larger frequency to a product
+ * that is not smaller, so the least and the largest product of the run are
+ * those of its least and its largest frequency. Forced into
+ * movingBlepBlock() with every compiler: left a call of its own, it cost a
+ * block of 16 samples a call more than movingPrepare() did inlined. Four
+ * doubles to a register only (see movingBlepBlock()).
+ */
+template <int Kind, int W = kVecWidth<double>, typename F>
+DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n, const dspark::detail::MovingBlepSetup& s, std::uint64_t* du) noexcept
+{
+    constexpr double kTwoTo52 = 4503599627370496.0;
+    constexpr double kHalfCycle = 2251799813685248.0;
+    constexpr long long kTwoTo52Bits = 0x4330000000000000LL;
+    constexpr bool kFloat = std::is_same_v<F, float>;
+    const F top = static_cast<F>(s.top);
+    bool in = true;
+    [[maybe_unused]] bool apart = true;
+    int i = 0;
+    static_assert(W == 4, "movingUnitsIn() takes four doubles to a register");
+    if constexpr (W == 4)
+    {
+        using Wide = typename Vec<double, W>::V;
+        const __m256d sc = _mm256_set1_pd(s.scale), half = _mm256_set1_pd(0.5), magic = _mm256_set1_pd(kTwoTo52);
+        const __m256i magicBits = _mm256_set1_epi64x(kTwoTo52Bits);
+        Wide least, most;
+        if constexpr (kFloat)
+        {
+            __m256 mn = _mm256_set1_ps(f[0]), mx = mn, sum = _mm256_setzero_ps();
+            for (; i + 8 <= n; i += 8)
+            {
+                const __m256 v = _mm256_loadu_ps(f + i);
+                mn = _mm256_min_ps(mn, v);
+                mx = _mm256_max_ps(mx, v);
+                sum = _mm256_add_ps(sum, v);
+                Wide y0 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)), sc);
+                Wide y1 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)), sc);
+                DSPARK_OSC_ROUNDED(y0);
+                DSPARK_OSC_ROUNDED(y1);
+                const __m256i d0 = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(_mm256_round_pd(_mm256_add_pd(y0, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), magic)), magicBits);
+                const __m256i d1 = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(_mm256_round_pd(_mm256_add_pd(y1, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), magic)), magicBits);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i), d0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i + 4), d1);
+            }
+            if (i < n)
+            {
+                // Four left: in both halves of the eight lanes.
+                const __m128 v = _mm_loadu_ps(f + i);
+                const __m256 both = _mm256_insertf128_ps(_mm256_castps128_ps256(v), v, 1);
+                mn = _mm256_min_ps(mn, both);
+                mx = _mm256_max_ps(mx, both);
+                sum = _mm256_add_ps(sum, both);
+                Wide y = _mm256_mul_pd(_mm256_cvtps_pd(v), sc);
+                DSPARK_OSC_ROUNDED(y);
+                const __m256i d = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(_mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), magic)), magicBits);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i), d);
+            }
+            in = _mm256_movemask_ps(_mm256_and_ps(_mm256_cmp_ps(sum, sum, _CMP_ORD_Q),
+                                                  _mm256_cmp_ps(mx, _mm256_set1_ps(top), _CMP_LE_OQ))) == 0xFF;
+            least = _mm256_min_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mn)), _mm256_cvtps_pd(_mm256_extractf128_ps(mn, 1)));
+            most = _mm256_max_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mx)), _mm256_cvtps_pd(_mm256_extractf128_ps(mx, 1)));
+        }
+        else
+        {
+            __m256d mn = _mm256_set1_pd(f[0]), mx = mn, sum = _mm256_setzero_pd();
+            for (; i < n; i += 4)
+            {
+                const __m256d v = _mm256_loadu_pd(f + i);
+                mn = _mm256_min_pd(mn, v);
+                mx = _mm256_max_pd(mx, v);
+                sum = _mm256_add_pd(sum, v);
+                Wide y = _mm256_mul_pd(v, sc);
+                DSPARK_OSC_ROUNDED(y);
+                const __m256i d = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(_mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), magic)), magicBits);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i), d);
+            }
+            in = _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(sum, sum, _CMP_ORD_Q),
+                                                  _mm256_cmp_pd(mx, _mm256_set1_pd(top), _CMP_LE_OQ))) == 0xF;
+            least = mn;
+            most = mx;
+        }
+        Wide low = _mm256_mul_pd(least, sc), high = _mm256_mul_pd(most, sc);
+        DSPARK_OSC_ROUNDED(low);
+        DSPARK_OSC_ROUNDED(high);
+        in = in && _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(low, _mm256_set1_pd(s.least), _CMP_GE_OQ),
+                                                    _mm256_cmp_pd(high, _mm256_set1_pd(kHalfCycle), _CMP_LE_OQ))) == 0xF;
+        if constexpr (Kind != 0)
+            apart = _mm256_movemask_pd(_mm256_cmp_pd(high, _mm256_set1_pd(s.apart), _CMP_LE_OQ)) == 0xF;
+    }
+    if constexpr (Kind != 0) return in ? (apart ? 3 : 1) : 0;
+    else return in ? 1 : 0;
+}
+#endif
+
 /**
  * @brief The phases of n samples (a whole number of registers, n at most
  *        64) at the units du from the grid units `u` on, each sample's
@@ -669,8 +775,13 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
             }
         }
         edges = bits;
+#if defined(__x86_64__) || defined(_M_X64)
+        (void) held;
+        return static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm256_castsi256_si128(at))) & kMask;
+#else
         _mm256_store_si256(reinterpret_cast<__m256i*>(held), at);
         return held[0] & kMask;
+#endif
     }
     else
   #endif
@@ -717,8 +828,13 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
             }
         }
         edges = bits;
+#if defined(__x86_64__) || defined(_M_X64)
+        (void) held;
+        return static_cast<std::uint64_t>(_mm_cvtsi128_si64(at)) & kMask;
+#else
         _mm_store_si128(reinterpret_cast<__m128i*>(held), at);
         return held[0] & kMask;
+#endif
     }
 #endif
 }
@@ -809,15 +925,21 @@ inline void movingFormula(Out* out, int n, std::uint64_t edges, const std::uint6
  *        or an increment below the least with residuals), at whose start it
  *        stops.
  *
- * A run's units and its least and largest frequency first
- * (movingPrepare()); then, by pieces of 64 samples, the phases, the samples
+ * A run's units and its test first: with four doubles to a register on its
+ * frequencies and products against the setup's range and the bound of the
+ * pulse's edges apart (movingUnitsIn()), with two (SSE2, NEON) by its least
+ * and largest frequency (movingPrepare()), which cost less there (the other
+ * way the dense saw ran 3 to 4 % slower with SSE2 on a Xeon 6975P-C in blocks
+ * of 64 and 512); then, by pieces of 64 samples, the phases, the samples
  * clear of every edge and the registers next to one (movingPhases()), and
  * those registers by the per-sample formula on every lane (movingFormula()),
- * each pass with short chains of its own. From the least increment
- * `s.dense` on, where most registers hold a sample next to an edge, every
- * register takes the formula. The pulse takes one division a lane where its
- * edges lie two increments apart at the run's largest increment, as
- * polyApart() decides it: a smaller increment only keeps them apart.
+ * each pass with short chains of its own. From the increment `s.dense` on
+ * (the run's first with four doubles, its least with two), where most
+ * registers hold a sample next to an edge, every register takes the formula:
+ * either way gives every sample its value. The pulse takes one division a
+ * lane where its edges lie two increments apart at every increment of the
+ * run, as polyApart() decides it (with two doubles at the run's largest: a
+ * smaller one only keeps them apart).
  */
 template <int Kind, typename Out, typename F>
 inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
@@ -832,34 +954,51 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
     for (int c = 0; c < whole; c += kRun)
     {
         const int m = (whole - c < kRun) ? whole - c : kRun;
-        F lo, hi;
-        // Each way out clears the upper halves (see DSPARK_SIMD_AVX2_LEAVE();
-        // MSVC forces movingPrepare() in, which leaves no call in the loop).
-        if (!movingPrepare(f + c, m, s.scale, du, lo, hi))
+        [[maybe_unused]] bool apart = false;
+        bool dense = false;
+#if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
+        if constexpr (kWidth == 4)
         {
-            if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
-            return c;
+            const int test = movingUnitsIn<Kind>(f + c, m, s, du);
+            if ((test & 1) == 0)
+            {
+                if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
+                return c;
+            }
+            apart = (test & 2) != 0;
+            dense = du[0] >= s.dense;
         }
-        double least = static_cast<double>(lo) * s.scale;
-        double most = static_cast<double>(hi) * s.scale;
-        DSPARK_OSC_ROUNDED(least);
-        DSPARK_OSC_ROUNDED(most);
-        if (!(least >= s.least) || !(static_cast<double>(hi) <= s.top) || !(most <= 2251799813685248.0))
+        else
+#endif
         {
-            if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
-            return c;
+            F lo, hi;
+            // Each way out clears the upper halves (see DSPARK_SIMD_AVX2_LEAVE();
+            // MSVC forces movingPrepare() in, which leaves no call in the loop).
+            if (!movingPrepare(f + c, m, s.scale, du, lo, hi))
+            {
+                if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
+                return c;
+            }
+            double least = static_cast<double>(lo) * s.scale;
+            double most = static_cast<double>(hi) * s.scale;
+            DSPARK_OSC_ROUNDED(least);
+            DSPARK_OSC_ROUNDED(most);
+            if (!(least >= s.least) || !(static_cast<double>(hi) <= s.top) || !(most <= 2251799813685248.0))
+            {
+                if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
+                return c;
+            }
+            // Both in range: the units of the least and of the largest increment.
+            const std::uint64_t low = static_cast<std::uint64_t>(static_cast<std::int64_t>(least + 0.5));
+            [[maybe_unused]] const std::uint64_t top = static_cast<std::uint64_t>(static_cast<std::int64_t>(most + 0.5));
+            if constexpr (Kind != 0)
+            {
+                const double inc = static_cast<double>(static_cast<std::int64_t>(top)) * (1.0 / 4503599627370496.0);
+                const double gap = inc + inc + s.guard;
+                apart = s.width >= gap && s.width <= 1.0 - gap;
+            }
+            dense = low >= s.dense;
         }
-        // Both in range: the units of the least and of the largest increment.
-        const std::uint64_t low = static_cast<std::uint64_t>(static_cast<std::int64_t>(least + 0.5));
-        const std::uint64_t top = static_cast<std::uint64_t>(static_cast<std::int64_t>(most + 0.5));
-        bool apart = false;
-        if constexpr (Kind != 0)
-        {
-            const double inc = static_cast<double>(static_cast<std::int64_t>(top)) * (1.0 / 4503599627370496.0);
-            const double gap = inc + inc + s.guard;
-            apart = s.width >= gap && s.width <= 1.0 - gap;
-        }
-        const bool dense = low >= s.dense;
         for (int p = 0; p < m; p += kPiece)
         {
             const int len = (m - p < kPiece) ? m - p : kPiece;

@@ -2819,6 +2819,138 @@ DSPARK_TEST(Oscillator_processBlock_with_frequencies_in_range_matches_the_per_sa
     EXPECT_EQ(bad, 0L);
 }
 
+namespace {
+
+// Mismatches of processBlock() with frequencies against setFrequency() and
+// getNextSample() when the settings change between blocks (the pulse's
+// width, the waveform, the sample rate, an oscillator never prepared): the
+// block kernels must read the width, the waveform and the sample rate as
+// they are at each block. The frequencies cross the pitch at which the
+// pulse's two edges come within two increments of each other, run up to the
+// Nyquist frequency and down to the least increment with residuals, and now
+// and then leave the range (not a number, negative, far above it).
+template <typename T>
+[[nodiscard]] long settingChangeMovingMismatches(bool prepared)
+{
+    using Osc = Oscillator<T>;
+    using WF = typename Osc::Waveform;
+    using AA = typename Osc::AntiAliasing;
+    Osc single, blocked;
+    for (Osc* o : { &single, &blocked })
+    {
+        if (prepared) o->prepare(48000.0);
+        o->setAntiAliasing(AA::PolyBLEP);
+        o->setWaveform(WF::Square);
+        o->setFrequency(T(440));
+        o->reset();
+    }
+    double rate = 48000.0;
+    double width = 0.5;
+    std::vector<T> a, b, hz;
+    long bad = 0;
+    int step = 0;
+    // shape 0: a sweep from lo to hi; 1: a vibrato of `depth` around lo;
+    // 2: the vibrato with frequencies out of range and at the range's ends.
+    const auto play = [&](int n, double lo, double hi, double depth, int shape) {
+        const auto size = static_cast<size_t>(n);
+        a.assign(size, T(0));
+        b.assign(size, T(0));
+        hz.assign(size, T(0));
+        for (size_t j = 0; j < size; ++j, ++step)
+        {
+            double f = lo * (1.0 + depth * std::sin(0.013 * step));
+            if (shape == 0) f = lo + (hi - lo) * static_cast<double>(j) / static_cast<double>(size);
+            if (shape == 2)
+            {
+                if (j % 97 == 5) f = std::numeric_limits<double>::quiet_NaN();
+                if (j % 89 == 7) f = rate * 0.5;
+                if (j % 83 == 11) f = 4e-6;
+                if (j % 81 == 12) f = 6e-6;
+                if (j % 79 == 13) f = -3.0;
+                if (j % 71 == 17) f = 1e9;
+            }
+            hz[j] = static_cast<T>(f);
+        }
+        for (size_t j = 0; j < size; ++j)
+        {
+            single.setFrequency(hz[j]);
+            a[j] = single.getNextSample();
+        }
+        blocked.processBlock(b.data(), b.size(), hz.data());
+        for (size_t j = 0; j < size; ++j)
+            if (sampleBits(a[j]) != sampleBits(b[j])) ++bad;
+        if (sampleBits(single.getPhase()) != sampleBits(blocked.getPhase())) ++bad;
+        if (sampleBits(single.getFrequency()) != sampleBits(blocked.getFrequency())) ++bad;
+    };
+    // The pitch at which the pulse's edges lie two increments apart, about.
+    const auto apart = [&] { return 0.5 * std::min(width, 1.0 - width) * rate; };
+    const auto playRound = [&] {
+        for (const int n : { 16, 64, 512, 37 })
+        {
+            play(n, apart() * 0.999, apart() * 1.001, 0.0, 0);
+            play(n, apart(), 0.0, 0.002, 1);
+            play(n, apart() * 0.5, 0.0, 0.01, 2);
+            play(n, rate * 0.5 * 0.999, rate * 0.5, 0.0, 0);
+            play(n, 110.0, 0.0, 0.003, 2);
+        }
+    };
+    const auto setWidth = [&](double w) {
+        width = w;
+        single.setPulseWidth(static_cast<T>(w));
+        blocked.setPulseWidth(static_cast<T>(w));
+    };
+    playRound();
+    for (const double w : { 0.1, 0.9, 0.37, 0.5 })
+    {
+        setWidth(w);
+        playRound();
+    }
+    single.setWaveform(WF::Saw);
+    blocked.setWaveform(WF::Saw);
+    playRound();
+    setWidth(0.23);
+    playRound();
+    single.setWaveform(WF::Square);
+    blocked.setWaveform(WF::Square);
+    playRound();
+    for (const double r : { 96000.0, 44100.0 })
+    {
+        rate = r;
+        single.prepare(r);
+        blocked.prepare(r);
+        playRound();
+        setWidth(0.61);
+        playRound();
+    }
+    if (bad != 0)
+        std::cout << "  settings changed between blocks differ: bytes " << sizeof(T) << " prepared " << prepared << ": "
+                  << bad << "\n";
+    return bad;
+}
+
+} // namespace
+
+// processBlock() with frequencies after the pulse's width, the waveform or
+// the sample rate changed between blocks gives what setFrequency() and
+// getNextSample() give sample by sample, bit for bit, on both kernel sets:
+// the block kernels read those settings as they are at each block.
+DSPARK_TEST(Oscillator_processBlock_with_frequencies_follows_settings_changed_between_blocks)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        for (const bool prepared : { true, false })
+        {
+            bad += settingChangeMovingMismatches<float>(prepared);
+            bad += settingChangeMovingMismatches<double>(prepared);
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
+
 // The PolyBLEP triangle is normalized by the inverse of its integrator's
 // steady peak; a pitch that moves takes it from a first-order expansion
 // around the increment it was last solved at, within 0.1 % of it. Expanded

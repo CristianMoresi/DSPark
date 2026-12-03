@@ -139,6 +139,30 @@
 #if defined(__clang__) && !defined(_MSC_VER) && defined(__APPLE__) && defined(__aarch64__)
   #define DSPARK_OSC_APPLE_KERNELS 1
 #endif
+// Where processBlock() with frequencies writes the PolyBLEP saw and pulse by
+// the vector kernels (x86, Apple's cores), the per-sample formula on the
+// grid's units, which only some pitches take there, is a function of its own
+// (Oscillator::renderMovingPolySteps()): inlined, it gave the kernels' caller
+// a frame of 1.4 kB aligned to 32 bytes, and the pulse's blocks of 16
+// samples ran 5 to 10 % slower. Elsewhere it is the only path and is forced
+// in line, as it was written.
+#if defined(DSPARK_OSC_APPLE_KERNELS) || defined(DSPARK_SIMD_SSE2)
+  #define DSPARK_OSC_STEPS_OUTLINE DSPARK_NOINLINE
+#else
+  #define DSPARK_OSC_STEPS_OUTLINE DSPARK_OSC_GNU_INLINE
+#endif
+// The kernels' loop of the same (Oscillator::renderMovingPolyBlocks()) is a
+// function of its own on Apple's cores, where most pitches take the
+// per-sample formula: with the loop in their caller, the steps paid its
+// frame on every call, and the saw and pulse in blocks of 16 ran 5 to 10 %
+// slower. Elsewhere the kernels take most pitches and the loop is forced in
+// line: a function of its own cost them 1 to 5 % in blocks of 16 on x64 (8 %
+// in a few cells on one processor).
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+  #define DSPARK_OSC_BLOCKS_INLINE DSPARK_NOINLINE
+#else
+  #define DSPARK_OSC_BLOCKS_INLINE DSPARK_OSC_GNU_INLINE
+#endif
 // How renderPoly() is laid out, by the build (each measured against the
 // others): processBlock()'s own loop over a PolyBLEP block in a function of
 // its own, reached by a tail call, except on MSVC, where it ran faster in
@@ -200,6 +224,7 @@ struct MovingBlepSetup
     double lowOut = -1.0;      ///< Its low level less its dc.
     std::uint64_t below = 0;   ///< The falling edge in units of the grid.
     std::uint64_t dense = 0;   ///< The least increment in units from which every register takes the formula.
+    double apart = -1.0;       ///< A product of a frequency and scale up to which the pulse's edges lie apart (none: -1); the AVX2 kernels' only.
 };
 
 } // namespace detail
@@ -383,11 +408,26 @@ inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F&
 /// on the vector kernels (simd::movingBlepBlock()): on x86, with four or two
 /// doubles to a register, and on Apple's cores; elsewhere (Neoverse, where
 /// two lanes cost more than the per-sample formula's branches) by that
-/// formula on the units of the grid.
+/// formula on the units of the grid. With two doubles to a register the
+/// formula still takes some pitches (see Oscillator::movingTakesBlocks()).
 [[nodiscard]] inline bool movingBlepWide() noexcept
 {
 #if defined(DSPARK_OSC_APPLE_KERNELS) || defined(DSPARK_SIMD_SSE2)
     return true;
+#else
+    return false;
+#endif
+}
+
+/// Whether the kernels of movingBlepWide() run with four doubles to a
+/// register (AVX2, chosen at run time or built for).
+[[nodiscard]] inline bool movingBlepFour() noexcept
+{
+#if defined(DSPARK_SIMD_SSE2)
+  #if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::isRuntimeDispatchActive()) return true;
+  #endif
+    return simd::kVecWidth<double> >= 4;
 #else
     return false;
 #endif
@@ -1958,6 +1998,28 @@ private:
         return true;
     }
 
+    /**
+     * @brief movingPiece() forced in, for the PolyBLEP saw and pulse
+     *        (renderMovingPolySteps()). The same test twice, so that the
+     *        compilers decide on each alone: with one function for both, the
+     *        triangle's path with SSE2 took a call to it, and forced in
+     *        everywhere it changed the table and the triangle where GCC
+     *        chooses the AVX2 kernels at run time (3 to 8 % slower in blocks
+     *        of 16).
+     */
+    [[nodiscard]] DSPARK_OSC_GNU_INLINE bool movingPieceTest(const T* f, int m, double scale, MovingRange& range,
+                                                             std::uint64_t* du) const noexcept
+    {
+        T lo, hi;
+        if (!detail::movingPrepare(f, m, scale, du, lo, hi) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
+        double most = static_cast<double>(hi) * scale;
+        DSPARK_OSC_ROUNDED(most);
+        if (!(most <= 0.5 * kGridUnits)) return false;
+        range.low = detail::movingUnitOf(lo, scale);
+        range.high = detail::movingUnitOf(hi, scale);
+        return true;
+    }
+
     /** @brief What setFrequency() leaves after the last sample of a piece
      *         movingPiece() took: its frequency @p freq (in range) and its
      *         increment of @p units. */
@@ -2592,8 +2654,21 @@ private:
         return u;
     }
 
-    /** @brief What the kernels of processBlock() with frequencies read for
-     *         the saw (W Saw) or the pulse of @p p (W Square). */
+    /**
+     * @brief What the kernels of processBlock() with frequencies read for the
+     *        saw (W Saw) or the pulse of @p p (W Square), made by each call
+     *        from the settings: kept in the object it took more than the room
+     *        an oscillator has (an effect keeps dozens of them, on a thread's
+     *        stack too), and the call's cost of making it is a few products.
+     *
+     * The pulse's edges lie apart (polyApart()) at every increment up to
+     * (min(w, 1 - w) - guard) / 2 cycles; `apart` lies below the product of
+     * the frequency of that increment and the scale by a millionth of it,
+     * far more than the half unit a product's units add and any rounding, so
+     * the kernels' formula for edges apart is only taken where it holds (the
+     * other one gives the same values there too). Made only where the AVX2
+     * kernels, which alone read it, exist.
+     */
     template <Waveform W>
     [[nodiscard]] detail::MovingBlepSetup movingBlepSetup(const MovingPulse& p) const noexcept
     {
@@ -2608,7 +2683,69 @@ private:
         s.lowOut = static_cast<double>(p.lowOut);
         s.below = p.below;
         s.dense = (W == Waveform::Saw) ? kMovingDenseSaw : kMovingDensePulse;
+#if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
+        if constexpr (W != Waveform::Saw) s.apart = movingApart(p);
+#endif
         return s;
+    }
+
+    /// The product of a frequency and the scale up to which the edges of the
+    /// pulse of @p p lie apart, or -1 where they never do (see
+    /// movingBlepSetup()).
+    [[nodiscard]] static double movingApart(const MovingPulse& p) noexcept
+    {
+        const double width = p.edgeAt;
+        const double room = (std::min(width, 1.0 - width) - 2.0 * kPolyGuard) * 0.5;
+        return (room > kPolyGuard) ? room * kGridUnits * (1.0 - 1.0 / 1048576.0) : -1.0;
+    }
+
+    /**
+     * @brief Whether processBlock() with frequencies writes a block that
+     *        starts at the frequency @p f by the vector kernels (the pulse of @p p)
+     *        rather than by the per-sample formula on the units (where
+     *        detail::movingBlepWide()).
+     *
+     * With four doubles to a register always. With two the formula costs
+     * less at some pitches, measured on each (Apple M1 and M2 Pro, and SSE2
+     * on three x64 processors, in blocks of 16, 64 and 512): on Apple's
+     * cores below a quarter of the sample rate (the saw 1.30 against 1.64 ns
+     * a sample at 110 Hz in blocks of 16, 1.52 against 1.59 at 10.5 kHz in
+     * blocks of 512), except for a pulse whose edges lie apart from a
+     * seventh on (the square from 7 kHz); with SSE2 for a pulse whose edges
+     * meet below a seventh (where every register next to an edge works out
+     * both of its residuals). NaN takes the formula on Apple's cores and the
+     * kernels with SSE2: each hands it to the per-sample steps. Either way
+     * gives the same samples, so the test is as short as it can be: the first
+     * frequency's increment against constants one instruction loads and the
+     * edges apart by movingEdgesApart(), not by the kernels' own bound (every
+     * instruction of it is paid by each call: on Apple's cores the pulse in
+     * blocks of 16 ran 4 to 8 % slower with that bound worked out).
+     */
+    template <Waveform W>
+    [[nodiscard]] bool movingTakesBlocks(T f, [[maybe_unused]] const MovingPulse& p) const noexcept
+    {
+        [[maybe_unused]] const double inc = static_cast<double>(f) * invSampleRate_;
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+        if constexpr (W == Waveform::Saw)
+            return inc >= kMovingBlocksInc;
+        else
+            return inc >= kMovingBlocksInc || (inc * kMovingBlocksPulseSteps >= 1.0 && movingEdgesApart(inc, p));
+#else
+        if (detail::movingBlepFour()) return true;
+        if constexpr (W == Waveform::Saw)
+            return true;
+        else
+            return !(inc * kMovingBlocksPulseSteps < 1.0 && !movingEdgesApart(inc, p));
+#endif
+    }
+
+    /// Whether the edges of the pulse of @p p lie two increments @p inc
+    /// apart, give or take a rounding and polyApart()'s guard
+    /// (movingTakesBlocks()'s choice of a path only: the kernels test it for
+    /// themselves).
+    [[nodiscard]] static bool movingEdgesApart(double inc, const MovingPulse& p) noexcept
+    {
+        return inc + inc <= std::min(p.edgeAt, 1.0 - p.edgeAt);
     }
 
     /**
@@ -2618,67 +2755,107 @@ private:
      * Every sample is what plainValue() returns for it at the increment
      * setFrequency() gives its frequency, bit for bit: the phase in units of
      * the grid moves on by each sample's own count of units (integer sums,
-     * exact). Where detail::movingBlepWide() the vector kernels write the
-     * block (detail::movingBlepRun()); elsewhere each piece of up to
-     * kMovingPiece samples has its units worked out several at a time
-     * (movingPiece()) and is written by the per-sample formula on them
-     * (movingPolyRun(), or movingPolyList() from kMovingListUnits on). What
-     * neither takes (a frequency that is NaN or out of range, an increment
-     * below polyBlep()'s least, samples past the kernels' last whole
-     * register) takes its frequencies one by one.
+     * exact). Where detail::movingBlepWide() and movingTakesBlocks() at the
+     * block's first frequency the vector kernels write the block
+     * (detail::movingBlepRun(), reading movingBlepSetup()); elsewhere
+     * (renderMovingPolySteps()) each piece of up to kMovingPiece samples has
+     * its units worked out several at a time (movingPieceTest()) and is
+     * written by the per-sample formula on them (movingPolyRun(), or
+     * movingPolyList() from kMovingListUnits on). What neither takes (a
+     * frequency that is NaN or out of range, an increment below polyBlep()'s
+     * least, samples past the kernels' last whole register) takes its
+     * frequencies one by one.
+     *
+     * Only the choice of a path is written here: each path is a function of
+     * its own (renderMovingPolyBlocks(), renderMovingPolySteps()), in line
+     * or not by the build (DSPARK_OSC_BLOCKS_INLINE,
+     * DSPARK_OSC_STEPS_OUTLINE).
      */
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
     {
+        if (!detail::movingBlepWide() || n == 0 || !movingTakesBlocks<W>(frequencies[0], movingPulse()))
+            renderMovingPolySteps<W>(out, n, frequencies);
+        else
+            renderMovingPolyBlocks<W>(out, n, frequencies);
+    }
+
+    /** @brief renderMovingPoly() on the vector kernels
+     *         (detail::movingBlepRun()), the samples they leave written by
+     *         movingPolySamples(). */
+    template <Waveform W>
+    DSPARK_OSC_BLOCKS_INLINE void renderMovingPolyBlocks(T* out, size_t n, const T* frequencies) noexcept
+    {
+        const MovingPulse p = movingPulse();
         T freq = frequency_;
         Phase inc = phaseInc_;
         std::uint64_t u = unitsOf(phase_);
+        const detail::MovingBlepSetup s = movingBlepSetup<W>(p);
+        size_t i = 0;
+        while (i < n)
+        {
+            const size_t span = std::min(n - i, kMovingSpan);
+            std::uint64_t last = 0;
+            const auto done = static_cast<size_t>(detail::movingBlepRun<(W == Waveform::Saw) ? 0 : 1>(
+                out + i, static_cast<int>(span), frequencies + i, s, u, last));
+            if (done != 0)
+            {
+                inc = phaseOf(last);
+                freq = frequencies[i + done - 1];
+                i += done;
+            }
+            if (done < span)
+            {
+                const size_t m = std::min(kMovingRun, n - i);
+                movingPolySamples<W>(out + i, m, frequencies + i, u, freq, inc, p);
+                i += m;
+            }
+        }
+        leaveMovingPoly(freq, inc, u);
+    }
+
+    /** @brief renderMovingPoly() by the per-sample formula on the units of
+     *         the grid, a piece of up to kMovingPiece samples at a time (see
+     *         DSPARK_OSC_STEPS_OUTLINE for where it is a function of its
+     *         own). */
+    template <Waveform W>
+    DSPARK_OSC_STEPS_OUTLINE void renderMovingPolySteps(T* out, size_t n, const T* frequencies) noexcept
+    {
+        // Made here, not handed in by reference: the levels then stay in
+        // registers (they are T, as the samples are, and every sample written
+        // would load them again), and with float samples the falling edge is
+        // on the grid as the compiler knows it (handed in, every sample tested
+        // it, and the pulse on Apple's cores ran up to a third slower).
         const MovingPulse p = movingPulse();
-        if (detail::movingBlepWide())
+        T freq = frequency_;
+        Phase inc = phaseInc_;
+        std::uint64_t u = unitsOf(phase_);
+        const double scale = invSampleRate_ * kGridUnits;
+        alignas(32) std::uint64_t du[kMovingPiece];
+        for (size_t i = 0; i < n; i += kMovingPiece)
         {
-            const detail::MovingBlepSetup s = movingBlepSetup<W>(p);
-            size_t i = 0;
-            while (i < n)
+            const size_t m = std::min(kMovingPiece, n - i);
+            const int count = static_cast<int>(m);
+            const T* f = frequencies + i;
+            MovingRange range;
+            if (!movingPieceTest(f, count, scale, range, du) || static_cast<double>(range.low) < kLeastUnits) [[unlikely]]
             {
-                const size_t span = std::min(n - i, kMovingSpan);
-                std::uint64_t last = 0;
-                const auto done = static_cast<size_t>(detail::movingBlepRun<(W == Waveform::Saw) ? 0 : 1>(
-                    out + i, static_cast<int>(span), frequencies + i, s, u, last));
-                if (done != 0)
-                {
-                    inc = phaseOf(last);
-                    freq = frequencies[i + done - 1];
-                    i += done;
-                }
-                if (done < span)
-                {
-                    const size_t m = std::min(kMovingRun, n - i);
-                    movingPolySamples<W>(out + i, m, frequencies + i, u, freq, inc, p);
-                    i += m;
-                }
+                movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
+                continue;
             }
+            u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
+                                                 : movingPolyRun<W>(out + i, count, u, du, p);
+            inc = phaseOf(du[m - 1]);
+            freq = f[m - 1];
         }
-        else
-        {
-            const double scale = invSampleRate_ * kGridUnits;
-            alignas(32) std::uint64_t du[kMovingPiece];
-            for (size_t i = 0; i < n; i += kMovingPiece)
-            {
-                const size_t m = std::min(kMovingPiece, n - i);
-                const int count = static_cast<int>(m);
-                const T* f = frequencies + i;
-                MovingRange range;
-                if (!movingPiece(f, count, scale, range, du) || static_cast<double>(range.low) < kLeastUnits) [[unlikely]]
-                {
-                    movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
-                    continue;
-                }
-                u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
-                                                     : movingPolyRun<W>(out + i, count, u, du, p);
-                inc = phaseOf(du[m - 1]);
-                freq = f[m - 1];
-            }
-        }
+        leaveMovingPoly(freq, inc, u);
+    }
+
+    /** @brief What renderMovingPoly() leaves after a block: the last
+     *         sample's frequency @p freq and increment @p inc, and the phase
+     *         at the grid units @p u. */
+    DSPARK_OSC_INLINE void leaveMovingPoly(T freq, Phase inc, std::uint64_t u) noexcept
+    {
         frequency_ = freq;
         phaseInc_ = inc;
         sawDelay_ = static_cast<T>(2.0 * inc * blepDelay_);
@@ -2947,6 +3124,13 @@ private:
     /// registers hold a sample next to an edge.
     static constexpr std::uint64_t kMovingDenseSaw = kCycleUnits / 8;
     static constexpr std::uint64_t kMovingDensePulse = kCycleUnits / 16;
+    /// The increment from which movingTakesBlocks() takes the vector kernels
+    /// on Apple's cores, and the inverse of the one from which it takes them
+    /// there for a pulse whose edges lie apart and up to which SSE2 leaves a
+    /// pulse whose edges meet to the per-sample formula (a seventh: compared
+    /// as a product with 7, a constant one instruction loads).
+    static constexpr double kMovingBlocksInc = 0.25;
+    static constexpr double kMovingBlocksPulseSteps = 7.0;
     /// The largest increment in units from which the per-sample formula on
     /// the units goes without a branch per sample (movingPolyList()): an
     /// edge every 32 samples.
@@ -5011,3 +5195,5 @@ private:
 #undef DSPARK_OSC_ROUNDED
 #undef DSPARK_OSC_X86_KERNELS
 #undef DSPARK_OSC_APPLE_KERNELS
+#undef DSPARK_OSC_STEPS_OUTLINE
+#undef DSPARK_OSC_BLOCKS_INLINE

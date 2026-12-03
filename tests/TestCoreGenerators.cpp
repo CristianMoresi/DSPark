@@ -2715,14 +2715,17 @@ DSPARK_TEST(Oscillator_processBlock_with_frequencies_matches_setFrequency_and_ge
 namespace {
 
 // Mismatches of processBlock() with frequencies against setFrequency() and
-// getNextSample() for a PolyBLEP waveform (or the sine) whose pitch moves and
-// stays in range, so that whole pieces of the block take their increments
-// several at a time: a deep vibrato (the triangle's normalization leaves its
-// anchor's window), a shallow one (it stays within it) and a glide over two
-// octaves either way (the triangle's integrator crosses between its one- and
-// two-sample recursions both ways); blocks of several lengths.
+// getNextSample() for a waveform whose pitch moves and stays in range, so
+// that whole pieces of the block take their increments several at a time: a
+// deep vibrato (the triangle's normalization leaves its anchor's window), a
+// shallow one (it stays within it), a glide over two octaves either way (the
+// PolyBLEP triangle's integrator crosses between its one- and two-sample
+// recursions both ways) and a held note that turns into a vibrato (the
+// minBLEP waveforms reach the sum of harmonics inside a block and leave it);
+// blocks of several lengths, twice over.
 template <typename T>
-[[nodiscard]] long steadyRangeMovingMismatches(typename Oscillator<T>::Waveform wave, double base, double width,
+[[nodiscard]] long steadyRangeMovingMismatches(typename Oscillator<T>::Waveform wave,
+                                               typename Oscillator<T>::AntiAliasing mode, double base, double width,
                                                int shape)
 {
     using Osc = Oscillator<T>;
@@ -2731,7 +2734,7 @@ template <typename T>
     {
         o->prepare(48000.0);
         o->setWaveform(wave);
-        o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+        o->setAntiAliasing(mode);
         o->setPulseWidth(static_cast<T>(width));
         o->setFrequency(static_cast<T>(base));
         o->reset();
@@ -2740,8 +2743,9 @@ template <typename T>
     std::vector<T> a, b, hz;
     long bad = 0;
     int step = 0;
-    for (const int n : kLengths)
+    for (int pass = 0; pass < 2 * static_cast<int>(std::size(kLengths)); ++pass)
     {
+        const int n = kLengths[static_cast<size_t>(pass) % std::size(kLengths)];
         const auto size = static_cast<size_t>(n);
         a.assign(size, T(0));
         b.assign(size, T(0));
@@ -2751,6 +2755,7 @@ template <typename T>
             double f = base * std::exp2(2.0 * std::sin(0.004 * step));
             if (shape == 0) f = base * (1.0 + 0.03 * std::sin(0.01 * step));
             if (shape == 1) f = base * (1.0 + 0.0004 * std::sin(0.02 * step));
+            if (shape == 3) f = (step < 5000) ? base : base * (1.0 + 0.03 * std::sin(0.01 * (step - 5000)));
             hz[j] = static_cast<T>(f);
         }
         for (size_t j = 0; j < size; ++j)
@@ -2766,8 +2771,9 @@ template <typename T>
         if (sampleBits(single.getNextSample()) != sampleBits(blocked.getNextSample())) ++bad;
     }
     if (bad != 0)
-        std::cout << "  moving pitch in range differs: wave " << static_cast<int>(wave) << " f " << base << " width "
-                  << width << " shape " << shape << " bytes " << sizeof(T) << ": " << bad << "\n";
+        std::cout << "  moving pitch in range differs: wave " << static_cast<int>(wave) << " mode "
+                  << static_cast<int>(mode) << " f " << base << " width " << width << " shape " << shape << " bytes "
+                  << sizeof(T) << ": " << bad << "\n";
     return bad;
 }
 
@@ -2775,15 +2781,18 @@ template <typename T>
 [[nodiscard]] long steadyRangeMovingMismatchesOverTheRange()
 {
     using WF = typename Oscillator<T>::Waveform;
+    using AA = typename Oscillator<T>::AntiAliasing;
     long bad = 0;
-    for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
-        for (const double f : { 27.5, 440.0, 1234.5678, 1500.0, 5000.0, 11000.0, 19000.0 })
-            for (const double width : { 0.5, 0.1 })
-                for (const int shape : { 0, 1, 2 })
-                {
-                    if (width != 0.5 && wave != WF::Square) continue;
-                    bad += steadyRangeMovingMismatches<T>(wave, f, width, shape);
-                }
+    for (const AA mode : { AA::PolyBLEP, AA::MinBLEP })
+        for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
+            for (const double f : { 27.5, 440.0, 1234.5678, 1500.0, 5000.0, 11000.0, 19000.0 })
+                for (const double width : { 0.5, 0.1 })
+                    for (const int shape : { 0, 1, 2, 3 })
+                    {
+                        if (width != 0.5 && wave != WF::Square) continue;
+                        if (mode == AA::MinBLEP && wave == WF::Sine) continue;
+                        bad += steadyRangeMovingMismatches<T>(wave, mode, f, width, shape);
+                    }
     return bad;
 }
 
@@ -2793,7 +2802,9 @@ template <typename T>
 // glide played on a synthesizer has it: there processBlock() takes the
 // increments of whole pieces several at a time and finds the edges on them
 // in integers, which a block with a frequency out of range now and then
-// mostly leaves to the per-sample steps.
+// mostly leaves to the per-sample steps. Both corrections: the minBLEP
+// waveforms write the samples between two discontinuities over the
+// corrections pending in their store.
 DSPARK_TEST(Oscillator_processBlock_with_frequencies_in_range_matches_the_per_sample_path)
 {
     const bool dispatch = simd::isRuntimeDispatchActive();

@@ -182,6 +182,29 @@
   #define DSPARK_OSC_SHARED_QUOTIENT 1
 #endif
 
+namespace dspark {
+namespace detail {
+
+/// What the PolyBLEP kernels of Oscillator::processBlock() with frequencies
+/// read of the oscillator, the same for every sample of a block (see
+/// simd::movingBlepBlock() in detail/PolyBlepKernels.inl).
+struct MovingBlepSetup
+{
+    double scale = 0.0;        ///< The reciprocal of the sample rate times 2^52.
+    double least = 0.0;        ///< The least product of a frequency and scale with residuals.
+    double top = 0.0;          ///< The Nyquist frequency.
+    double width = 0.5;        ///< The pulse's width: its falling edge's phase.
+    double dc = 0.0;           ///< The pulse's dc.
+    double guard = 0.0;        ///< Twice the guard of Oscillator::polyApart().
+    double highOut = 1.0;      ///< The pulse's high level less its dc, as the output rounds it.
+    double lowOut = -1.0;      ///< Its low level less its dc.
+    std::uint64_t below = 0;   ///< The falling edge in units of the grid.
+    std::uint64_t dense = 0;   ///< The least increment in units from which every register takes the formula.
+};
+
+} // namespace detail
+} // namespace dspark
+
 // The kernel that writes a steady waveform as the sum of its harmonics
 // (detail/HarmonicKernels.inl), once per copy of the vector abstraction: the
 // build's own and, in x86-64 builds that select kernels at run time, the
@@ -321,13 +344,18 @@ inline std::uint64_t movingUnitOf(F v, double scale) noexcept
     return static_cast<std::uint64_t>(static_cast<std::int64_t>(y + 0.5));
 }
 
-/// simd::movingScan() where there are vector kernels, otherwise one by one:
-/// whether f[0 .. n) holds no NaN, and its least and largest frequencies.
+/// simd::movingPrepare() on the kernel set in use, otherwise one by one: the
+/// units of the phase grid of the frequencies f[0 .. n) into du[0 .. n)
+/// (those in range as movingUnitOf() makes them, the others any value), and
+/// the least and the largest frequency; false where one of them may be NaN.
 template <typename F>
-inline bool movingScan(const F* f, int n, F& lo, F& hi) noexcept
+inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi) noexcept
 {
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
-    return simd::movingScan(f, n, lo, hi);
+  #if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::isRuntimeDispatchActive()) return simd::avx2::movingPrepare(f, n, scale, du, lo, hi);
+  #endif
+    return simd::movingPrepare(f, n, scale, du, lo, hi);
 #else
     F least = f[0], most = f[0];
     bool clean = true;
@@ -337,6 +365,10 @@ inline bool movingScan(const F* f, int n, F& lo, F& hi) noexcept
         clean = clean && v == v;
         least = (v < least) ? v : least;
         most = (v > most) ? v : most;
+        double y = static_cast<double>(v) * scale;
+        DSPARK_OSC_ROUNDED(y);
+        const double z = y + 0.5;
+        du[i] = (z >= 0.0 && z < 4503599627370496.0) ? static_cast<std::uint64_t>(static_cast<std::int64_t>(z)) : 0;
     }
     lo = least;
     hi = most;
@@ -344,47 +376,41 @@ inline bool movingScan(const F* f, int n, F& lo, F& hi) noexcept
 #endif
 }
 
-/// simd::movingUnits() on the kernel set in use, otherwise one by one: the
-/// units of the phase grid of the frequencies f[0 .. n) into du[0 .. n).
-template <typename F>
-inline void movingUnits(const F* f, int n, double scale, std::uint64_t* du) noexcept
+/// Whether processBlock() with frequencies writes the PolyBLEP saw and pulse
+/// on the vector kernels (simd::movingBlepBlock()): on x86, with four or two
+/// doubles to a register, and on Apple's cores; elsewhere (Neoverse, where
+/// two lanes cost more than the per-sample formula's branches) by that
+/// formula on the units of the grid.
+[[nodiscard]] inline bool movingBlepWide() noexcept
 {
-#if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
-  #if defined(DSPARK_SIMD_DISPATCH_AVX2)
-    if (simd::isRuntimeDispatchActive())
-    {
-        simd::avx2::movingUnits(f, n, scale, du);
-        return;
-    }
-  #endif
-    simd::movingUnits(f, n, scale, du);
+#if defined(DSPARK_OSC_APPLE_KERNELS) || defined(DSPARK_SIMD_SSE2)
+    return true;
 #else
-    for (int i = 0; i < n; ++i)
-        du[i] = movingUnitOf(f[i], scale);
+    return false;
 #endif
 }
 
-/// simd::movingBlepKernel() on the kernel set in use, where plainBlepWide():
-/// n samples from the grid units u on, each at the increment of its own
-/// frequency; the units after them.
+/// simd::movingBlepBlock() on the kernel set in use, where movingBlepWide():
+/// the samples of f[0 .. n) up to the last whole register from the grid
+/// units u on; how many it wrote.
 template <int Kind, typename Out, typename F>
-inline std::uint64_t movingBlepRun(Out* out, int n, std::uint64_t u, const F* f, double scale, double width,
-                                   double dc) noexcept
+inline int movingBlepRun(Out* out, int n, const F* f, const MovingBlepSetup& s, std::uint64_t& u,
+                         std::uint64_t& last) noexcept
 {
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
   #if defined(DSPARK_SIMD_DISPATCH_AVX2)
-    if (simd::isRuntimeDispatchActive()) return simd::avx2::movingBlepKernel<Kind>(out, n, u, f, scale, width, dc);
+    if (simd::isRuntimeDispatchActive()) return simd::avx2::movingBlepBlock<Kind>(out, n, f, s, u, last);
   #endif
-    return simd::movingBlepKernel<Kind>(out, n, u, f, scale, width, dc);
+    return simd::movingBlepBlock<Kind>(out, n, f, s, u, last);
 #else
-    // No vector kernels: never asked for here (see plainBlepWide()).
+    // No vector kernels: never asked for here (see movingBlepWide()).
     (void) out;
     (void) n;
     (void) f;
-    (void) scale;
-    (void) width;
-    (void) dc;
-    return u;
+    (void) s;
+    (void) u;
+    (void) last;
+    return 0;
 #endif
 }
 
@@ -1781,15 +1807,19 @@ public:
      *
      * For a pitch that moves within the block (vibrato, glide, drift). Each
      * sample's increment is worked out as setFrequency() works it out, and
-     * the samples are written without a call of either per sample. For the
-     * PolyBLEP waveforms and the sine the increments of up to 64 samples at
-     * a time come from one vector step, in units of the phase grid; the saw
-     * and the pulse find their edges in integers on those units, the
-     * triangle steps its integrator and its normalization (no division) with
-     * the state in registers, and the sine reads its phase from them. The
-     * minBLEP waveforms take their per-sample step. Under hard sync, and
-     * while the sum of harmonics holds a steady note, the samples go through
-     * setFrequency() and getNextSample() as they are.
+     * the samples are written without a call of either per sample. The
+     * increments of up to 64 samples at a time come from one vector step, in
+     * units of the phase grid, and every waveform finds its edges in integers
+     * on those units. The PolyBLEP saw and pulse are written on the vector
+     * kernels where those pay (x86, Apple's cores), the triangle steps its
+     * integrator and its normalization (no division) with the state in
+     * registers, and the sine reads its phase from them. The minBLEP
+     * waveforms write the samples between two discontinuities the same way,
+     * the corrections pending read from their store, and take each sample
+     * whose interval holds a discontinuity through their per-sample step,
+     * which queues its corrections. Under hard sync, and while the sum of
+     * harmonics holds a steady note, the samples go through setFrequency()
+     * and getNextSample() as they are.
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -1844,23 +1874,55 @@ private:
         if constexpr (W == Waveform::Triangle) updateTriNormAt(phaseInc_);
     }
 
-    /** @brief processBlock() with frequencies for the minBLEP waveform W: its
-     *         per-sample step. A steady note that reaches the sum of
-     *         harmonics within the block leaves the rest to
-     *         renderMovingSamples(). */
+    /**
+     * @brief processBlock() with frequencies for the minBLEP waveform W.
+     *
+     * Each piece of up to kMovingPiece samples that movingPiece() takes (the
+     * triangle's normalization anchored on the grid too) goes by
+     * movingTablePiece(); any other through takeFrequency() and
+     * tableSample() sample by sample. A steady note that reaches the sum of
+     * harmonics within the block leaves the rest to renderMovingSamples().
+     */
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingTable(T* out, size_t n, const T* frequencies) noexcept
     {
-        for (size_t i = 0; i < n; ++i)
+        const double scale = invSampleRate_ * kGridUnits;
+        alignas(32) std::uint64_t du[kMovingPiece];
+        for (size_t i = 0; i < n; i += kMovingPiece)
         {
-            takeFrequency<W>(frequencies[i]);
-            out[i] = tableSample<W>();
+            const size_t m = std::min(kMovingPiece, n - i);
+            const int count = static_cast<int>(m);
+            const T* f = frequencies + i;
+            bool anchored = true;
+            if constexpr (W == Waveform::Triangle)
+                anchored = triAnchorInc_ > 0.0 && triAnchorInc_ < 1.0
+                           && phaseOf(unitsOnGrid(triAnchorInc_)) == triAnchorInc_;
+            MovingRange range;
+            const int done = (anchored && movingPiece(f, count, scale, range, du) && range.low != 0)
+                                 ? movingTablePiece<W>(out + i, count, f, du)
+                                 : movingTableSamples<W>(out + i, count, f);
             if (special_) [[unlikely]]
             {
-                renderMovingSamples(out + i + 1, n - i - 1, frequencies + i + 1);
+                const auto taken = static_cast<size_t>(done);
+                renderMovingSamples(out + i + taken, n - i - taken, f + taken);
                 return;
             }
         }
+    }
+
+    /** @brief renderMovingTable() for a piece of @p count samples through
+     *         takeFrequency() and tableSample(); how many it wrote (fewer
+     *         once the sum of harmonics takes over). */
+    template <Waveform W>
+    DSPARK_NOINLINE int movingTableSamples(T* out, int count, const T* f) noexcept
+    {
+        for (int k = 0; k < count; ++k)
+        {
+            takeFrequency<W>(f[k]);
+            out[k] = tableSample<W>();
+            if (special_) [[unlikely]] return k + 1;
+        }
+        return count;
     }
 
     /// The units of the grid of the least and of the largest frequency of a
@@ -1873,16 +1935,18 @@ private:
 
     /**
      * @brief Whether processBlock() with frequencies may take the units of
-     *        the piece f[0 .. m) several at a time (detail::movingUnits()): no
-     *        NaN, every frequency within [0, the Nyquist frequency] and its
-     *        increment at most half a cycle, so that setFrequency()'s clamps
-     *        change none of them. @p range then holds the units of the least
-     *        and of the largest (the units grow with the frequency).
+     *        the piece f[0 .. m) that detail::movingPrepare() works out into
+     *        @p du several at a time: no NaN, every frequency within [0, the
+     *        Nyquist frequency] and its increment at most half a cycle, so
+     *        that setFrequency()'s clamps change none of them. @p range then
+     *        holds the units of the least and of the largest (the units grow
+     *        with the frequency).
      */
-    [[nodiscard]] bool movingPiece(const T* f, int m, double scale, MovingRange& range) const noexcept
+    [[nodiscard]] bool movingPiece(const T* f, int m, double scale, MovingRange& range,
+                                   std::uint64_t* du) const noexcept
     {
         T lo, hi;
-        if (!detail::movingScan(f, m, lo, hi) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
+        if (!detail::movingPrepare(f, m, scale, du, lo, hi) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
         double most = static_cast<double>(hi) * scale;
         DSPARK_OSC_ROUNDED(most);
         if (!(most <= 0.5 * kGridUnits)) return false;
@@ -1919,7 +1983,7 @@ private:
             const int count = static_cast<int>(m);
             const T* f = frequencies + i;
             MovingRange range;
-            if (!movingPiece(f, count, scale, range)) [[unlikely]]
+            if (!movingPiece(f, count, scale, range, du)) [[unlikely]]
             {
                 for (size_t k = 0; k < m; ++k)
                 {
@@ -1928,7 +1992,6 @@ private:
                 }
                 continue;
             }
-            detail::movingUnits(f, count, scale, du);
             std::uint64_t u = unitsOf(phase_);
             for (int k = 0; k < count; ++k)
             {
@@ -2012,6 +2075,194 @@ private:
     }
 
     /**
+     * @brief The samples k .. of a piece on the minBLEP waveform W up to the
+     *        first whose interval reaches the next discontinuity, at most up
+     *        to @p stop: what tableSample() returns for them at the units du,
+     *        the phase from @p u on (left after them) below @p limit, where
+     *        that discontinuity lies.
+     *
+     * With @p Pending the corrections are read from @p slots (sample k's
+     * first) and left there; without, none is pending and each sample is the
+     * waveform's own value. The saw's ramp delay at each increment is the
+     * product setFrequency() rounds, by one product (2 inc blepDelay_ is the
+     * units times a power of two of it); the triangle's normalization moves
+     * as in movingTriangleRun(), its integrator in @p tri. Returns where it
+     * stopped.
+     */
+    template <Waveform W, bool Pending, class Tri>
+    DSPARK_OSC_INLINE int movingTableStretch(T* out, int k, int stop, std::uint64_t& u, std::uint64_t limit,
+                                             const std::uint64_t* du, const T* slots, int lead, Tri& tri,
+                                             MovingNorm& nr, T& norm) noexcept
+    {
+        std::uint64_t run = u;
+        int e = k;
+        if constexpr (W == Waveform::Saw)
+        {
+            (void) lead;
+            (void) tri;
+            (void) nr;
+            (void) norm;
+            const double delayScale = blepDelay_ * 0x1p-51;
+            for (; e < stop; ++e)
+            {
+                const std::uint64_t d = du[e];
+                const std::uint64_t next = run + d;
+                if (next >= limit) break;
+                T delay = static_cast<T>(static_cast<double>(static_cast<std::int64_t>(d)) * delayScale);
+                DSPARK_OSC_ROUNDED(delay);
+                if constexpr (Pending)
+                    out[e] = (rampOf(run) + slots[e - k]) - delay;
+                else
+                    out[e] = rampOf(run) - delay;
+                run = next;
+            }
+        }
+        else if constexpr (W == Waveform::Square)
+        {
+            (void) tri;
+            (void) nr;
+            (void) norm;
+            while (e < stop && run + du[e] < limit)
+            {
+                run += du[e];
+                ++e;
+            }
+            const T level = (u < edgeUnits_) ? T(1) : T(-1);
+            if (e > k)
+            {
+                if constexpr (Pending)
+                    detail::levelOverBlepStore(out + k, slots, e - k, level, pulseDc_, lead);
+                else
+                    detail::fillBlep(out + k, e - k, level - pulseDc_);
+            }
+        }
+        else
+        {
+            (void) lead;
+            const T level = (u < edgeUnits_) ? T(1) : T(-1);
+            for (; e < stop; ++e)
+            {
+                const std::uint64_t d = du[e];
+                const std::uint64_t next = run + d;
+                if (next >= limit) break;
+                const Phase inc = phaseOf(d);
+                std::int64_t off = static_cast<std::int64_t>(d - nr.anchor);
+                if (static_cast<std::uint64_t>(off) + nr.reach > nr.reach + nr.reach) [[unlikely]]
+                {
+                    solveTrianglePeak(inc);
+                    nr = movingNorm();
+                    off = 0;
+                }
+                norm = triNormNear(nr.base, nr.slope, static_cast<T>(off));
+                T raw = level;
+                if constexpr (Pending) raw = level + slots[e - k];
+                out[e] = static_cast<T>(tri.step(inc, 1.0 - inc, static_cast<double>(raw))) * norm;
+                run = next;
+            }
+        }
+        u = run;
+        return e;
+    }
+
+    /**
+     * @brief renderMovingTable() for a piece of @p count samples at the units
+     *        du of its frequencies f (all in range, none zero).
+     *
+     * The piece is walked in stretches with no discontinuity in their
+     * samples' intervals, found in integers on the units of the grid, each
+     * written by movingTableStretch() with the phase, the triangle's
+     * integrator and its normalization in registers and the corrections
+     * pending read from their store (up to where takeCorrection() would
+     * settle it). The sample whose interval holds a discontinuity goes
+     * through tableSample() itself (movingTableEdge()), which queues its
+     * corrections. Returns how many samples it wrote: fewer once the sum of
+     * harmonics takes over.
+     */
+    template <Waveform W>
+    DSPARK_OSC_INLINE int movingTablePiece(T* out, int count, const T* f, const std::uint64_t* du) noexcept
+    {
+        constexpr int kGroup = detail::kBlepGroup<T>;
+        std::uint64_t u = unitsOf(phase_);
+        TriangleRun tri(tri_);
+        MovingNorm nr = movingNorm();
+        T norm = triNorm_;
+        // Whether a sample here has queued corrections: what follows reads
+        // the store in its own groups (see levelOverBlepStore()).
+        bool written = false;
+        int k = 0;
+        while (k < count)
+        {
+            const std::uint64_t limit = (u < edgeUnits_) ? edgeUnits_ : kCycleUnits;
+            int e;
+            if (corrEnd_ != 0)
+            {
+                const int head = corrHead_;
+                const int stop = std::min(count, k + (std::min(corrEnd_, kCorrHeadEnd) - head));
+                e = movingTableStretch<W, true>(out, k, stop, u, limit, du, corrBase() + head,
+                                                written ? head & (kGroup - 1) : 0, tri, nr, norm);
+                if (e > k) advanceCorrections(e - k);
+                // The head reached where takeCorrection() settles the store:
+                // on from there. (A store with no slot left before it, which
+                // the head never meets, would send its sample the per-sample
+                // way below.)
+                if (e == stop && stop > k)
+                {
+                    k = e;
+                    continue;
+                }
+            }
+            else
+            {
+                e = movingTableStretch<W, false>(out, k, count, u, limit, du, nullptr, 0, tri, nr, norm);
+                if (e == count) break;
+            }
+            if constexpr (W == Waveform::Triangle)
+            {
+                // What updateTriNormAt() would have left for the sample before.
+                if (e > 0)
+                {
+                    triNormInc_ = phaseOf(du[e - 1]);
+                    triNorm_ = norm;
+                }
+                tri_ = TriangleState(tri);
+            }
+            phase_ = phaseOf(u);
+            out[e] = movingTableEdge<W>(f[e], du[e]);
+            k = e + 1;
+            if (special_) [[unlikely]] return k;
+            written = true;
+            u = unitsOf(phase_);
+            if constexpr (W == Waveform::Triangle)
+            {
+                tri = TriangleRun(tri_);
+                nr = movingNorm();
+                norm = triNorm_;
+            }
+        }
+        phase_ = phaseOf(u);
+        takeMovingLast(f[count - 1], du[count - 1]);
+        if constexpr (W == Waveform::Triangle)
+        {
+            tri_ = TriangleState(tri);
+            triNormInc_ = phaseInc_;
+            triNorm_ = norm;
+        }
+        return count;
+    }
+
+    /** @brief The sample of renderMovingTable() at the frequency @p freq (in
+     *         range, of @p units on the grid) whose interval holds a
+     *         discontinuity: setFrequency()'s steps for it and tableSample(),
+     *         out of line. */
+    template <Waveform W>
+    DSPARK_NOINLINE T movingTableEdge(T freq, std::uint64_t units) noexcept
+    {
+        takeMovingLast(freq, units);
+        if constexpr (W == Waveform::Triangle) updateTriNormAt(phaseInc_);
+        return tableSample<W>();
+    }
+
+    /**
      * @brief processBlock() with frequencies for the PolyBLEP triangle.
      *
      * A piece that movingPiece() takes, with a normalization anchored on the
@@ -2032,7 +2283,7 @@ private:
             MovingRange range;
             const bool anchored = triAnchorInc_ > 0.0 && triAnchorInc_ < 1.0
                                   && phaseOf(unitsOnGrid(triAnchorInc_)) == triAnchorInc_;
-            if (!anchored || !movingPiece(f, count, scale, range) || range.low == 0) [[unlikely]]
+            if (!anchored || !movingPiece(f, count, scale, range, du) || range.low == 0) [[unlikely]]
             {
                 movingTriangleSamples(out + i, m, f);
                 continue;
@@ -2043,7 +2294,6 @@ private:
                 movingTriangleSamples(out + i, m, f);
                 continue;
             }
-            detail::movingUnits(f, count, scale, du);
             TriangleRun tri(tri_);
             MovingNorm nr = movingNorm();
             T norm = triNorm_;
@@ -2222,10 +2472,27 @@ private:
     }
 
     /** @brief The saw's ramp 2 ph - 1 at the grid units @p u, rounded once
-     *         to T (the integer is exact, the scale a power of two). */
+     *         to T (the integer is exact, the scale a power of two): on
+     *         AArch64 one conversion of the integer as a fixed-point number
+     *         with 52 fractional bits, the same single rounding. */
     static DSPARK_OSC_INLINE T rampOf(std::uint64_t u) noexcept
     {
         const std::int64_t twice = static_cast<std::int64_t>(u + u) - static_cast<std::int64_t>(kCycleUnits);
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && defined(__aarch64__)
+        if constexpr (std::is_same_v<T, float>)
+        {
+            float value;
+            __asm__("scvtf %s0, %x1, #52" : "=w"(value) : "r"(twice));
+            return value;
+        }
+        else if constexpr (std::is_same_v<T, double>)
+        {
+            double value;
+            __asm__("scvtf %d0, %x1, #52" : "=w"(value) : "r"(twice));
+            return value;
+        }
+        else
+#endif
         if constexpr (std::is_same_v<T, float>)
             return static_cast<float>(twice) * 0x1p-52f;
         else
@@ -2238,7 +2505,8 @@ private:
      *
      * The edges are found in integers on the units of the next sample (the
      * phase not wrapped runs on by one sum a sample, the wrap off that
-     * chain); a sample clear of them is the ramp or the level as it is.
+     * chain); a sample clear of them is the ramp or the level as it is, one
+     * next to an edge a branch taken (rare at low pitches).
      */
     template <Waveform W>
     static DSPARK_OSC_INLINE std::uint64_t movingPolyRun(T* out, int n, std::uint64_t u, const std::uint64_t* du,
@@ -2246,39 +2514,98 @@ private:
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         std::uint64_t run = u;
-        for (int i = 0; i < n; ++i)
+        const std::uint64_t* const end = du + n;
+        for (; du != end; ++du, ++out)
         {
-            const std::uint64_t d = du[i];
+            const std::uint64_t d = *du;
             run += d;
             const std::uint64_t next = run & kMask;
             const std::uint64_t reach = d + d;
             if constexpr (W == Waveform::Saw)
             {
                 if (next < reach) [[unlikely]]
-                    out[i] = movingPolyValue<W>(u, next, d, phaseOf(d), reach, p);
+                    *out = movingPolyValue<W>(u, next, d, phaseOf(d), reach, p);
                 else
-                    out[i] = rampOf(u);
+                    *out = rampOf(u);
             }
             else
             {
                 const std::uint64_t hNext = (next - p.below) & kMask;
                 const bool nearFall = p.fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < reach + 4);
                 if (next < reach || nearFall) [[unlikely]]
-                    out[i] = movingPolyValue<W>(u, next, d, phaseOf(d), reach, p);
+                    *out = movingPolyValue<W>(u, next, d, phaseOf(d), reach, p);
                 else
-                    out[i] = (u < p.below) ? p.highOut : p.lowOut;
+                    *out = (u < p.below) ? p.highOut : p.lowOut;
             }
             u = next;
         }
         return u;
     }
 
-    /// Whether a piece of processBlock() with frequencies whose largest
-    /// increment is @p high units goes by the vector kernels, each lane at its
-    /// own increment (see kMovingWideUnits).
-    [[nodiscard]] static DSPARK_OSC_INLINE bool movingWide(std::uint64_t high) noexcept
+    /**
+     * @brief movingPolyRun() without a branch per sample, for pitches where
+     *        many samples lie next to an edge (there the branch was
+     *        mispredicted about one sample in three): every sample's clear
+     *        value first, keeping a list of those next to an edge as it goes,
+     *        then each of those by movingPolyValue().
+     */
+    template <Waveform W>
+    static DSPARK_OSC_INLINE std::uint64_t movingPolyList(T* out, int n, std::uint64_t u, const std::uint64_t* du,
+                                                          const MovingPulse& p) noexcept
     {
-        return detail::plainBlepWide() && high >= kMovingWideUnits;
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        std::uint64_t at[kMovingPiece];
+        std::uint8_t listed[kMovingPiece];
+        int count = 0;
+        std::uint64_t run = u;
+        for (int i = 0; i < n; ++i)
+        {
+            const std::uint64_t d = du[i];
+            run += d;
+            const std::uint64_t next = run & kMask;
+            const std::uint64_t reach = d + d;
+            bool edge = next < reach;
+            if constexpr (W == Waveform::Saw)
+            {
+                out[i] = rampOf(u);
+            }
+            else
+            {
+                const std::uint64_t hNext = (next - p.below) & kMask;
+                edge = edge || (p.fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < reach + 4));
+                out[i] = (u < p.below) ? p.highOut : p.lowOut;
+            }
+            at[i] = u;
+            listed[count] = static_cast<std::uint8_t>(i);
+            count += edge ? 1 : 0;
+            u = next;
+        }
+        for (int j = 0; j < count; ++j)
+        {
+            const int i = listed[j];
+            const std::uint64_t d = du[i];
+            out[i] = movingPolyValue<W>(at[i], (at[i] + d) & kMask, d, phaseOf(d), d + d, p);
+        }
+        return u;
+    }
+
+    /** @brief What the kernels of processBlock() with frequencies read for
+     *         the saw (W Saw) or the pulse of @p p (W Square). */
+    template <Waveform W>
+    [[nodiscard]] detail::MovingBlepSetup movingBlepSetup(const MovingPulse& p) const noexcept
+    {
+        detail::MovingBlepSetup s;
+        s.scale = invSampleRate_ * kGridUnits;
+        s.least = kLeastProduct;
+        s.top = static_cast<double>(nyquist_);
+        s.width = p.edgeAt;
+        s.dc = p.dc;
+        s.guard = 2.0 * kPolyGuard;
+        s.highOut = static_cast<double>(p.highOut);
+        s.lowOut = static_cast<double>(p.lowOut);
+        s.below = p.below;
+        s.dense = (W == Waveform::Saw) ? kMovingDenseSaw : kMovingDensePulse;
+        return s;
     }
 
     /**
@@ -2288,12 +2615,14 @@ private:
      * Every sample is what plainValue() returns for it at the increment
      * setFrequency() gives its frequency, bit for bit: the phase in units of
      * the grid moves on by each sample's own count of units (integer sums,
-     * exact). A piece of up to kMovingPiece samples that movingPiece() takes,
-     * none below polyBlep()'s least increment, has its units worked out
-     * several at a time (detail::movingUnits()) and is written by the
-     * per-sample formula on them (movingPolyRun()), or by the vector kernels
-     * from its frequencies, each lane at its own increment, where
-     * movingWide(); any other piece takes its frequencies one by one.
+     * exact). Where detail::movingBlepWide() the vector kernels write the
+     * block (detail::movingBlepRun()); elsewhere each piece of up to
+     * kMovingPiece samples has its units worked out several at a time
+     * (movingPiece()) and is written by the per-sample formula on them
+     * (movingPolyRun(), or movingPolyList() from kMovingListUnits on). What
+     * neither takes (a frequency that is NaN or out of range, an increment
+     * below polyBlep()'s least, samples past the kernels' last whole
+     * register) takes its frequencies one by one.
      */
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
@@ -2302,37 +2631,50 @@ private:
         Phase inc = phaseInc_;
         std::uint64_t u = unitsOf(phase_);
         const MovingPulse p = movingPulse();
-        const double scale = invSampleRate_ * kGridUnits;
-        alignas(32) std::uint64_t du[kMovingPiece];
-        for (size_t i = 0; i < n; i += kMovingPiece)
+        if (detail::movingBlepWide())
         {
-            const size_t m = std::min(kMovingPiece, n - i);
-            const int count = static_cast<int>(m);
-            const T* f = frequencies + i;
-            MovingRange range;
-            if (!movingPiece(f, count, scale, range) || static_cast<double>(range.low) < kLeastUnits) [[unlikely]]
+            const detail::MovingBlepSetup s = movingBlepSetup<W>(p);
+            size_t i = 0;
+            while (i < n)
             {
-                movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
-                continue;
+                const size_t span = std::min(n - i, kMovingSpan);
+                std::uint64_t last = 0;
+                const auto done = static_cast<size_t>(detail::movingBlepRun<(W == Waveform::Saw) ? 0 : 1>(
+                    out + i, static_cast<int>(span), frequencies + i, s, u, last));
+                if (done != 0)
+                {
+                    inc = phaseOf(last);
+                    freq = frequencies[i + done - 1];
+                    i += done;
+                }
+                if (done < span)
+                {
+                    const size_t m = std::min(kMovingRun, n - i);
+                    movingPolySamples<W>(out + i, m, frequencies + i, u, freq, inc, p);
+                    i += m;
+                }
             }
-            if (movingWide(range.high))
+        }
+        else
+        {
+            const double scale = invSampleRate_ * kGridUnits;
+            alignas(32) std::uint64_t du[kMovingPiece];
+            for (size_t i = 0; i < n; i += kMovingPiece)
             {
-                const double width = (W == Waveform::Square) ? p.edgeAt : 0.5;
-                if constexpr (W == Waveform::Saw)
-                    u = detail::movingBlepRun<0>(out + i, count, u, f, scale, width, 0.0);
-                else if (polyApart(width, phaseOf(range.high)))
-                    u = detail::movingBlepRun<2>(out + i, count, u, f, scale, width, p.dc);
-                else
-                    u = detail::movingBlepRun<1>(out + i, count, u, f, scale, width, p.dc);
-                inc = phaseOf(detail::movingUnitOf(f[m - 1], scale));
-            }
-            else
-            {
-                detail::movingUnits(f, count, scale, du);
-                u = movingPolyRun<W>(out + i, count, u, du, p);
+                const size_t m = std::min(kMovingPiece, n - i);
+                const int count = static_cast<int>(m);
+                const T* f = frequencies + i;
+                MovingRange range;
+                if (!movingPiece(f, count, scale, range, du) || static_cast<double>(range.low) < kLeastUnits) [[unlikely]]
+                {
+                    movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
+                    continue;
+                }
+                u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
+                                                     : movingPolyRun<W>(out + i, count, u, du, p);
                 inc = phaseOf(du[m - 1]);
+                freq = f[m - 1];
             }
-            freq = f[m - 1];
         }
         frequency_ = freq;
         phaseInc_ = inc;
@@ -2583,13 +2925,29 @@ private:
     /// polyBlep()'s least increment in units of the grid: an increment below
     /// it has no residual (see polyLoopUnits()).
     static constexpr double kLeastUnits = 1e-10 * kGridUnits;
+    /// The least product of a frequency and the scale (the reciprocal of the
+    /// sample rate times 2^52) whose increment has polyBlep()'s residuals:
+    /// its units, the product plus one half truncated, reach kLeastUnits.
+    static constexpr double kLeastProduct = static_cast<double>(static_cast<std::uint64_t>(kLeastUnits) + 1) - 0.5;
     /// processBlock() with frequencies works out the increments of this many
-    /// samples at a time (see renderMovingPoly()).
+    /// samples at a time where it writes them by the per-sample formula (see
+    /// renderMovingPoly()).
     static constexpr size_t kMovingPiece = 64;
-    /// The least largest increment, in units of the grid, of a PolyBLEP piece
-    /// of processBlock() with frequencies that the vector kernels write, each
-    /// lane at its own increment (see movingWide()).
-    static constexpr std::uint64_t kMovingWideUnits = kCycleUnits;
+    /// The most samples the vector kernels of processBlock() with frequencies
+    /// take in one call, and the samples it takes one by one where they stop
+    /// at a frequency they cannot take (see detail::movingBlepRun()).
+    static constexpr size_t kMovingSpan = size_t(1) << 20;
+    static constexpr size_t kMovingRun = 256;
+    /// The least increment in units from which those kernels take the
+    /// per-sample formula on every register: an eighth of a cycle for the
+    /// saw, a sixteenth for the pulse (two edges a cycle), where most
+    /// registers hold a sample next to an edge.
+    static constexpr std::uint64_t kMovingDenseSaw = kCycleUnits / 8;
+    static constexpr std::uint64_t kMovingDensePulse = kCycleUnits / 16;
+    /// The largest increment in units from which the per-sample formula on
+    /// the units goes without a branch per sample (movingPolyList()): an
+    /// edge every 32 samples.
+    static constexpr std::uint64_t kMovingListUnits = kCycleUnits / 32;
 
     /**
      * @brief How many of the next samples (at most @p cap) advance without

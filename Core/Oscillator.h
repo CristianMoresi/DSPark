@@ -2866,21 +2866,25 @@ private:
      *
      * The formula carries each edge's residual to the sample after it
      * (movingPolyCarry()) and costs less at some pitches and block lengths,
-     * measured on each (Apple M1 and M2 Pro; AVX2 and SSE2 on Intel Xeon
-     * 6975P-C, AMD EPYC 7763 and 9V74; MSVC; in blocks of 16, 64 and 512).
-     * With four doubles to a register in blocks of up to 16 samples between
-     * about a fiftieth and a tenth of the sample rate (on MSVC below a
-     * quarter at any pitch), and for a pulse whose edges meet up to a fifth;
-     * with two everywhere but the long blocks of the low pitches. On Apple's
-     * cores below a quarter of the sample rate, except for a pulse whose
-     * edges lie apart from a seventh on (the square from 7 kHz). NaN takes the
-     * kernels or the formula as its comparisons fall: each hands it to the
-     * per-sample steps. Either way gives the same samples, so the test is as
-     * short as it can be: the first
-     * frequency's increment against constants one instruction loads and the
-     * edges apart by movingEdgesApart(), not by the kernels' own bound (every
-     * instruction of it is paid by each call: on Apple's cores the pulse in
-     * blocks of 16 ran 4 to 8 % slower with that bound worked out).
+     * measured cell by cell against the kernels on two processors or more of
+     * each target (Apple M1 and M2 Pro; AVX2 and SSE2 on Intel Xeon 6975P-C,
+     * AMD EPYC 7763, 9V45 and 9V74; MSVC; in blocks of 16, 64 and 512), and
+     * taken where it costs less on all of them (where they disagree, the
+     * kernels keep the cell, as before). With four doubles to a
+     * register: blocks of up to kMovingShortBlock samples from a 32nd of the
+     * sample rate up to an eighth (the saw) or a tenth (the pulse); on MSVC
+     * the pulse's blocks of up to that length below a fifth from none. With
+     * two: every block but those longer than kMovingShortBlock below a tenth
+     * (the saw) or a 25th (the pulse). On Apple's cores below a quarter of
+     * the sample rate, except for a pulse whose edges lie apart from a
+     * seventh on (the square from 7 kHz). NaN takes the kernels or the
+     * formula as its comparisons fall: each hands it to the per-sample steps.
+     * Either way gives the same samples, so the test is as short as it can
+     * be: the first frequency's increment against constants one instruction
+     * loads (every instruction of it is paid by each call: on Apple's cores
+     * the pulse in blocks of 16 ran 4 to 8 % slower with the kernels' own
+     * bound worked out, and with AVX2 a pulse in blocks of 16 at low pitches
+     * 3 to 5 % slower with the edges apart tested as well).
      */
     template <Waveform W>
     [[nodiscard]] bool movingTakesBlocks(T f, [[maybe_unused]] size_t n, [[maybe_unused]] const MovingPulse& p) const noexcept
@@ -2894,20 +2898,20 @@ private:
 #else
         if (detail::movingBlepFour())
         {
-  #if defined(_MSC_VER) && !defined(__clang__)
-            return !(n <= kMovingShortBlock && inc < kMovingBlocksInc);
-  #else
-            if (n <= kMovingShortBlock && inc >= kMovingShortLow && inc < kMovingShortHigh) return false;
             if constexpr (W == Waveform::Saw)
-                return true;
+                return !(n <= kMovingShortBlock && inc >= kMovingShortLow && inc < kMovingShortSaw);
+  #if defined(_MSC_VER) && !defined(__clang__)
             else
-                return !(inc < kMovingMeetHigh && !movingEdgesApart(inc, p));
+                return !(n <= kMovingShortBlock && inc < kMovingShortWide);
+  #else
+            else
+                return !(n <= kMovingShortBlock && inc >= kMovingShortLow && inc < kMovingShortPulse);
   #endif
         }
         if constexpr (W == Waveform::Saw)
             return n > kMovingShortBlock && inc < kMovingPairSaw;
         else
-            return n > kMovingPiece && inc < kMovingPairPulse;
+            return n > kMovingShortBlock && inc < kMovingPairPulse;
 #endif
     }
 
@@ -2918,6 +2922,32 @@ private:
     [[nodiscard]] static bool movingEdgesApart(double inc, const MovingPulse& p) noexcept
     {
         return inc + inc <= std::min(p.edgeAt, 1.0 - p.edgeAt);
+    }
+
+    /**
+     * @brief Whether renderMovingPolySteps() writes a piece whose largest
+     *        increment is @p high units by movingPolyCarry() (the saw, and a
+     *        pulse whose falling edge is on the grid).
+     *
+     * On x86 always: there the formula takes the pieces where it costs less
+     * than the kernels (movingTakesBlocks()), and that is how it was
+     * measured. Elsewhere from kMovingListUnits on: below, with an edge every
+     * 32 samples or fewer, the loop from edge to edge (movingPolyRun()) costs
+     * less than a test of every sample (3 to 9 % on Neoverse V3 and Apple
+     * M1). On Apple's cores the saw only up to kMovingCarrySaw: above,
+     * movingPolyList() costs a tenth less (both divide twice an edge there).
+     * The paths give the same samples.
+     */
+    template <Waveform W>
+    [[nodiscard]] static DSPARK_OSC_INLINE bool movingCarries([[maybe_unused]] std::uint64_t high) noexcept
+    {
+#if defined(DSPARK_SIMD_SSE2)
+        return true;
+#elif defined(DSPARK_OSC_APPLE_KERNELS)
+        return high >= kMovingListUnits && (W != Waveform::Saw || high < kMovingCarrySaw);
+#else
+        return high >= kMovingListUnits;
+#endif
     }
 
     /**
@@ -2932,10 +2962,11 @@ private:
      * (detail::movingBlepRun(), reading movingBlepSetup()); elsewhere
      * (renderMovingPolySteps()) each piece of up to kMovingPiece samples has
      * its units worked out several at a time (movingPieceTest()) and is
-     * written by the per-sample formula on them in one pass that carries each
-     * edge's residual on (movingPolyCarry(); a pulse whose falling edge is off
-     * the grid by movingPolyRun(), or movingPolyList() from kMovingListUnits
-     * on). What neither takes (a
+     * written by the per-sample formula on them: in one pass that carries
+     * each edge's residual on where movingCarries() (movingPolyCarry()),
+     * elsewhere and for a pulse whose falling edge is off the grid by
+     * movingPolyRun(), or movingPolyList() from kMovingListUnits on. What
+     * neither takes (a
      * frequency that is NaN or out of range, an increment below polyBlep()'s
      * least, samples past the kernels' last whole register) takes its
      * frequencies one by one.
@@ -3022,9 +3053,7 @@ private:
                 movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
                 continue;
             }
-            if constexpr (W == Waveform::Saw)
-                u = movingPolyCarry<W>(out + i, count, u, du, p);
-            else if (p.fallOnGrid)
+            if ((W == Waveform::Saw || p.fallOnGrid) && movingCarries<W>(range.high))
                 u = movingPolyCarry<W>(out + i, count, u, du, p);
             else
                 u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
@@ -3330,20 +3359,23 @@ private:
     static constexpr double kMovingBlocksInc = 0.25;
     static constexpr double kMovingBlocksPulseSteps = 7.0;
     /// Where the per-sample formula carrying the residual (movingPolyCarry())
-    /// costs less than the vector kernels with four doubles to a register
-    /// (see movingTakesBlocks()): blocks of up to kMovingShortBlock samples
-    /// with increments from kMovingShortLow up to kMovingShortHigh (on MSVC
-    /// up to kMovingBlocksInc from none), and a pulse whose edges meet up to
-    /// kMovingMeetHigh. With two doubles to a register the formula takes
-    /// every block but the saw's longer than kMovingShortBlock below
-    /// kMovingPairSaw and the pulse's longer than kMovingPiece below
+    /// costs less than the vector kernels (see movingTakesBlocks()). With
+    /// four doubles to a register: blocks of up to kMovingShortBlock samples
+    /// with increments from kMovingShortLow up to kMovingShortSaw (the saw)
+    /// or kMovingShortPulse (the pulse; on MSVC up to kMovingShortWide from
+    /// none). With two: every block but the saw's longer than
+    /// kMovingShortBlock below kMovingPairSaw and the pulse's below
     /// kMovingPairPulse.
     static constexpr size_t kMovingShortBlock = 16;
-    static constexpr double kMovingShortLow = 0.02;
-    static constexpr double kMovingShortHigh = 0.1;
-    static constexpr double kMovingMeetHigh = 0.2;
-    static constexpr double kMovingPairSaw = 0.03;
-    static constexpr double kMovingPairPulse = 0.004;
+    static constexpr double kMovingShortLow = 1.0 / 32.0;
+    static constexpr double kMovingShortSaw = 0.125;
+    static constexpr double kMovingShortPulse = 0.1;
+    static constexpr double kMovingShortWide = 0.2;
+    static constexpr double kMovingPairSaw = 0.1;
+    static constexpr double kMovingPairPulse = 0.04;
+    /// The increment in units up to which renderMovingPolySteps() writes the
+    /// saw on Apple's cores by movingPolyCarry() (see movingCarries()).
+    static constexpr std::uint64_t kMovingCarrySaw = kCycleUnits / 5;
     /// The largest increment in units from which the per-sample formula on
     /// the units goes without a branch per sample (movingPolyList()): an
     /// edge every 32 samples.

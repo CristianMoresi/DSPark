@@ -34,8 +34,8 @@ All notable user-facing changes to DSPark are documented here.
   frequencies once, at its end, and the PolyBLEP saw and pulse take, from the
   block's first frequency, the cheaper of the kernels and the per-sample
   formula on the grid's units (the formula below a quarter of the sample
-  rate on Apple's cores, and for a pulse whose edges meet below a seventh of
-  it with SSE2), with the same samples either way. Blocks of 16, ns per
+  rate on Apple's cores, and on x64 where it costs less, see Changed), with
+  the same samples either way. Blocks of 16, ns per
   sample: Apple M1 PolyBLEP saw 110 Hz 1.60 -> 1.25, square 440 Hz 2.47 ->
   1.64, 10 % pulse 110 Hz 2.18 -> 1.38; x64 with the AVX2 kernels (EPYC
   9V74) saw 110 Hz 1.61 -> 1.45, square 110 Hz 2.01 -> 1.69, with SSE2 10 %
@@ -44,6 +44,25 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator::processBlock()` with frequencies, PolyBLEP saw and pulse by
+  the per-sample formula: one pass carries each edge's residual on to the
+  sample after it (one quotient an edge where there were two; two still on
+  Apple's cores, which divide that way), and each target takes the formula
+  where it costs less than its vector kernels, block length by block length,
+  from a measurement of both in every cell on two processors or more (on
+  arm64 below a 32nd of the sample rate the loop from edge to edge, which
+  costs less there with few edges). The samples are the same, bit for bit.
+  Fraction of the previous time at 48 kHz with a 0.3 % vibrato, blocks of
+  16 / 64 / 512: x64 without the AVX2 kernels (EPYC 9V45 and 7763) median
+  0.82 to 0.84, 10 % pulse 7040 Hz 0.58 / 0.65 / 0.63, square 3520 Hz
+  0.63 / 0.69 / 0.72, saw 7040 Hz 0.71 / 0.69 / 0.69; with them, blocks of 16
+  from 1760 to 5280 Hz 0.76 to 0.94 (saw 5280 Hz 0.76 and 0.79, square
+  2640 Hz 0.81); MSVC x64 (EPYC 9V45) blocks of 16 square 1760 Hz 0.62,
+  10 % pulse 2640 Hz 0.66, saw 5280 Hz 0.73; Neoverse V3 from 1760 Hz up
+  0.72 to 0.84 in every block length (square 5280 Hz 0.75 / 0.72 / 0.72);
+  Apple M1 the 10 % pulse from 1760 to 10560 Hz 0.80 to 0.91 (3520 Hz
+  0.80 / 0.85 / 0.87), the saw and the square from 1760 to 5280 Hz down to
+  0.82. The other cells cost what they did.
 - `Oscillator`, triangle under a pitch that moves (PolyBLEP and minBLEP):
   its normalization (the inverse of the integrator's steady peak) follows
   the increment by a first-order expansion of its own around the increment
@@ -363,7 +382,10 @@ All notable user-facing changes to DSPark are documented here.
   unchanged to the bit. `processBlock()` with frequencies pays for the step
   into each sample: 4 to 8 % more per sample at the median of the measured
   cells on x64 (AVX2 and SSE2), Apple M1 and MSVC, at most 13 to 18 % on x64
-  at high pitches, and nothing at the median on Neoverse N2.
+  at high pitches, and nothing at the median on Neoverse N2. Where the
+  per-sample formula writes the block, the pass that carries the residual
+  (see Changed) pays it back and more; the AVX2 kernels in blocks of 64 and
+  more and Apple's cores at low and high pitches keep it.
 
 ## [1.9.0] - 2026-11-24
 

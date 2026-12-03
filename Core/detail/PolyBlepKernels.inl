@@ -437,6 +437,11 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
     }
     else if constexpr (W == 4)
     {
+        // The products held by DSPARK_OSC_ROUNDED() have a type that depends
+        // on W: Clang checks the size of an asm operand where the template is
+        // defined unless its type depends on a parameter, and the copy without
+        // AVX refuses a 256-bit one there.
+        using Wide = typename Vec<double, W>::V;
         const __m256d s = _mm256_set1_pd(scale), half = _mm256_set1_pd(0.5), magic = _mm256_set1_pd(kTwoTo52);
         const __m256i magicBits = _mm256_set1_epi64x(kTwoTo52Bits);
         if constexpr (std::is_same_v<F, float>)
@@ -450,8 +455,8 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                     mn = _mm256_min_ps(mn, v);
                     mx = _mm256_max_ps(mx, v);
                     sum = _mm256_add_ps(sum, v);
-                    __m256d y0 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)), s);
-                    __m256d y1 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)), s);
+                    Wide y0 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)), s);
+                    Wide y1 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)), s);
                     DSPARK_OSC_ROUNDED(y0);
                     DSPARK_OSC_ROUNDED(y1);
                     const __m256d t0 = _mm256_round_pd(_mm256_add_pd(y0, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
@@ -478,7 +483,7 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                     mn = _mm256_min_pd(mn, v);
                     mx = _mm256_max_pd(mx, v);
                     sum = _mm256_add_pd(sum, v);
-                    __m256d y = _mm256_mul_pd(v, s);
+                    Wide y = _mm256_mul_pd(v, s);
                     DSPARK_OSC_ROUNDED(y);
                     const __m256d t = _mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i),

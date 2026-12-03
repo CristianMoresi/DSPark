@@ -2712,6 +2712,142 @@ DSPARK_TEST(Oscillator_processBlock_with_frequencies_matches_setFrequency_and_ge
     EXPECT_EQ(bad, 0L);
 }
 
+namespace {
+
+// Mismatches of processBlock() with frequencies against setFrequency() and
+// getNextSample() for a PolyBLEP waveform (or the sine) whose pitch moves and
+// stays in range, so that whole pieces of the block take their increments
+// several at a time: a deep vibrato (the triangle's normalization leaves its
+// anchor's window), a shallow one (it stays within it) and a glide over two
+// octaves either way (the triangle's integrator crosses between its one- and
+// two-sample recursions both ways); blocks of several lengths.
+template <typename T>
+[[nodiscard]] long steadyRangeMovingMismatches(typename Oscillator<T>::Waveform wave, double base, double width,
+                                               int shape)
+{
+    using Osc = Oscillator<T>;
+    Osc single, blocked;
+    for (Osc* o : { &single, &blocked })
+    {
+        o->prepare(48000.0);
+        o->setWaveform(wave);
+        o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+        o->setPulseWidth(static_cast<T>(width));
+        o->setFrequency(static_cast<T>(base));
+        o->reset();
+    }
+    static constexpr int kLengths[] = { 16, 64, 512, 3, 100, 16, 1000, 64, 2048 };
+    std::vector<T> a, b, hz;
+    long bad = 0;
+    int step = 0;
+    for (const int n : kLengths)
+    {
+        const auto size = static_cast<size_t>(n);
+        a.assign(size, T(0));
+        b.assign(size, T(0));
+        hz.assign(size, T(0));
+        for (size_t j = 0; j < size; ++j, ++step)
+        {
+            double f = base * std::exp2(2.0 * std::sin(0.004 * step));
+            if (shape == 0) f = base * (1.0 + 0.03 * std::sin(0.01 * step));
+            if (shape == 1) f = base * (1.0 + 0.0004 * std::sin(0.02 * step));
+            hz[j] = static_cast<T>(f);
+        }
+        for (size_t j = 0; j < size; ++j)
+        {
+            single.setFrequency(hz[j]);
+            a[j] = single.getNextSample();
+        }
+        blocked.processBlock(b.data(), b.size(), hz.data());
+        for (size_t j = 0; j < size; ++j)
+            if (sampleBits(a[j]) != sampleBits(b[j])) ++bad;
+        if (sampleBits(single.getPhase()) != sampleBits(blocked.getPhase())) ++bad;
+        if (sampleBits(single.getFrequency()) != sampleBits(blocked.getFrequency())) ++bad;
+        if (sampleBits(single.getNextSample()) != sampleBits(blocked.getNextSample())) ++bad;
+    }
+    if (bad != 0)
+        std::cout << "  moving pitch in range differs: wave " << static_cast<int>(wave) << " f " << base << " width "
+                  << width << " shape " << shape << " bytes " << sizeof(T) << ": " << bad << "\n";
+    return bad;
+}
+
+template <typename T>
+[[nodiscard]] long steadyRangeMovingMismatchesOverTheRange()
+{
+    using WF = typename Oscillator<T>::Waveform;
+    long bad = 0;
+    for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
+        for (const double f : { 27.5, 440.0, 1234.5678, 1500.0, 5000.0, 11000.0, 19000.0 })
+            for (const double width : { 0.5, 0.1 })
+                for (const int shape : { 0, 1, 2 })
+                {
+                    if (width != 0.5 && wave != WF::Square) continue;
+                    bad += steadyRangeMovingMismatches<T>(wave, f, width, shape);
+                }
+    return bad;
+}
+
+} // namespace
+
+// The same for a pitch that moves and stays in range, as a vibrato or a
+// glide played on a synthesizer has it: there processBlock() takes the
+// increments of whole pieces several at a time and finds the edges on them
+// in integers, which a block with a frequency out of range now and then
+// mostly leaves to the per-sample steps.
+DSPARK_TEST(Oscillator_processBlock_with_frequencies_in_range_matches_the_per_sample_path)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        bad += steadyRangeMovingMismatchesOverTheRange<float>();
+        bad += steadyRangeMovingMismatchesOverTheRange<double>();
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
+
+// The PolyBLEP triangle is normalized by the inverse of its integrator's
+// steady peak; a pitch that moves takes it from a first-order expansion
+// around the increment it was last solved at, within 0.1 % of it. Expanded
+// as the peak and then inverted, it came to 2.0e-7 of the exact value at
+// 23 kHz / 48 kHz; the expansion of the normalization itself stays below
+// 6e-8 there. Two oscillators with the same integrator state, one solved at
+// the increment and one expanded to it from 0.0999 % above, give samples in
+// the ratio of their normalizations.
+DSPARK_TEST(Oscillator_triangle_normalization_follows_a_moving_pitch_closely)
+{
+    using Osc = Oscillator<double>;
+    double worst = 0.0;
+    for (const double anchor : { 20000.0, 23000.0 })
+    {
+        const double played = anchor * (1.0 - 0.999e-3);
+        Osc expanded, solved;
+        for (Osc* o : { &expanded, &solved })
+        {
+            o->prepare(48000.0);
+            o->setWaveform(Osc::Waveform::Triangle);
+            o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+            o->setFrequency(played);
+            o->reset();
+        }
+        // Away and back by way of the anchor: the integrator stays in its
+        // one-sample recursion, its state untouched.
+        expanded.setFrequency(10000.0);
+        expanded.setFrequency(anchor);
+        expanded.setFrequency(played);
+        for (int i = 0; i < 2000; ++i)
+        {
+            const double e = expanded.getNextSample();
+            const double s = solved.getNextSample();
+            if (std::abs(s) > 0.1) worst = std::max(worst, std::abs(e / s - 1.0));
+        }
+    }
+    std::cout << "  triangle normalization, expanded against solved: " << worst << "\n";
+    EXPECT_LT(worst, 1e-7);
+}
+
 // getNextSample() takes its way from one byte kept with the settings (the
 // waveform, the correction, hard sync, the sum of harmonics). After any of
 // them changes and a reset(), it must give what an oscillator set that way

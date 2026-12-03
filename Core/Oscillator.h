@@ -3734,7 +3734,6 @@ private:
     void refreshEdgeUnits() noexcept
     {
         edgeUnits_ = (waveform_ != Waveform::Saw) ? fallingEdgeUnits() : kCycleUnits;
-        stepEdge_ = phaseOf(edgeUnits_);
         // Half the phase from one discontinuity to the next on average: the
         // span of a block that more likely than not holds none.
         quietReach_ = (waveform_ != Waveform::Saw) ? kCycleUnits / 4 : kCycleUnits / 2;
@@ -4657,7 +4656,7 @@ private:
     DSPARK_OSC_INLINE void watchStep(Phase held) noexcept
     {
         const Phase reach = std::max(held, phaseInc_) + kStepMargin;
-        Phase past = phase_ - stepEdge_;
+        Phase past = phase_ - phaseOf(edgeUnits_);
         if (past < 0.0) past += 1.0;
         if (phase_ < reach || past < reach) [[unlikely]] holdStep(held);
     }
@@ -5361,23 +5360,24 @@ private:
     std::uint64_t quietReach_ = kCycleUnits / 2;   ///< Half a stretch between discontinuities (see quietTableBlock()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
     Phase    stepInc_    = 0.0;      ///< The increment of the last step while stepPending_ (see holdStep()).
-    Phase    stepEdge_   = 1.0;      ///< The falling edge as a phase (1 for the saw), for watchStep().
+
+    // A held step (see holdStep()) and a steady waveform as the sum of its
+    // harmonics (see enterHarmonic()): the flags together, then the counts,
+    // with no padding between them.
     bool     stepWatch_  = false;    ///< A PolyBLEP waveform played by itself: setFrequency() watches the step (see watchStep()).
     bool     stepPending_ = false;   ///< The next sample is past an edge its last step crossed at stepInc_.
-
-    // A steady waveform as the sum of its harmonics (see enterHarmonic()).
     bool     harmonic_   = false;
+    bool     harmOdd_    = false;    ///< The harmonics summed are the odd ones (see harmonicOdd()).
+    bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
     int      harmCount_  = 0;        ///< Terms summed.
-    bool     harmOdd_    = false;    ///< They are the odd harmonics (see harmonicOdd()).
     int      harmPos_    = 0;        ///< Next sample of harm_->buf (kHarmonicGroup: none left).
     int      steadyCrossings_ = 0;   ///< Samples with a discontinuity since the pitch and width last changed.
     int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
+    int      harmFastSlots_ = 0;     ///< Harmonics of the plain recurrence (its slots in use).
+    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
     Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.
     T        steadyWidth_ = T(-1);
     T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.
-    int      harmFastSlots_ = 0;     ///< Harmonics of the plain recurrence (its slots in use).
-    bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
-    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
     detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.
 
     // Hard sync (slave) and minBLEP correction state.

@@ -4,8 +4,43 @@ All notable user-facing changes to DSPark are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- `Oscillator::processBlock(T* buffer, size_t numSamples, const T* frequencies)`:
+  a block whose pitch moves, one frequency for each sample, with the same
+  samples, bit for bit, as `setFrequency()` and `getNextSample()` one by one,
+  and the same state after it (every waveform and correction, pulse width,
+  hard sync, frequencies out of range or not a number). Where a stretch's
+  frequencies stay in range, their increments on the phase grid are worked
+  out several at a time and the edges found on them in integers; the
+  PolyBLEP saw and pulse are written on the vector kernels, each lane at its
+  own increment, and the minBLEP waveforms between their discontinuities
+  from the units of the grid, the corrections read from their store. The
+  synthesizer renders a moving pitch (vibrato, glide, pitch envelope, drift)
+  through it, a block at a time, wherever hard sync and a moving pulse width
+  leave the oscillator to itself. At 48 kHz with a 0.3 % vibrato, ns per
+  sample, one by one -> in blocks of 512 (blocks of 16): x64 with the AVX2
+  kernels (EPYC 9V74) PolyBLEP saw 110 Hz 5.14 -> 0.78 (1.61), saw 14080 Hz
+  5.88 -> 1.09 (2.08), square 1760 Hz 7.42 -> 1.34 (2.88), triangle 440 Hz
+  11.12 -> 2.57 (3.17), minBLEP saw 110 Hz 4.58 -> 1.57 (2.14), square
+  440 Hz 5.41 -> 1.80 (2.49), triangle 110 Hz 9.63 -> 2.71 (3.31), sine
+  9.75 -> 6.25 (6.71); Neoverse N2 PolyBLEP saw 110 Hz 7.11 -> 1.39 (2.07),
+  triangle 110 Hz 16.37 -> 3.99, minBLEP saw 110 Hz 6.36 -> 1.87, triangle
+  110 Hz 15.15 -> 4.77; Apple M1 PolyBLEP saw 110 Hz 5.80 -> 1.00, triangle
+  110 Hz 16.07 -> 1.91, minBLEP saw 110 Hz 5.45 -> 1.23; MSVC x64 (EPYC
+  7763) PolyBLEP saw 110 Hz 6.65 -> 1.06 (2.56), square 3520 Hz 10.63 ->
+  1.94 (4.02), minBLEP saw 110 Hz 7.62 -> 2.03 (2.90), sine 10.27 -> 5.13
+  (6.07).
+
 ### Changed
 
+- `Oscillator`, triangle under a pitch that moves (PolyBLEP and minBLEP):
+  its normalization (the inverse of the integrator's steady peak) follows
+  the increment by a first-order expansion of its own around the increment
+  it was last solved at, instead of expanding the peak and inverting it: no
+  division, and at 23 kHz / 48 kHz, 0.1 % from that increment, its error
+  against the exact value falls from 2.0e-7 to 5.9e-8, for
+  `getNextSample()` and `processBlock()` alike.
 - `Oscillator`, PolyBLEP blocks: the way `processBlock()` writes a block
   (its own loop, stretches between the edges' windows, the per-sample
   formula on the phase in units, the vector kernels) is chosen from one table

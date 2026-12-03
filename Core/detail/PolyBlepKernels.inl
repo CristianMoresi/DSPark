@@ -734,6 +734,23 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
 }
 #endif
 
+/// The lanes movingPhases() marks on x86 (bit i for the sample i) from the
+/// bits of n samples whose own step takes the phase over an edge: the sample
+/// after each of them too (its step in crossed the edge), and the first
+/// sample, at the units u, by its step in (`in`, du[-1]) over the wrap or,
+/// for the pulse, over the falling edge at `below` (two units wider on either
+/// side, as the lanes' test). The same samples as next < du + lag.
+template <int Kind>
+inline std::uint64_t movingMarksAfter(std::uint64_t bits, int n, std::uint64_t u, std::uint64_t in,
+                                      [[maybe_unused]] std::uint64_t below) noexcept
+{
+    constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
+    const std::uint64_t span = (n >= 64) ? ~std::uint64_t(0) : (std::uint64_t(1) << n) - 1;
+    std::uint64_t first = static_cast<std::uint64_t>(u < in);
+    if constexpr (Kind != 0) first |= static_cast<std::uint64_t>(((u - below + 2) & kMask) < in + 4);
+    return bits | ((bits << 1) & span) | first;
+}
+
 /**
  * @brief The phases of n samples (a whole number of registers, n at most
  *        64) at the units du from the grid units `u` on, each sample's
@@ -741,15 +758,17 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
  *
  * With Clear, also each sample clear of every edge into `out` (Kind 0 the
  * saw's ramp, any other the pulse's level less its dc) and, in `edges`, the
- * registers with a sample next to an edge: next < du + lag, lag the units of
- * the step into the sample (du[-1] for the first), which holds exactly where
- * its own step or the step into it takes the phase over the edge, and for
- * the pulse its falling edge's, widened by two units on either side (a
- * register marked once too often only takes the formula, which gives every
- * lane its value). x86 marks every lane of such a register (bit i for the
- * sample i), NEON the register (bit i / 2). The lags are the register's
- * units moved up by a lane, the first read on its own: a load across two
- * of the stores that wrote du would wait for both.
+ * registers with a sample next to an edge: one whose own step takes the
+ * phase over the edge (next < du), or the step into it (the sample after
+ * such a one), and for the pulse its falling edge's, widened by two units on
+ * either side (a register marked once too often only takes the formula,
+ * which gives every lane its value). x86 marks the lanes (bit i for the
+ * sample i): a lane's own crossing, then the bits moved up by one for the
+ * samples after them, and the first sample's step in (du[-1]) on its own.
+ * NEON marks the register (bit i / 2) by next < du + lag, lag the units of
+ * the step into each lane: the register's moved up by a lane, the first the
+ * last of the register before, carried in a register (a load across two of
+ * the stores that wrote du would wait for both).
  *
  * Integer sums across a register, exact; the sum not wrapped runs on from
  * one register to the next and is wrapped where it is read (2^64 is a whole
@@ -768,6 +787,7 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
     [[maybe_unused]] const uint64x2_t below = vdupq_n_u64(s.below), two = vdupq_n_u64(2), four = vdupq_n_u64(4);
     [[maybe_unused]] const float64x2_t one = vdupq_n_f64(1.0), high = vdupq_n_f64(s.highOut), low = vdupq_n_f64(s.lowOut);
     uint64x2_t at = vdupq_n_u64(u);
+    [[maybe_unused]] uint64x2_t before = vld1q_dup_u64(du - 1);
     for (int i = 0; i < n; i += 2)
     {
         const uint64x2_t d = vld1q_u64(du + i);
@@ -779,7 +799,8 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
         if constexpr (Clear)
         {
             const uint64x2_t next = vandq_u64(end, mask);
-            const uint64x2_t reach = vaddq_u64(d, vextq_u64(vld1q_dup_u64(du + i - 1), d, 1));
+            const uint64x2_t reach = vaddq_u64(d, vextq_u64(before, d, 1));
+            before = d;
             uint64x2_t beside = vcltq_u64(next, reach);
             float64x2_t v;
             if constexpr (Kind == 0)
@@ -816,8 +837,8 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
         {
             const __m256i d = _mm256_load_si256(reinterpret_cast<const __m256i*>(du + i));
             // The sums of the lanes up to each (by one lane, then by two).
-            const __m256i shifted = _mm256_permute4x64_epi64(d, _MM_SHUFFLE(2, 1, 0, 0));
-            const __m256i byOne = _mm256_add_epi64(d, _mm256_blend_epi32(shifted, zero, 0x03));
+            const __m256i byOne = _mm256_add_epi64(
+                d, _mm256_blend_epi32(_mm256_permute4x64_epi64(d, _MM_SHUFFLE(2, 1, 0, 0)), zero, 0x03));
             const __m256i upTo = _mm256_add_epi64(byOne, _mm256_permute2x128_si256(byOne, byOne, 0x08));
             const __m256i end = _mm256_add_epi64(at, upTo);
             const __m256i qv = _mm256_and_si256(_mm256_sub_epi64(end, d), mask);
@@ -826,10 +847,8 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
             if constexpr (Clear)
             {
                 const __m256i next = _mm256_and_si256(end, mask);
-                const __m256i lag = _mm256_blend_epi32(shifted, _mm256_set1_epi64x(static_cast<long long>(du[i - 1])), 0x03);
-                const __m256i reach = _mm256_add_epi64(d, lag);
                 // Both below 2^53: the signed comparison is the unsigned one.
-                __m256i beside = _mm256_cmpgt_epi64(reach, next);
+                __m256i beside = _mm256_cmpgt_epi64(d, next);
                 __m256d v;
                 if constexpr (Kind == 0)
                 {
@@ -839,14 +858,15 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
                 else
                 {
                     const __m256i h = _mm256_and_si256(_mm256_add_epi64(_mm256_sub_epi64(next, below), two), mask);
-                    beside = _mm256_or_si256(beside, _mm256_cmpgt_epi64(_mm256_add_epi64(reach, four), h));
+                    beside = _mm256_or_si256(beside, _mm256_cmpgt_epi64(_mm256_add_epi64(d, four), h));
                     v = _mm256_blendv_pd(low, high, _mm256_castsi256_pd(_mm256_cmpgt_epi64(below, qv)));
                 }
                 bits |= static_cast<std::uint64_t>(_mm256_movemask_pd(_mm256_castsi256_pd(beside))) << i;
                 plainBlepStore(out + i, v);
             }
         }
-        edges = bits;
+        if constexpr (Clear) edges = movingMarksAfter<Kind>(bits, n, u, du[-1], s.below);
+        else edges = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         (void) held;
         return static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm256_castsi256_si128(at))) & kMask;
@@ -876,12 +896,9 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
             if constexpr (Clear)
             {
                 const __m128i next = _mm_and_si128(end, mask);
-                const __m128i lag = _mm_or_si128(_mm_slli_si128(d, 8),
-                                                 _mm_loadl_epi64(reinterpret_cast<const __m128i*>(du + i - 1)));
-                const __m128i reach = _mm_add_epi64(d, lag);
                 // No 64-bit comparison in SSE2: the sign of the difference
                 // (both terms below 2^53).
-                __m128i beside = _mm_sub_epi64(next, reach);
+                __m128i beside = _mm_sub_epi64(next, d);
                 __m128d v;
                 if constexpr (Kind == 0)
                 {
@@ -891,7 +908,7 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
                 else
                 {
                     const __m128i h = _mm_and_si128(_mm_add_epi64(_mm_sub_epi64(next, below), two), mask);
-                    beside = _mm_or_si128(beside, _mm_sub_epi64(h, _mm_add_epi64(reach, four)));
+                    beside = _mm_or_si128(beside, _mm_sub_epi64(h, _mm_add_epi64(d, four)));
                     // Every bit of a lane the sign of q - below.
                     const __m128d under = _mm_castsi128_pd(
                         _mm_shuffle_epi32(_mm_srai_epi32(_mm_sub_epi64(qv, below), 31), _MM_SHUFFLE(3, 3, 1, 1)));
@@ -901,7 +918,8 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
                 plainBlepStore(out + i, v);
             }
         }
-        edges = bits;
+        if constexpr (Clear) edges = movingMarksAfter<Kind>(bits, n, u, du[-1], s.below);
+        else edges = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         (void) held;
         return static_cast<std::uint64_t>(_mm_cvtsi128_si64(at)) & kMask;
@@ -960,6 +978,64 @@ inline void movingFormulaAt(Out* out, int i, const std::uint64_t* q, const std::
 #endif
 }
 
+/// movingFormulaAt() on every register of n samples in order: the increment
+/// of the step into each lane is the lane's before it, carried from one
+/// register to the next in a register (into the first, du[-1]).
+template <int Kind, int W = kVecWidth<double>, typename Out>
+inline void movingFormulaRun(Out* out, int n, const std::uint64_t* q, const std::uint64_t* du,
+                             Vec<double, kVecWidth<double>>::V edge, Vec<double, kVecWidth<double>>::V off) noexcept
+{
+#if defined(DSPARK_SIMD_NEON)
+    float64x2_t before = vcvtq_n_f64_u64(vld1q_dup_u64(du - 1), 52);
+    for (int i = 0; i < n; i += 2)
+    {
+        const float64x2_t ph = vcvtq_n_f64_u64(vld1q_u64(q + i), 52);
+        const float64x2_t inc = vcvtq_n_f64_u64(vld1q_u64(du + i), 52);
+        const float64x2_t in = vextq_f64(before, inc, 1);
+        before = inc;
+        plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+    }
+#else
+    constexpr long long kOneBits = 0x3FF0000000000000LL;
+  #if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if constexpr (W == 4)
+    {
+        const __m256i oneBits = _mm256_set1_epi64x(kOneBits);
+        const __m256d one = _mm256_set1_pd(1.0);
+        __m256d before = _mm256_sub_pd(
+            _mm256_castsi256_pd(_mm256_or_si256(_mm256_set1_epi64x(static_cast<long long>(du[-1])), oneBits)), one);
+        for (int i = 0; i < n; i += 4)
+        {
+            const __m256d ph = _mm256_sub_pd(
+                _mm256_castsi256_pd(_mm256_or_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(q + i)), oneBits)), one);
+            const __m256d inc = _mm256_sub_pd(
+                _mm256_castsi256_pd(_mm256_or_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(du + i)), oneBits)), one);
+            // (before 2, before 3, inc 0, inc 1), then lanes 3, 0, 1, 2.
+            const __m256d in = _mm256_shuffle_pd(_mm256_permute2f128_pd(before, inc, 0x21), inc, 0x5);
+            before = inc;
+            plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+        }
+    }
+    else
+  #endif
+    {
+        const __m128i oneBits = _mm_set1_epi64x(kOneBits);
+        const __m128d one = _mm_set1_pd(1.0);
+        __m128d before = _mm_sub_pd(_mm_castsi128_pd(_mm_or_si128(_mm_set1_epi64x(static_cast<long long>(du[-1])), oneBits)), one);
+        for (int i = 0; i < n; i += 2)
+        {
+            const __m128d ph = _mm_sub_pd(
+                _mm_castsi128_pd(_mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(q + i)), oneBits)), one);
+            const __m128d inc = _mm_sub_pd(
+                _mm_castsi128_pd(_mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(du + i)), oneBits)), one);
+            const __m128d in = _mm_shuffle_pd(before, inc, 0x1);
+            before = inc;
+            plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+        }
+    }
+#endif
+}
+
 /**
  * @brief plainBlepStepValue() of Kind on the registers of n samples that
  *        `edges` marks (see movingPhases()), or on every one with All, from
@@ -977,8 +1053,7 @@ inline void movingFormula(Out* out, int n, std::uint64_t edges, const std::uint6
     if constexpr (All)
     {
         (void) edges;
-        for (int i = 0; i < n; i += kWidth)
-            movingFormulaAt<Kind>(out, i, q, du, edge, off);
+        movingFormulaRun<Kind>(out, n, q, du, edge, off);
     }
     else
     {

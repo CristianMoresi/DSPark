@@ -2607,6 +2607,111 @@ DSPARK_TEST(Oscillator_PolyBLEP_blocks_match_samples_across_every_way_bound)
     EXPECT_EQ(bad, 0L);
 }
 
+namespace {
+
+// Mismatches of processBlock() with a frequency for each sample against
+// setFrequency() and getNextSample() sample by sample, for one setting: a
+// vibrato that glides, now and then a frequency below zero, above Nyquist or
+// not a number, and a long steady block (where the sum of harmonics may take
+// over within the block); blocks of several lengths.
+template <typename T>
+[[nodiscard]] long movingPitchMismatches(typename Oscillator<T>::Waveform wave,
+                                         typename Oscillator<T>::AntiAliasing mode, double rate, double base,
+                                         double width, double syncRatio)
+{
+    using Osc = Oscillator<T>;
+    Osc single, blocked;
+    for (Osc* o : { &single, &blocked })
+    {
+        o->prepare(rate);
+        o->setWaveform(wave);
+        o->setAntiAliasing(mode);
+        o->setPulseWidth(static_cast<T>(width));
+        o->setFrequency(static_cast<T>(base));
+        o->setSyncRatio(static_cast<T>(syncRatio));
+        o->reset();
+    }
+    static constexpr int kLengths[] = { 1, 7, 16, 64, 300, 16, 5000, 31, 512 };
+    std::vector<T> a, b, hz;
+    long bad = 0;
+    int step = 0;
+    for (const int n : kLengths)
+    {
+        const auto size = static_cast<size_t>(n);
+        a.assign(size, T(0));
+        b.assign(size, T(0));
+        hz.assign(size, T(0));
+        for (size_t j = 0; j < size; ++j, ++step)
+        {
+            double f = base * (1.0 + 0.01 * std::sin(0.05 * step)) * (1.0 + 0.0001 * step);
+            if (n == 5000)
+            {
+                hz[j] = static_cast<T>(base);
+                continue;
+            }
+            if (step % 97 == 13) f = -5.0;
+            if (step % 89 == 7) f = rate;
+            hz[j] = (step % 101 == 3) ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(f);
+        }
+        for (size_t j = 0; j < size; ++j)
+        {
+            single.setFrequency(hz[j]);
+            a[j] = single.getNextSample();
+        }
+        blocked.processBlock(b.data(), b.size(), hz.data());
+        for (size_t j = 0; j < size; ++j)
+            if (sampleBits(a[j]) != sampleBits(b[j])) ++bad;
+        if (sampleBits(single.getPhase()) != sampleBits(blocked.getPhase())) ++bad;
+        if (sampleBits(single.getFrequency()) != sampleBits(blocked.getFrequency())) ++bad;
+        if (sampleBits(single.getNextSample()) != sampleBits(blocked.getNextSample())) ++bad;
+    }
+    if (bad != 0)
+        std::cout << "  moving pitch differs: wave " << static_cast<int>(wave) << " mode " << static_cast<int>(mode)
+                  << " rate " << rate << " f " << base << " width " << width << " sync " << syncRatio << " bytes "
+                  << sizeof(T) << ": " << bad << "\n";
+    return bad;
+}
+
+template <typename T>
+[[nodiscard]] long movingPitchMismatchesOverTheRange()
+{
+    using WF = typename Oscillator<T>::Waveform;
+    using AA = typename Oscillator<T>::AntiAliasing;
+    long bad = 0;
+    for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
+        for (const AA mode : { AA::MinBLEP, AA::PolyBLEP })
+            for (const double rate : { 48000.0, 44100.0 })
+                for (const double f : { 27.5, 440.0, 1234.5678, 5000.0, 11000.0, 19000.0 })
+                    for (const double width : { 0.5, 0.1 })
+                    {
+                        if (width != 0.5 && wave != WF::Square) continue;
+                        bad += movingPitchMismatches<T>(wave, mode, rate, f, width, 0.0);
+                        if (rate == 48000.0) bad += movingPitchMismatches<T>(wave, mode, rate, f, width, 2.7);
+                    }
+    return bad;
+}
+
+} // namespace
+
+// processBlock() with a frequency for each sample (a pitch that moves within
+// the block) must give what setFrequency() and getNextSample() give sample by
+// sample, bit for bit, and leave the same state: every waveform, correction,
+// pulse width, with and without hard sync, frequencies out of range or not a
+// number, on both kernel sets.
+DSPARK_TEST(Oscillator_processBlock_with_frequencies_matches_setFrequency_and_getNextSample)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        bad += movingPitchMismatchesOverTheRange<float>();
+        bad += movingPitchMismatchesOverTheRange<double>();
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
+
 // getNextSample() takes its way from one byte kept with the settings (the
 // waveform, the correction, hard sync, the sum of harmonics). After any of
 // them changes and a reset(), it must give what an oscillator set that way

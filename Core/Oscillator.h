@@ -1696,6 +1696,209 @@ public:
         else renderSamples(buffer, numSamples);
     }
 
+    /**
+     * @brief Fills a buffer with generated samples, each at its own
+     *        frequency: what setFrequency(frequencies[i]) followed by
+     *        getNextSample() returns for every i, bit for bit, and the state
+     *        they leave.
+     *
+     * For a pitch that moves within the block (vibrato, glide, drift). Each
+     * sample's increment is worked out as setFrequency() works it out, and
+     * the samples are written without a call of either per sample: the
+     * PolyBLEP saw and pulse by the per-sample formula on the phase in units
+     * of the grid, each sample at its own increment; the minBLEP saw and
+     * pulse and the sine by their per-sample step. Under hard sync, while the
+     * sum of harmonics holds a steady note, and for the triangle (whose
+     * normalization follows the pitch), the samples go through setFrequency()
+     * and getNextSample() as they are.
+     *
+     * @param buffer Destination pointer (any alignment).
+     * @param numSamples Number of samples to generate.
+     * @param frequencies The frequency in Hz of each sample, numSamples values
+     *        (clamped to [0, Nyquist]; NaN keeps the frequency before it, as
+     *        setFrequency() does).
+     */
+    void processBlock(T* buffer, size_t numSamples, const T* frequencies) noexcept
+    {
+        if (syncRatio_ > T(1.001) || special_ || waveform_ == Waveform::Triangle) [[unlikely]]
+        {
+            renderMovingSamples(buffer, numSamples, frequencies);
+            return;
+        }
+        switch (samplePath_)
+        {
+            case kSampleTable + 1: renderMovingTable<Waveform::Saw>(buffer, numSamples, frequencies); return;
+            case kSampleTable + 2: renderMovingTable<Waveform::Square>(buffer, numSamples, frequencies); return;
+            case kSamplePlain + 0: renderMovingSine(buffer, numSamples, frequencies); return;
+            case kSamplePlain + 1: renderMovingPoly<Waveform::Saw>(buffer, numSamples, frequencies); return;
+            case kSamplePlain + 2: renderMovingPoly<Waveform::Square>(buffer, numSamples, frequencies); return;
+            default: renderMovingSamples(buffer, numSamples, frequencies); return;
+        }
+    }
+
+private:
+    /** @brief processBlock() with frequencies through setFrequency() and
+     *         getNextSample() themselves. */
+    DSPARK_NOINLINE void renderMovingSamples(T* out, size_t n, const T* frequencies) noexcept
+    {
+        for (size_t i = 0; i < n; ++i)
+        {
+            setFrequency(frequencies[i]);
+            out[i] = getNextSample();
+        }
+    }
+
+    /** @brief What setFrequency() leaves for @p freq without hard sync, the
+     *         special path or the triangle: the frequency, its increment on
+     *         the grid and the saw's ramp delay. */
+    DSPARK_OSC_INLINE void takeFrequency(T freq) noexcept
+    {
+        if (freq != freq) return;
+        frequency_ = std::clamp(freq, T(0), nyquist_);
+        phaseInc_ = toGrid(std::min(static_cast<Phase>(frequency_) * invSampleRate_, 0.5));
+        sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
+    }
+
+    /** @brief processBlock() with frequencies for the minBLEP waveform W: its
+     *         per-sample step. A steady note that reaches the sum of
+     *         harmonics within the block leaves the rest to
+     *         renderMovingSamples(). */
+    template <Waveform W>
+    DSPARK_NOINLINE void renderMovingTable(T* out, size_t n, const T* frequencies) noexcept
+    {
+        for (size_t i = 0; i < n; ++i)
+        {
+            takeFrequency(frequencies[i]);
+            out[i] = tableSample<W>();
+            if (special_) [[unlikely]]
+            {
+                renderMovingSamples(out + i + 1, n - i - 1, frequencies + i + 1);
+                return;
+            }
+        }
+    }
+
+    /** @brief processBlock() with frequencies for the sine. */
+    DSPARK_NOINLINE void renderMovingSine(T* out, size_t n, const T* frequencies) noexcept
+    {
+        for (size_t i = 0; i < n; ++i)
+        {
+            takeFrequency(frequencies[i]);
+            out[i] = plainSample<Waveform::Sine>();
+        }
+    }
+
+    /** @brief polyBlep()'s residual of a sample just before an edge at its
+     *         own increment @p inc: @p ph its phase relative to the edge and
+     *         @p next the units of the phase the next sample takes (see
+     *         blepBeforeEdge(); nothing is handed on, the next sample's
+     *         increment may differ). */
+    static DSPARK_OSC_INLINE Phase blepBeforeOwn([[maybe_unused]] Phase ph, [[maybe_unused]] std::uint64_t next,
+                                                 Phase inc) noexcept
+    {
+#if DSPARK_OSC_SHARED_QUOTIENT
+        return blepAhead(phaseOf(next) / inc);
+#else
+        return blepBefore((ph - 1.0) / inc);
+#endif
+    }
+
+    /**
+     * @brief processBlock() with frequencies for the PolyBLEP saw (W Saw) or
+     *        pulse (W Square): polyLoopUnits() with each sample at its own
+     *        increment.
+     *
+     * Every sample is what plainValue() returns for it at the increment
+     * setFrequency() gives its frequency, bit for bit: the phase in units of
+     * the grid moves on by each sample's own count of units (integer sums,
+     * exact), the samples clear of every edge are the ramp or the pulse's
+     * level less its dc, and the others take the residual of the side of
+     * their edge from their own quotient.
+     */
+    template <Waveform W>
+    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
+    {
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        const T width = pulseWidth_, dc = pulseDc_;
+        const T top = nyquist_;
+        const double perSample = invSampleRate_;
+        T freq = frequency_;
+        Phase inc = phaseInc_;
+        std::uint64_t u = unitsOf(phase_);
+        [[maybe_unused]] const std::uint64_t below = edgeUnits_;
+        [[maybe_unused]] constexpr bool kOnGrid = std::is_same_v<T, float>;
+        [[maybe_unused]] const bool fallOnGrid = kOnGrid || phaseOf(below) == static_cast<Phase>(width);
+        [[maybe_unused]] const Phase edgeAt = static_cast<Phase>(width);
+        [[maybe_unused]] const T highOut = static_cast<T>(1.0 - static_cast<Phase>(dc));
+        [[maybe_unused]] const T lowOut = static_cast<T>(-1.0 - static_cast<Phase>(dc));
+        for (size_t i = 0; i < n; ++i)
+        {
+            const T f = frequencies[i];
+            if (f == f)
+            {
+                freq = std::clamp(f, T(0), top);
+                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));
+            }
+            const std::uint64_t du = unitsOnGrid(inc);
+            // Near the wrap: next below this (none below polyBlep()'s least
+            // increment).
+            const std::uint64_t reach = (inc < 1e-10) ? 0 : du + du;
+            const std::uint64_t next = (u + du) & kMask;
+            if constexpr (W == Waveform::Saw)
+            {
+                if (next < reach)
+                {
+                    const Phase ph = phaseOf(u);
+                    const Phase b = (u < du) ? blepAfter(ph / inc) : blepBeforeOwn(ph, next, inc);
+                    out[i] = static_cast<T>(2.0 * ph - 1.0 - b);
+                }
+                else
+                {
+                    out[i] = static_cast<T>(static_cast<Phase>(static_cast<std::int64_t>(u + u) - static_cast<std::int64_t>(kCycleUnits))
+                                            * (1.0 / kGridUnits));
+                }
+            }
+            else
+            {
+                const std::uint64_t h = (u + kCycleUnits - below) & kMask;
+                const std::uint64_t hNext = (h + du) & kMask;
+                const std::uint64_t fallReach = (inc < 1e-10) ? 0 : du + du + 4;
+                const bool nearWrap = next < reach;
+                const bool nearFall = fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < fallReach);
+                if (!(nearWrap || nearFall))
+                {
+                    out[i] = (u < below) ? highOut : lowOut;
+                }
+                else
+                {
+                    Phase raw = (u < below) ? 1.0 : -1.0;
+                    if (nearWrap)
+                        raw += (u < du) ? blepAfter(phaseOf(u) / inc) : blepBeforeOwn(phaseOf(u), next, inc);
+                    if (nearFall)
+                    {
+                        if (fallOnGrid)
+                        {
+                            raw -= (h < du) ? blepAfter(phaseOf(h) / inc) : blepBeforeOwn(phaseOf(h), hNext, inc);
+                        }
+                        else
+                        {
+                            Phase halfPhase = phaseOf(u) + (1.0 - edgeAt);
+                            if (halfPhase >= 1.0) halfPhase -= 1.0;
+                            raw -= polyBlep(halfPhase, inc);
+                        }
+                    }
+                    out[i] = static_cast<T>(raw - static_cast<Phase>(dc));
+                }
+            }
+            u = next;
+        }
+        frequency_ = freq;
+        phaseInc_ = inc;
+        sawDelay_ = static_cast<T>(2.0 * inc * blepDelay_);
+        phase_ = phaseOf(u);
+    }
+
+public:
     /** @brief Generator contract alias for getNextSample() (GeneratorProcessor). */
     [[nodiscard]] inline T getSample() noexcept { return getNextSample(); }
 

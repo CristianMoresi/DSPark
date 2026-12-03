@@ -53,6 +53,36 @@ inline Vec<double, kVecWidth<double>>::V plainBlepOf(Vec<double, kVecWidth<doubl
     return L::select(L::lt(x, inc), after, L::keep(before, ahead));
 }
 
+/// plainBlepOf() of a pitch that moves, Oscillator's polyBlepStep() on every
+/// lane: a lane past the edge (x below `in`, the increment of the step into
+/// it, which took the phase over the edge) takes its residual from that
+/// step's quotient x / in, the quotient the lane before the edge took; a
+/// lane before it from its own (`inc`, `top` = 1 - inc). `in` is zero where
+/// the step into the lane has no residuals (below the least increment).
+/// With `in` equal to `inc`, plainBlepOf() bit for bit.
+inline Vec<double, kVecWidth<double>>::V plainBlepStepOf(Vec<double, kVecWidth<double>>::V x, Vec<double, kVecWidth<double>>::V inc,
+                                                         Vec<double, kVecWidth<double>>::V top,
+                                                         Vec<double, kVecWidth<double>>::V in) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    const L::V one = L::set1(1.0);
+    const L::M before = L::lt(top, x);
+    const L::M past = L::lt(x, in);
+    const L::V den = L::select(past, in, inc);
+#if defined(DSPARK_SIMD_NEON) && defined(DSPARK_OSC_APPLE_KERNELS)
+    const L::V t = L::div(L::sub(x, L::keep(before, one)), den);
+    const L::V after = vsubq_f64(vfmsq_f64(L::add(t, t), t, t), one);
+    const L::V ahead = L::add(L::add(vfmaq_f64(t, t, t), t), one);
+#else
+    const L::V t = L::div(L::sub(x, L::keep(before, top)), den);
+    L::V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+    const L::V after = L::sub(L::sub(L::add(t, t), square), one);
+    const L::V ahead = square;
+#endif
+    return L::select(past, after, L::keep(before, ahead));
+}
+
 /// A register's samples to `out`, converted to float in the register.
 template <int W = kVecWidth<double>>
 inline void plainBlepStore(float* out, typename Vec<double, W>::V v) noexcept
@@ -176,6 +206,43 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
         {
             const auto nearWrap = L::either(L::lt(q, inc), L::lt(top, q));
             const V b = plainBlepOf(L::select(nearWrap, q, half), inc, top);
+            return L::sub(L::add(level, L::negateUnless(nearWrap, b)), off);
+        }
+    }
+}
+
+/// plainBlepValue() of a pitch that moves (Oscillator's stepValue()): the
+/// residuals by plainBlepStepOf(), `in` the increment of the step into each
+/// lane. Kind 2 needs the edges two increments apart at the lane's own
+/// increment and at `in` alike.
+template <int Kind>
+inline Vec<double, kVecWidth<double>>::V plainBlepStepValue(Vec<double, kVecWidth<double>>::V q, Vec<double, kVecWidth<double>>::V inc,
+                                                            Vec<double, kVecWidth<double>>::V in,
+                                                            [[maybe_unused]] Vec<double, kVecWidth<double>>::V edge,
+                                                            [[maybe_unused]] Vec<double, kVecWidth<double>>::V off) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0);
+    const V top = L::sub(one, inc);
+    if constexpr (Kind == 0)
+    {
+        return L::sub(L::sub(L::mul(L::set1(2.0), q), one), plainBlepStepOf(q, inc, top, in));
+    }
+    else
+    {
+        const V level = L::select(L::lt(q, edge), one, L::set1(-1.0));
+        V half = L::add(q, L::sub(one, edge));
+        half = L::sub(half, L::keepNot(L::lt(half, one), one));
+        if constexpr (Kind == 1)
+        {
+            const V raw = L::add(level, plainBlepStepOf(q, inc, top, in));
+            return L::sub(L::sub(raw, plainBlepStepOf(half, inc, top, in)), off);
+        }
+        else
+        {
+            const auto nearWrap = L::either(L::lt(q, in), L::lt(top, q));
+            const V b = plainBlepStepOf(L::select(nearWrap, q, half), inc, top, in);
             return L::sub(L::add(level, L::negateUnless(nearWrap, b)), off);
         }
     }
@@ -674,11 +741,15 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
  *
  * With Clear, also each sample clear of every edge into `out` (Kind 0 the
  * saw's ramp, any other the pulse's level less its dc) and, in `edges`, the
- * registers with a sample next to an edge: next < 2 du, the per-sample
- * formula's test, and for the pulse its falling edge's, widened by two units
- * on either side (a register marked once too often only takes the formula,
- * which gives every lane its value). x86 marks every lane of such a register
- * (bit i for the sample i), NEON the register (bit i / 2).
+ * registers with a sample next to an edge: next < du + lag, lag the units of
+ * the step into the sample (du[-1] for the first), which holds exactly where
+ * its own step or the step into it takes the phase over the edge, and for
+ * the pulse its falling edge's, widened by two units on either side (a
+ * register marked once too often only takes the formula, which gives every
+ * lane its value). x86 marks every lane of such a register (bit i for the
+ * sample i), NEON the register (bit i / 2). The lags are the register's
+ * units moved up by a lane, the first read on its own: a load across two
+ * of the stores that wrote du would wait for both.
  *
  * Integer sums across a register, exact; the sum not wrapped runs on from
  * one register to the next and is wrapped where it is read (2^64 is a whole
@@ -708,8 +779,8 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
         if constexpr (Clear)
         {
             const uint64x2_t next = vandq_u64(end, mask);
-            const uint64x2_t twice = vaddq_u64(d, d);
-            uint64x2_t beside = vcltq_u64(next, twice);
+            const uint64x2_t reach = vaddq_u64(d, vextq_u64(vld1q_dup_u64(du + i - 1), d, 1));
+            uint64x2_t beside = vcltq_u64(next, reach);
             float64x2_t v;
             if constexpr (Kind == 0)
             {
@@ -719,7 +790,7 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
             else
             {
                 const uint64x2_t h = vandq_u64(vaddq_u64(vsubq_u64(next, below), two), mask);
-                beside = vorrq_u64(beside, vcltq_u64(h, vaddq_u64(twice, four)));
+                beside = vorrq_u64(beside, vcltq_u64(h, vaddq_u64(reach, four)));
                 v = vbslq_f64(vcltq_u64(qv, below), high, low);
             }
             bits |= static_cast<std::uint64_t>(vmaxvq_u32(vreinterpretq_u32_u64(beside)) != 0) << (i >> 1);
@@ -745,8 +816,8 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
         {
             const __m256i d = _mm256_load_si256(reinterpret_cast<const __m256i*>(du + i));
             // The sums of the lanes up to each (by one lane, then by two).
-            const __m256i byOne = _mm256_add_epi64(
-                d, _mm256_blend_epi32(_mm256_permute4x64_epi64(d, _MM_SHUFFLE(2, 1, 0, 0)), zero, 0x03));
+            const __m256i shifted = _mm256_permute4x64_epi64(d, _MM_SHUFFLE(2, 1, 0, 0));
+            const __m256i byOne = _mm256_add_epi64(d, _mm256_blend_epi32(shifted, zero, 0x03));
             const __m256i upTo = _mm256_add_epi64(byOne, _mm256_permute2x128_si256(byOne, byOne, 0x08));
             const __m256i end = _mm256_add_epi64(at, upTo);
             const __m256i qv = _mm256_and_si256(_mm256_sub_epi64(end, d), mask);
@@ -755,9 +826,10 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
             if constexpr (Clear)
             {
                 const __m256i next = _mm256_and_si256(end, mask);
-                const __m256i twice = _mm256_add_epi64(d, d);
+                const __m256i lag = _mm256_blend_epi32(shifted, _mm256_set1_epi64x(static_cast<long long>(du[i - 1])), 0x03);
+                const __m256i reach = _mm256_add_epi64(d, lag);
                 // Both below 2^53: the signed comparison is the unsigned one.
-                __m256i beside = _mm256_cmpgt_epi64(twice, next);
+                __m256i beside = _mm256_cmpgt_epi64(reach, next);
                 __m256d v;
                 if constexpr (Kind == 0)
                 {
@@ -767,7 +839,7 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
                 else
                 {
                     const __m256i h = _mm256_and_si256(_mm256_add_epi64(_mm256_sub_epi64(next, below), two), mask);
-                    beside = _mm256_or_si256(beside, _mm256_cmpgt_epi64(_mm256_add_epi64(twice, four), h));
+                    beside = _mm256_or_si256(beside, _mm256_cmpgt_epi64(_mm256_add_epi64(reach, four), h));
                     v = _mm256_blendv_pd(low, high, _mm256_castsi256_pd(_mm256_cmpgt_epi64(below, qv)));
                 }
                 bits |= static_cast<std::uint64_t>(_mm256_movemask_pd(_mm256_castsi256_pd(beside))) << i;
@@ -804,10 +876,12 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
             if constexpr (Clear)
             {
                 const __m128i next = _mm_and_si128(end, mask);
-                const __m128i twice = _mm_add_epi64(d, d);
+                const __m128i lag = _mm_or_si128(_mm_slli_si128(d, 8),
+                                                 _mm_loadl_epi64(reinterpret_cast<const __m128i*>(du + i - 1)));
+                const __m128i reach = _mm_add_epi64(d, lag);
                 // No 64-bit comparison in SSE2: the sign of the difference
                 // (both terms below 2^53).
-                __m128i beside = _mm_sub_epi64(next, twice);
+                __m128i beside = _mm_sub_epi64(next, reach);
                 __m128d v;
                 if constexpr (Kind == 0)
                 {
@@ -817,7 +891,7 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
                 else
                 {
                     const __m128i h = _mm_and_si128(_mm_add_epi64(_mm_sub_epi64(next, below), two), mask);
-                    beside = _mm_or_si128(beside, _mm_sub_epi64(h, _mm_add_epi64(twice, four)));
+                    beside = _mm_or_si128(beside, _mm_sub_epi64(h, _mm_add_epi64(reach, four)));
                     // Every bit of a lane the sign of q - below.
                     const __m128d under = _mm_castsi128_pd(
                         _mm_shuffle_epi32(_mm_srai_epi32(_mm_sub_epi64(qv, below), 31), _MM_SHUFFLE(3, 3, 1, 1)));
@@ -839,16 +913,20 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
 #endif
 }
 
-/// plainBlepValue() of one register at sample i, from its phases in units q
-/// and its increments in units du (each exact as a double).
+/// plainBlepStepValue() of one register at sample i, from its phases in
+/// units q, its increments in units du and the units of the steps into its
+/// samples (du from i - 1 on, the first read on its own as movingPhases()
+/// reads it), each exact as a double.
 template <int Kind, int W = kVecWidth<double>, typename Out>
 inline void movingFormulaAt(Out* out, int i, const std::uint64_t* q, const std::uint64_t* du,
                             Vec<double, kVecWidth<double>>::V edge, Vec<double, kVecWidth<double>>::V off) noexcept
 {
 #if defined(DSPARK_SIMD_NEON)
+    const uint64x2_t d = vld1q_u64(du + i);
     const float64x2_t ph = vcvtq_n_f64_u64(vld1q_u64(q + i), 52);
-    const float64x2_t inc = vcvtq_n_f64_u64(vld1q_u64(du + i), 52);
-    plainBlepStore(out + i, plainBlepValue<Kind>(ph, inc, edge, off));
+    const float64x2_t inc = vcvtq_n_f64_u64(d, 52);
+    const float64x2_t in = vcvtq_n_f64_u64(vextq_u64(vld1q_dup_u64(du + i - 1), d, 1), 52);
+    plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
 #else
     // 1 + x 2^-52 from the significand, less 1: x 2^-52 exactly.
     constexpr long long kOneBits = 0x3FF0000000000000LL;
@@ -857,31 +935,37 @@ inline void movingFormulaAt(Out* out, int i, const std::uint64_t* q, const std::
     {
         const __m256i oneBits = _mm256_set1_epi64x(kOneBits);
         const __m256d one = _mm256_set1_pd(1.0);
+        const __m256i d = _mm256_load_si256(reinterpret_cast<const __m256i*>(du + i));
+        const __m256i lag = _mm256_blend_epi32(_mm256_permute4x64_epi64(d, _MM_SHUFFLE(2, 1, 0, 0)),
+                                               _mm256_set1_epi64x(static_cast<long long>(du[i - 1])), 0x03);
         const __m256d ph = _mm256_sub_pd(
             _mm256_castsi256_pd(_mm256_or_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(q + i)), oneBits)), one);
-        const __m256d inc = _mm256_sub_pd(
-            _mm256_castsi256_pd(_mm256_or_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(du + i)), oneBits)), one);
-        plainBlepStore(out + i, plainBlepValue<Kind>(ph, inc, edge, off));
+        const __m256d inc = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(d, oneBits)), one);
+        const __m256d in = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(lag, oneBits)), one);
+        plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
     }
     else
   #endif
     {
         const __m128i oneBits = _mm_set1_epi64x(kOneBits);
         const __m128d one = _mm_set1_pd(1.0);
+        const __m128i d = _mm_load_si128(reinterpret_cast<const __m128i*>(du + i));
+        const __m128i lag = _mm_or_si128(_mm_slli_si128(d, 8), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(du + i - 1)));
         const __m128d ph = _mm_sub_pd(
             _mm_castsi128_pd(_mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(q + i)), oneBits)), one);
-        const __m128d inc = _mm_sub_pd(
-            _mm_castsi128_pd(_mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(du + i)), oneBits)), one);
-        plainBlepStore(out + i, plainBlepValue<Kind>(ph, inc, edge, off));
+        const __m128d inc = _mm_sub_pd(_mm_castsi128_pd(_mm_or_si128(d, oneBits)), one);
+        const __m128d in = _mm_sub_pd(_mm_castsi128_pd(_mm_or_si128(lag, oneBits)), one);
+        plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
     }
 #endif
 }
 
 /**
- * @brief plainBlepValue() of Kind on the registers of n samples that `edges`
- *        marks (see movingPhases()), or on every one with All, from their
- *        phases q and increments du in units: each lane the per-sample
- *        formula at its own increment, bit for bit.
+ * @brief plainBlepStepValue() of Kind on the registers of n samples that
+ *        `edges` marks (see movingPhases()), or on every one with All, from
+ *        their phases q and increments du in units (du[-1] the step into
+ *        the first): each lane the per-sample formula at its own increment
+ *        and the step into it, bit for bit.
  */
 template <int Kind, bool All, typename Out>
 inline void movingFormula(Out* out, int n, std::uint64_t edges, const std::uint64_t* q, const std::uint64_t* du,
@@ -919,8 +1003,10 @@ inline void movingFormula(Out* out, int n, std::uint64_t edges, const std::uint6
  *        pulse (Kind 1) on the kernels: the samples of f[0 .. n) up to the
  *        last whole register, each what setFrequency() and getNextSample()
  *        make of its frequency, bit for bit, from the grid units `u` on
- *        (moved on past them); `last` the units of the last sample's
- *        increment. Returns how many samples it wrote: fewer where a run of
+ *        (moved on past them); `last` on the way in the units of the step
+ *        into the first sample (zero below the least increment with
+ *        residuals), on the way out those of the last sample's step.
+ *        Returns how many samples it wrote: fewer where a run of
  *        up to 256 frequencies holds one it cannot take (NaN, out of range,
  *        or an increment below the least with residuals), at whose start it
  *        stops.
@@ -938,8 +1024,8 @@ inline void movingFormula(Out* out, int n, std::uint64_t edges, const std::uint6
  * registers hold a sample next to an edge, every register takes the formula:
  * either way gives every sample its value. The pulse takes one division a
  * lane where its edges lie two increments apart at every increment of the
- * run, as polyApart() decides it (with two doubles at the run's largest: a
- * smaller one only keeps them apart).
+ * run and at the step into it, as polyApart() decides it (with two doubles
+ * at the largest of those: a smaller one only keeps them apart).
  */
 template <int Kind, typename Out, typename F>
 inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
@@ -948,12 +1034,16 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
     constexpr int kWidth = kVecWidth<double>;
     constexpr int kRun = 256;
     constexpr int kPiece = 64;
-    alignas(32) std::uint64_t du[kRun];
+    // du[-1]: the units of the step into a run's first sample; the units
+    // stay aligned.
+    alignas(32) std::uint64_t units[kRun + 4];
+    std::uint64_t* const du = units + 4;
     alignas(32) std::uint64_t q[kPiece];
     const int whole = n - n % kWidth;
     for (int c = 0; c < whole; c += kRun)
     {
         const int m = (whole - c < kRun) ? whole - c : kRun;
+        du[-1] = last;
         [[maybe_unused]] bool apart = false;
         bool dense = false;
 #if defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)
@@ -965,7 +1055,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
                 if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
                 return c;
             }
-            apart = (test & 2) != 0;
+            apart = (test & 2) != 0 && static_cast<double>(last) <= s.apart;
             dense = du[0] >= s.dense;
         }
         else
@@ -993,7 +1083,8 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             [[maybe_unused]] const std::uint64_t top = static_cast<std::uint64_t>(static_cast<std::int64_t>(most + 0.5));
             if constexpr (Kind != 0)
             {
-                const double inc = static_cast<double>(static_cast<std::int64_t>(top)) * (1.0 / 4503599627370496.0);
+                const std::uint64_t widest = (top > last) ? top : last;
+                const double inc = static_cast<double>(static_cast<std::int64_t>(widest)) * (1.0 / 4503599627370496.0);
                 const double gap = inc + inc + s.guard;
                 apart = s.width >= gap && s.width <= 1.0 - gap;
             }

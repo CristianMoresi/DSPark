@@ -435,7 +435,9 @@ inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F&
 
 /// simd::movingBlepBlock() on the kernel set in use, where movingBlepWide():
 /// the samples of f[0 .. n) up to the last whole register from the grid
-/// units u on; how many it wrote.
+/// units u on, `last` the units of the step into the first (zero below the
+/// least increment with residuals) and, once it wrote any, of the last
+/// sample's step; how many it wrote.
 template <int Kind, typename Out, typename F>
 inline int movingBlepRun(Out* out, int n, const F* f, const MovingBlepSetup& s, std::uint64_t& u,
                          std::uint64_t& last) noexcept
@@ -534,6 +536,7 @@ public:
         // correction table.
         if (antiAliasing_ == AntiAliasing::MinBLEP) (void) harm_.make();
         setFrequency(frequency_);
+        clearStep();
         if (!syncOn_) primeMinBlep();
         markPrimed();
     }
@@ -549,6 +552,12 @@ public:
 
     /**
      * @brief Sets the oscillator's fundamental frequency.
+     *
+     * Under PolyBLEP the sample just past an edge takes its residual from
+     * the step that crossed the edge, the quotient the sample before it
+     * took, whatever increment it has itself: a change of the frequency
+     * between the two leaves the edge in one place.
+     *
      * @param freq Frequency in Hz. Will be clamped between 0 and Nyquist.
      */
     void setFrequency(T freq) noexcept
@@ -571,6 +580,7 @@ public:
         if (w == waveform_) return;
         if (harmonic_) leaveHarmonic(phaseInc_);
         waveform_ = w;
+        stepPending_ = false;
         refreshBlockPath();
         // The triangle's normalization is only kept current while it plays,
         // and its integrator goes on from its last value.
@@ -601,6 +611,7 @@ public:
         if (harmonic_) leaveHarmonic(phaseInc_);
         const AntiAliasing heldMode = antiAliasing_;
         antiAliasing_ = mode;
+        stepPending_ = false;
         refreshBlockPath();
         crossTriangleSingle(phaseInc_, heldMode);
         if (!syncOn_) primeMinBlep();
@@ -709,6 +720,7 @@ public:
         // the phase grid (see toGrid()).
         phase_ = toGrid(static_cast<Phase>(phase) - std::floor(static_cast<Phase>(phase)));
         if (phase_ >= 1.0) phase_ -= 1.0;
+        clearStep();
 
         if (syncOn_)
         {
@@ -736,6 +748,7 @@ public:
         if (harmonic_) leaveHarmonic(phaseInc_);
         phase_ = 0.0;
         slavePhase_ = 0.0;
+        clearStep();
         clearCorrections();
         resetAge_ = { kNoReset, kNoReset };
         if (!syncOn_) primeMinBlep();
@@ -1862,7 +1875,9 @@ public:
      * whose interval holds a discontinuity through their per-sample step,
      * which queues its corrections. Under hard sync, and while the sum of
      * harmonics holds a steady note, the samples go through setFrequency()
-     * and getNextSample() as they are.
+     * and getNextSample() as they are. Under PolyBLEP a sample just past an
+     * edge takes its residual from the step into it, as setFrequency()
+     * leaves it (one quotient for both samples of an edge).
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -1896,6 +1911,16 @@ private:
      *         getNextSample() themselves. */
     DSPARK_NOINLINE void renderMovingSamples(T* out, size_t n, const T* frequencies) noexcept
     {
+        // A step held for the first sample (see holdStep()): that sample,
+        // then the rest of the block its own way.
+        if (stepPending_) [[unlikely]]
+        {
+            if (n == 0) return;
+            setFrequency(frequencies[0]);
+            out[0] = getNextSample();
+            processBlock(out + 1, n - 1, frequencies + 1);
+            return;
+        }
         for (size_t i = 0; i < n; ++i)
         {
             setFrequency(frequencies[i]);
@@ -2097,7 +2122,9 @@ private:
      *        none, and the integrator not to be aligned on the way in.
      *
      * Clear of both edges the residuals are zero and the drive is the level
-     * of 1 or -1 itself; next to one it is triangleDrive(). The normalization
+     * of 1 or -1 itself; next to one, where the sample's own step or the
+     * step into it (@p lag the units of the first's) takes the phase over
+     * the edge, it is triangleDriveStep(). The normalization
      * moves with each increment as updateTriNormAt() moves it: the offset
      * from the anchor in units is its offset in the per-sample formula
      * (exact on the grid), and an increment outside the anchor's window
@@ -2105,8 +2132,9 @@ private:
      * the last normalization.
      */
     template <bool Single, class Tri>
-    DSPARK_OSC_INLINE std::uint64_t movingTriangleRun(T* out, int n, std::uint64_t u, const std::uint64_t* du,
-                                                      Tri& tri, MovingNorm& nr, T& norm) noexcept
+    DSPARK_OSC_INLINE std::uint64_t movingTriangleRun(T* out, int n, std::uint64_t u, std::uint64_t lag,
+                                                      const std::uint64_t* du, Tri& tri, MovingNorm& nr,
+                                                      T& norm) noexcept
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         constexpr std::uint64_t kHalf = kCycleUnits / 2;
@@ -2127,14 +2155,16 @@ private:
             }
             norm = triNormNear(nr.base, nr.slope, static_cast<T>(off));
             // Next to the wrap or to the half cycle (where two increments
-            // are at most half a cycle, both by the phase within a half).
-            const std::uint64_t reach = d + d;
+            // are at most a sixteenth of a cycle, both by the phase within a
+            // half).
+            const std::uint64_t reach = d + lag;
             const bool nearEdge = Single ? (next < reach || (next ^ kHalf) < reach) : ((next & (kHalf - 1)) < reach);
             Phase raw = (u < kHalf) ? 1.0 : -1.0;
-            if (nearEdge) [[unlikely]] raw = triangleDrive(phaseOf(u), inc);
+            if (nearEdge) [[unlikely]] raw = triangleDriveStep(phaseOf(u), inc, phaseOf(lag));
             const double y = Single ? tri.single(inc, 1.0 - inc, raw) : tri.step(inc, 1.0 - inc, raw);
             out[i] = static_cast<T>(y) * norm;
             u = next;
+            lag = d;
         }
         return u;
     }
@@ -2363,8 +2393,9 @@ private:
             MovingNorm nr = movingNorm();
             T norm = triNorm_;
             std::uint64_t u = unitsOf(phase_);
-            u = single ? movingTriangleRun<true>(out + i, count, u, du, tri, nr, norm)
-                       : movingTriangleRun<false>(out + i, count, u, du, tri, nr, norm);
+            const std::uint64_t lag = unitsOnGrid(phaseInc_);
+            u = single ? movingTriangleRun<true>(out + i, count, u, lag, du, tri, nr, norm)
+                       : movingTriangleRun<false>(out + i, count, u, lag, du, tri, nr, norm);
             tri_ = TriangleState(tri);
             phase_ = phaseOf(u);
             takeMovingLast(f[m - 1], du[m - 1]);
@@ -2377,8 +2408,10 @@ private:
      * @brief processBlock() with frequencies for the PolyBLEP triangle, sample
      *        by sample: setFrequency()'s steps for the triangle (its
      *        increment, its normalization, the integrator aligned where it
-     *        leaves the one-sample recursion) and plainSample()'s, with the
-     *        phase, the increment and the integrator's state in registers.
+     *        leaves the one-sample recursion) and getNextSample()'s (the
+     *        residual past an edge from the step into the sample, see
+     *        stepValue()), with the phase, the increment and the
+     *        integrator's state in registers.
      */
     DSPARK_NOINLINE void movingTriangleSamples(T* out, size_t n, const T* frequencies) noexcept
     {
@@ -2390,6 +2423,7 @@ private:
         for (size_t i = 0; i < n; ++i)
         {
             const T f = frequencies[i];
+            const Phase in = inc;
             if (f == f)
             {
                 freq = std::clamp(f, T(0), top);
@@ -2405,7 +2439,7 @@ private:
             }
             Phase next = ph + inc;
             if (next >= 1.0) [[unlikely]] next -= 1.0;
-            out[i] = plainValue<Waveform::Triangle>(ph, inc, width, dc, norm, tri);
+            out[i] = stepValue<Waveform::Triangle>(ph, inc, in, width, dc, norm, tri);
             ph = next;
         }
         phase_ = ph;
@@ -2455,64 +2489,74 @@ private:
     }
 
     /**
-     * @brief plainValue()'s saw (W Saw) or pulse (W Square, @p p) for the
+     * @brief stepValue()'s saw (W Saw) or pulse (W Square, @p p) for the
      *        sample at the grid units @p u, @p next the units of the sample
-     *        after it, at its own increment @p inc (@p du in units, @p reach
-     *        twice that, or zero below polyBlep()'s least increment).
+     *        after it: @p lead the units of its own step and @p lag those of
+     *        the step into it, each zero below polyBlep()'s least increment.
      *
      * The samples clear of every edge are the ramp or the pulse's level less
-     * its dc; the others take the residual of the side of their edge from
-     * their own quotient (polyLoopUnits()'s test of the side and of the
-     * edge's reach).
+     * its dc; one its own step takes over an edge takes the residual before
+     * it from its own quotient, one the step into it took over an edge the
+     * residual after it from that step's quotient (polyBlepStep()), the same
+     * quotient the sample before took: next < lead is the wrap of the own
+     * step, u < lag the wrap of the step before.
      */
     template <Waveform W>
-    static DSPARK_OSC_INLINE T movingPolyValue(std::uint64_t u, std::uint64_t next, std::uint64_t du, Phase inc,
-                                               std::uint64_t reach, [[maybe_unused]] const MovingPulse& p) noexcept
+    static DSPARK_OSC_INLINE T movingPolyValue(std::uint64_t u, std::uint64_t next, std::uint64_t lead,
+                                               std::uint64_t lag, [[maybe_unused]] const MovingPulse& p) noexcept
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         if constexpr (W == Waveform::Saw)
         {
-            if (next < reach)
-            {
-                const Phase ph = phaseOf(u);
-                const Phase b = (u < du) ? blepAfter(ph / inc) : blepBeforeOwn(ph, next, inc);
-                return static_cast<T>(2.0 * ph - 1.0 - b);
-            }
+            const Phase ph = phaseOf(u);
+            if (u < lag) return static_cast<T>(2.0 * ph - 1.0 - blepAfter(ph / phaseOf(lag)));
+            if (next < lead) return static_cast<T>(2.0 * ph - 1.0 - blepBeforeOwn(ph, next, phaseOf(lead)));
             return rampOf(u);
         }
         else
         {
-            const std::uint64_t h = (u + kCycleUnits - p.below) & kMask;
-            const std::uint64_t hNext = (h + du) & kMask;
-            const std::uint64_t fallReach = (reach == 0) ? 0 : reach + 4;
-            const bool nearWrap = next < reach;
-            const bool nearFall = p.fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < fallReach);
+            const std::uint64_t h = (u - p.below) & kMask;
+            const std::uint64_t hNext = (next - p.below) & kMask;
+            const bool nearWrap = u < lag || next < lead;
+            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead) : (((hNext + 2) & kMask) < lead + lag + 4);
             if (!(nearWrap || nearFall)) return (u < p.below) ? p.highOut : p.lowOut;
             Phase raw = (u < p.below) ? 1.0 : -1.0;
             if (nearWrap)
-                raw += (u < du) ? blepAfter(phaseOf(u) / inc) : blepBeforeOwn(phaseOf(u), next, inc);
+            {
+                raw += (u < lag) ? blepAfter(phaseOf(u) / phaseOf(lag))
+                                 : blepBeforeOwn(phaseOf(u), next, phaseOf(lead));
+            }
             if (nearFall)
             {
                 if (p.fallOnGrid)
                 {
                     // The half phase is the phase of the units h.
-                    raw -= (h < du) ? blepAfter(phaseOf(h) / inc) : blepBeforeOwn(phaseOf(h), hNext, inc);
+                    raw -= (h < lag) ? blepAfter(phaseOf(h) / phaseOf(lag))
+                                     : blepBeforeOwn(phaseOf(h), hNext, phaseOf(lead));
                 }
                 else
                 {
                     Phase halfPhase = phaseOf(u) + (1.0 - p.edgeAt);
                     if (halfPhase >= 1.0) halfPhase -= 1.0;
-                    raw -= polyBlep(halfPhase, inc);
+                    raw -= polyBlepStep(halfPhase, phaseOf(lead), phaseOf(lag));
                 }
             }
             return static_cast<T>(raw - p.dc);
         }
     }
 
+    /// The units @p d of an increment where it has residuals (polyBlep()'s
+    /// least), zero below: movingPolyValue()'s lead and lag.
+    static DSPARK_OSC_INLINE std::uint64_t movingReach(std::uint64_t d) noexcept
+    {
+        return (static_cast<double>(d) < kLeastUnits) ? 0 : d;
+    }
+
     /** @brief movingPolyValue() for @p n samples, each at the increment
      *         setFrequency() makes of its frequency (NaN keeps the one before):
      *         @p u, @p freq and @p inc carry the phase in units, the
-     *         frequency and its increment from one sample to the next. */
+     *         frequency and its increment from one sample to the next (on the
+     *         way in the increment of the step into the first sample). */
     template <Waveform W>
     DSPARK_OSC_INLINE void movingPolySamples(T* out, size_t n, const T* frequencies, std::uint64_t& u, T& freq,
                                              Phase& inc, const MovingPulse& p) const noexcept
@@ -2520,6 +2564,7 @@ private:
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         const T top = nyquist_;
         const double perSample = invSampleRate_;
+        std::uint64_t lag = movingReach(unitsOnGrid(inc));
         for (size_t i = 0; i < n; ++i)
         {
             const T f = frequencies[i];
@@ -2529,10 +2574,11 @@ private:
                 inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));
             }
             const std::uint64_t du = unitsOnGrid(inc);
-            const std::uint64_t reach = (inc < 1e-10) ? 0 : du + du;
+            const std::uint64_t lead = movingReach(du);
             const std::uint64_t next = (u + du) & kMask;
-            out[i] = movingPolyValue<W>(u, next, du, inc, reach, p);
+            out[i] = movingPolyValue<W>(u, next, lead, lag, p);
             u = next;
+            lag = lead;
         }
     }
 
@@ -2566,12 +2612,15 @@ private:
 
     /**
      * @brief movingPolyValue() for @p n samples at the units du (none below
-     *        polyBlep()'s least) from @p u on; returns the units after them.
+     *        polyBlep()'s least) from @p u on, du[-1] the lag of the first
+     *        (see movingReach()); returns the units after them.
      *
      * The edges are found in integers on the units of the next sample (the
      * phase not wrapped runs on by one sum a sample, the wrap off that
-     * chain); a sample clear of them is the ramp or the level as it is, one
-     * next to an edge a branch taken (rare at low pitches).
+     * chain): next < d + lag holds exactly where the sample's own step or
+     * the step into it takes the phase over the edge. A sample clear of them
+     * is the ramp or the level as it is, one next to an edge a branch taken
+     * (rare at low pitches).
      */
     template <Waveform W>
     static DSPARK_OSC_INLINE std::uint64_t movingPolyRun(T* out, int n, std::uint64_t u, const std::uint64_t* du,
@@ -2579,17 +2628,18 @@ private:
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         std::uint64_t run = u;
+        std::uint64_t lag = du[-1];
         const std::uint64_t* const end = du + n;
         for (; du != end; ++du, ++out)
         {
             const std::uint64_t d = *du;
             run += d;
             const std::uint64_t next = run & kMask;
-            const std::uint64_t reach = d + d;
+            const std::uint64_t reach = d + lag;
             if constexpr (W == Waveform::Saw)
             {
                 if (next < reach) [[unlikely]]
-                    *out = movingPolyValue<W>(u, next, d, phaseOf(d), reach, p);
+                    *out = movingPolyValue<W>(u, next, d, lag, p);
                 else
                     *out = rampOf(u);
             }
@@ -2598,11 +2648,12 @@ private:
                 const std::uint64_t hNext = (next - p.below) & kMask;
                 const bool nearFall = p.fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < reach + 4);
                 if (next < reach || nearFall) [[unlikely]]
-                    *out = movingPolyValue<W>(u, next, d, phaseOf(d), reach, p);
+                    *out = movingPolyValue<W>(u, next, d, lag, p);
                 else
                     *out = (u < p.below) ? p.highOut : p.lowOut;
             }
             u = next;
+            lag = d;
         }
         return u;
     }
@@ -2628,7 +2679,7 @@ private:
             const std::uint64_t d = du[i];
             run += d;
             const std::uint64_t next = run & kMask;
-            const std::uint64_t reach = d + d;
+            const std::uint64_t reach = d + du[i - 1];
             bool edge = next < reach;
             if constexpr (W == Waveform::Saw)
             {
@@ -2648,8 +2699,7 @@ private:
         for (int j = 0; j < count; ++j)
         {
             const int i = listed[j];
-            const std::uint64_t d = du[i];
-            out[i] = movingPolyValue<W>(at[i], (at[i] + d) & kMask, d, phaseOf(d), d + d, p);
+            out[i] = movingPolyValue<W>(at[i], (at[i] + du[i]) & kMask, du[i], du[i - 1], p);
         }
         return u;
     }
@@ -2795,7 +2845,8 @@ private:
         while (i < n)
         {
             const size_t span = std::min(n - i, kMovingSpan);
-            std::uint64_t last = 0;
+            // On the way in the lag of the first sample (see movingReach()).
+            std::uint64_t last = movingReach(unitsOnGrid(inc));
             const auto done = static_cast<size_t>(detail::movingBlepRun<(W == Waveform::Saw) ? 0 : 1>(
                 out + i, static_cast<int>(span), frequencies + i, s, u, last));
             if (done != 0)
@@ -2831,13 +2882,17 @@ private:
         Phase inc = phaseInc_;
         std::uint64_t u = unitsOf(phase_);
         const double scale = invSampleRate_ * kGridUnits;
-        alignas(32) std::uint64_t du[kMovingPiece];
+        // du[-1]: the lag of a piece's first sample, the units of the step
+        // into it (see movingReach()); the units stay aligned.
+        alignas(32) std::uint64_t units[kMovingPiece + 4];
+        std::uint64_t* const du = units + 4;
         for (size_t i = 0; i < n; i += kMovingPiece)
         {
             const size_t m = std::min(kMovingPiece, n - i);
             const int count = static_cast<int>(m);
             const T* f = frequencies + i;
             MovingRange range;
+            du[-1] = movingReach(unitsOnGrid(inc));
             if (!movingPieceTest(f, count, scale, range, du) || static_cast<double>(range.low) < kLeastUnits) [[unlikely]]
             {
                 movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
@@ -2907,6 +2962,15 @@ private:
     /** @brief The per-sample loop of processBlock(), out of line. */
     DSPARK_NOINLINE void renderSamples(T* out, size_t n) noexcept
     {
+        // A step held for the first sample (see holdStep()): that sample,
+        // then the rest of the block its own way.
+        if (stepPending_) [[unlikely]]
+        {
+            if (n == 0) return;
+            out[0] = nextStepSample();
+            processBlock(out + 1, n - 1);
+            return;
+        }
         for (size_t i = 0; i < n; ++i)
             out[i] = getNextSample();
     }
@@ -3182,6 +3246,13 @@ private:
      *         change of the waveform, the correction or special_. */
     void refreshBlockPath() noexcept
     {
+        // A step held for the next sample (see holdStep()) only stands for a
+        // PolyBLEP waveform played by itself; while it does, the samples and
+        // the blocks go the special way, which takes that sample first.
+        const bool poly = antiAliasing_ == AntiAliasing::PolyBLEP && waveform_ != Waveform::Sine;
+        if (!poly || syncOn_ || harmonic_) stepPending_ = false;
+        special_ = syncOn_ || harmonic_ || stepPending_;
+        stepWatch_ = poly && !special_;
         if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
         else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
         // polyLimit_ and polySpan_: below them processBlock() writes a
@@ -3663,6 +3734,7 @@ private:
     void refreshEdgeUnits() noexcept
     {
         edgeUnits_ = (waveform_ != Waveform::Saw) ? fallingEdgeUnits() : kCycleUnits;
+        stepEdge_ = phaseOf(edgeUnits_);
         // Half the phase from one discontinuity to the next on average: the
         // span of a block that more likely than not holds none.
         quietReach_ = (waveform_ != Waveform::Saw) ? kCycleUnits / 4 : kCycleUnits / 2;
@@ -4567,7 +4639,125 @@ private:
     }
 
     /** @brief getNextSample() under hard sync or as a sum of harmonics. */
-    [[nodiscard]] T nextSpecialSample() noexcept { return harmonic_ ? nextHarmonicSample() : nextSyncSample(); }
+    [[nodiscard]] T nextSpecialSample() noexcept
+    {
+        if (stepPending_) [[unlikely]] return nextStepSample();
+        return harmonic_ ? nextHarmonicSample() : nextSyncSample();
+    }
+
+    /**
+     * @brief After a change of the increment, whether the next sample lies
+     *        past an edge (the wrap or the falling edge) by less than the
+     *        increment before the change or the one after it: then the step
+     *        into it crossed that edge, or the new increment would take it
+     *        for one, and holdStep() keeps the last step's increment for it.
+     *        A margin far above any rounding: a sample held without need
+     *        only takes the same formula one sample at a time.
+     */
+    DSPARK_OSC_INLINE void watchStep(Phase held) noexcept
+    {
+        const Phase reach = std::max(held, phaseInc_) + kStepMargin;
+        Phase past = phase_ - stepEdge_;
+        if (past < 0.0) past += 1.0;
+        if (phase_ < reach || past < reach) [[unlikely]] holdStep(held);
+    }
+
+    /// watchStep()'s margin.
+    static constexpr Phase kStepMargin = 0x1p-40;
+
+    /**
+     * @brief Keeps @p held, the increment of the step that led to the phase
+     *        as it is, for the next sample: the residual of a sample past an
+     *        edge takes the quotient of the step that crossed the edge, as
+     *        the sample before the edge took it (one place of the edge for
+     *        both). Until that sample, getNextSample() and processBlock() go
+     *        the special way (nextStepSample()).
+     */
+    DSPARK_NOINLINE void holdStep(Phase held) noexcept
+    {
+        stepInc_ = held;
+        stepPending_ = true;
+        refreshBlockPath();
+    }
+
+    /// A step held by holdStep() given up (a new stream: reset(), setPhase(),
+    /// prepare(), another waveform or correction).
+    void clearStep() noexcept
+    {
+        if (!stepPending_) return;
+        stepPending_ = false;
+        refreshBlockPath();
+    }
+
+    /**
+     * @brief getNextSample() for the sample after holdStep(): plainSample()
+     *        with the residual past an edge from the held increment.
+     */
+    DSPARK_NOINLINE T nextStepSample() noexcept
+    {
+        stepPending_ = false;
+        refreshBlockPath();
+        const Phase in = stepInc_;
+        const Phase ph = phase_;
+        const Phase inc = phaseInc_;
+        Phase next = ph + inc;
+        if (next >= 1.0) next -= 1.0;
+        phase_ = next;
+        switch (waveform_)
+        {
+            case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
+            case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
+            case Waveform::Triangle:
+                return stepValue<Waveform::Triangle>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
+            case Waveform::Sine:   break;
+        }
+        return plainValue<Waveform::Sine>(ph, inc, pulseWidth_, pulseDc_, triNorm_, tri_);
+    }
+
+    /**
+     * @brief plainValue() of the saw, the pulse or the triangle at the phase
+     *        @p ph and the increment @p inc, the residual of a sample past an
+     *        edge from @p in, the increment of the step into it (see
+     *        polyBlepStep()): the per-sample formula of a pitch that moves.
+     */
+    template <Waveform W, class Tri>
+    [[nodiscard]] static DSPARK_OSC_INLINE T stepValue(Phase ph, Phase inc, Phase in, [[maybe_unused]] T width,
+                                                       [[maybe_unused]] T dc, [[maybe_unused]] T norm,
+                                                       [[maybe_unused]] Tri& tri) noexcept
+    {
+        if constexpr (W == Waveform::Saw)
+        {
+            return static_cast<T>(2.0 * ph - 1.0 - polyBlepStep(ph, inc, in));
+        }
+        else if constexpr (W == Waveform::Square)
+        {
+            Phase raw = (ph < width) ? 1.0 : -1.0;
+            raw += polyBlepStep(ph, inc, in);
+            Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
+            if (halfPhase >= 1.0) halfPhase -= 1.0;
+            raw -= polyBlepStep(halfPhase, inc, in);
+            return static_cast<T>(raw - static_cast<Phase>(dc));
+        }
+        else
+        {
+            const Phase raw = triangleDriveStep(ph, inc, in);
+            const double y = (inc > kTriangleSingleInc) ? tri.single(inc, 1.0 - inc, raw)
+                                                         : tri.step(inc, 1.0 - inc, raw);
+            return static_cast<T>(y) * norm;
+        }
+    }
+
+    /** @brief triangleDrive() with the residual past an edge from @p in, the
+     *         increment of the step into the sample (see polyBlepStep()). */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase triangleDriveStep(Phase ph, Phase inc, Phase in) noexcept
+    {
+        Phase raw = (ph < 0.5) ? 1.0 : -1.0;
+        raw += polyBlepStep(ph, inc, in);
+        Phase halfPhase = ph + 0.5;
+        if (halfPhase >= 1.0) halfPhase -= 1.0;
+        raw -= polyBlepStep(halfPhase, inc, in);
+        return raw;
+    }
 
     /**
      * @brief Back on the correction table for an oscillator copied while it
@@ -4924,6 +5114,36 @@ private:
         return 0.0;
     }
 
+    /**
+     * @brief polyBlep() of a pitch that moves: the residual of a sample past
+     *        an edge from @p in, the increment of the step that crossed it,
+     *        and of a sample before an edge from its own increment @p inc.
+     *
+     * Both samples of an edge then take one place of the edge, the quotient
+     * of the step that crosses it: with a different increment after it, the
+     * sample past it took its residual from its own, which left part of the
+     * residual out or added one where no edge had been crossed (as far as
+     * a fifth of full scale at a jump of a fifth). With @p in equal to
+     * @p inc, polyBlep() itself, bit for bit.
+     */
+    static DSPARK_OSC_MSVC_INLINE Phase polyBlepStep(Phase phase, Phase inc, Phase in) noexcept
+    {
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+  #pragma clang fp contract(on)
+#endif
+        if (in >= 1e-10 && phase < in) [[unlikely]]
+            return blepAfter(phase / in);
+        if (inc >= 1e-10 && phase > 1.0 - inc) [[unlikely]]
+        {
+#if DSPARK_OSC_SHARED_QUOTIENT
+            return blepAhead((phase - (1.0 - inc)) / inc);
+#else
+            return blepBefore((phase - 1.0) / inc);
+#endif
+        }
+        return 0.0;
+    }
+
 
     /** @brief Centralized method to update phase increment and normalization. */
     void updatePhaseInc() noexcept
@@ -4945,6 +5165,9 @@ private:
         // sum of harmonics of the pitch held so far).
         if (syncRatio_ > T(1.001)) updateSync();
         else if (special_) [[unlikely]] endSpecial(held);
+        // The next sample may lie past an edge the last step crossed: its
+        // residual then takes that step's increment (see holdStep()).
+        if (stepWatch_ && phaseInc_ != held) watchStep(held);
 
         // Only the Triangle reads the normalization, and its solution would
         // otherwise run on every frequency change of every waveform: a voice
@@ -5137,6 +5360,10 @@ private:
     std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
     std::uint64_t quietReach_ = kCycleUnits / 2;   ///< Half a stretch between discontinuities (see quietTableBlock()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
+    Phase    stepInc_    = 0.0;      ///< The increment of the last step while stepPending_ (see holdStep()).
+    Phase    stepEdge_   = 1.0;      ///< The falling edge as a phase (1 for the saw), for watchStep().
+    bool     stepWatch_  = false;    ///< A PolyBLEP waveform played by itself: setFrequency() watches the step (see watchStep()).
+    bool     stepPending_ = false;   ///< The next sample is past an edge its last step crossed at stepInc_.
 
     // A steady waveform as the sum of its harmonics (see enterHarmonic()).
     bool     harmonic_   = false;

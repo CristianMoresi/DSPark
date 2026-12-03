@@ -348,6 +348,20 @@ All notable user-facing changes to DSPark are documented here.
   45.0 -> 42.6; one saw with analog drift, whose pitch moves every sample and
   stays on the per-sample path, 24.7 -> 24.3 and 28.2 -> 28.0.
 
+### Fixed
+
+- `Oscillator`, PolyBLEP saw, pulse and triangle under a pitch that moves
+  (`setFrequency()` between samples, `processBlock()` with frequencies): the
+  sample just past an edge took its residual from its own increment, while
+  the sample before the edge had taken its own from the step that crossed
+  it. A change of the pitch at an edge then placed the edge twice: part of
+  the residual was left out, or one was added where no edge had been
+  crossed, up to 0.2 of full scale at a jump of a fifth (0.199 with the
+  pitch jumping by a fifth every 37 samples, 110 Hz to 14 kHz at 48 kHz).
+  The sample past the edge now takes the quotient of the step that crossed
+  it, the one the sample before took: one place for both. A held pitch is
+  unchanged to the bit.
+
 ## [1.9.0] - 2026-11-24
 
 ### Added

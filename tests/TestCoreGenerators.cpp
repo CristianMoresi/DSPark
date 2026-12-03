@@ -2951,6 +2951,141 @@ DSPARK_TEST(Oscillator_processBlock_with_frequencies_follows_settings_changed_be
     EXPECT_EQ(bad, 0L);
 }
 
+namespace {
+
+// The PolyBLEP residual of a sample at the phase x, its own step `own` and
+// the step into it `in` (in cycles), worked out directly: just past an edge
+// from the quotient of the step that crossed it, just before from its own.
+[[nodiscard]] double edgeStepResidual(double x, double own, double in) noexcept
+{
+    if (in >= 1e-10 && x < in)
+    {
+        const double t = x / in;
+        return t + t - t * t - 1.0;
+    }
+    if (own >= 1e-10 && x > 1.0 - own)
+    {
+        const double t = (x - 1.0) / own;
+        return t * t + t + t + 1.0;
+    }
+    return 0.0;
+}
+
+// The largest difference of the PolyBLEP saw or pulse of a pitch that jumps
+// (a new frequency every one to four samples, 50 Hz to 12 kHz) from the
+// waveform with edgeStepResidual() at the phases the oscillator takes, per
+// sample (`blocks` false) or by processBlock() with frequencies in blocks of
+// several lengths; `crossed` counts the samples just past an edge whose step
+// in differs from their own, where the quotient decides.
+[[nodiscard]] double edgeStepError(Oscillator<double>::Waveform wave, double width, bool blocks, long& crossed)
+{
+    using Osc = Oscillator<double>;
+    Osc played, traced;
+    for (Osc* o : { &played, &traced })
+    {
+        o->prepare(48000.0);
+        o->setWaveform(wave);
+        o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+        o->setPulseWidth(width);
+        o->setFrequency(440.0);
+        o->reset();
+    }
+    constexpr int kN = 20000;
+    std::vector<double> hz(static_cast<size_t>(kN)), out(static_cast<size_t>(kN));
+    std::vector<double> ph(static_cast<size_t>(kN) + 1);
+    std::uint64_t seed = 0x9E3779B97F4A7C15ull;
+    const auto draw = [&seed] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<double>(seed >> 11) * 0x1p-53;
+    };
+    double f = 440.0;
+    int left = 0;
+    for (double& h : hz)
+    {
+        if (left-- == 0)
+        {
+            f = 50.0 * std::exp2(7.9 * draw());
+            left = static_cast<int>(4.0 * draw());
+        }
+        h = f;
+    }
+    // The phases, from an oscillator played sample by sample.
+    for (size_t i = 0; i < hz.size(); ++i)
+    {
+        ph[i] = traced.getPhase();
+        traced.setFrequency(hz[i]);
+        out[i] = traced.getNextSample();
+    }
+    ph[hz.size()] = traced.getPhase();
+    if (blocks)
+    {
+        static constexpr int kLengths[] = { 16, 64, 512, 3, 100, 16, 1000 };
+        size_t i = 0;
+        for (int k = 0; i < hz.size(); ++k)
+        {
+            const size_t m = std::min(hz.size() - i, static_cast<size_t>(kLengths[static_cast<size_t>(k) % std::size(kLengths)]));
+            played.processBlock(out.data() + i, m, hz.data() + i);
+            i += m;
+        }
+    }
+    const auto wrap = [](double x) { return (x < 0.0) ? x + 1.0 : x; };
+    double worst = 0.0;
+    for (size_t i = 1; i < hz.size(); ++i)
+    {
+        const double x = ph[i];
+        const double own = wrap(ph[i + 1] - x);
+        const double in = wrap(x - ph[i - 1]);
+        if (x < in && in != own) ++crossed;
+        double want = 0.0;
+        if (wave == Osc::Waveform::Saw)
+        {
+            want = 2.0 * x - 1.0 - edgeStepResidual(x, own, in);
+        }
+        else
+        {
+            double half = x + (1.0 - width);
+            if (half >= 1.0) half -= 1.0;
+            want = ((x < width) ? 1.0 : -1.0) + edgeStepResidual(x, own, in) - edgeStepResidual(half, own, in)
+                   - (2.0 * width - 1.0);
+        }
+        worst = std::max(worst, std::abs(out[i] - want));
+    }
+    return worst;
+}
+
+} // namespace
+
+// Under a pitch that moves, the sample just past an edge takes its PolyBLEP
+// residual from the quotient of the step that crossed the edge, the one the
+// sample before the edge took: one place of the edge for both. With its own
+// increment instead, a jump of the pitch at an edge left part of the residual
+// out, or added one where no edge had been crossed (up to a fifth of full
+// scale). The saw and the pulse (on the grid and off it), per sample and by
+// processBlock() with frequencies, on both kernel sets, against the residual
+// worked out directly.
+DSPARK_TEST(Oscillator_moving_pitch_takes_the_edge_from_the_step_that_crossed_it)
+{
+    using Osc = Oscillator<double>;
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    double worst = 0.0;
+    long crossed = 0;
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        for (const bool blocks : { false, true })
+        {
+            worst = std::max(worst, edgeStepError(Osc::Waveform::Saw, 0.5, blocks, crossed));
+            worst = std::max(worst, edgeStepError(Osc::Waveform::Square, 0.5, blocks, crossed));
+            worst = std::max(worst, edgeStepError(Osc::Waveform::Square, 0.1, blocks, crossed));
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  moving pitch at the edges, worst against the direct residual: " << worst << " (" << crossed
+              << " samples past an edge after a jump)\n";
+    EXPECT_GT(crossed, 100L);
+    EXPECT_LT(worst, 1e-12);
+}
+
 // The PolyBLEP triangle is normalized by the inverse of its integrator's
 // steady peak; a pitch that moves takes it from a first-order expansion
 // around the increment it was last solved at, within 0.1 % of it. Expanded

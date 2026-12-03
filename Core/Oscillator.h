@@ -2714,21 +2714,26 @@ private:
                 carried = true;
             }
         }
+        // The phase not wrapped runs on by one sum a sample (2^64 is a whole
+        // number of cycles), the wrap off that chain: the next sample's units
+        // below the step's own where the step took the phase over the edge.
+        std::uint64_t run = u;
         for (int i = 0; i < n; ++i)
         {
             const std::uint64_t d = du[i];
-            const std::uint64_t run = u + d;
+            run += d;
+            const std::uint64_t next = run & kMask;
             if constexpr (W == Waveform::Saw)
             {
-                if (run >= kCycleUnits || carried) [[unlikely]]
+                const bool edge = next < d;
+                if (edge || carried) [[unlikely]]
                 {
                     const Phase ph = phaseOf(u);
                     Phase after = 0.0;
-                    const Phase residual =
-                        (run >= kCycleUnits) ? blepBeforeCarry(ph, run - kCycleUnits, phaseOf(d), after) : wrapCarry;
+                    const Phase residual = edge ? blepBeforeCarry(ph, next, phaseOf(d), after) : wrapCarry;
                     out[i] = static_cast<T>(2.0 * ph - 1.0 - residual);
                     wrapCarry = after;
-                    carried = run >= kCycleUnits;
+                    carried = edge;
                 }
                 else
                 {
@@ -2737,29 +2742,27 @@ private:
             }
             else
             {
-                const std::uint64_t h = (u - p.below) & kMask;
-                const std::uint64_t hRun = h + d;
-                // Both sums below 2^53: either at or past a cycle where their
-                // bits together are.
-                if ((run | hRun) >= kCycleUnits || carried) [[unlikely]]
+                const std::uint64_t hNext = (next - p.below) & kMask;
+                const bool wrap = next < d;
+                const bool fall = hNext < d;
+                if (wrap || fall || carried) [[unlikely]]
                 {
                     Phase raw = (u < p.below) ? 1.0 : -1.0;
                     Phase wrapAfter = 0.0, fallAfter = 0.0;
-                    raw += (run >= kCycleUnits) ? blepBeforeCarry(phaseOf(u), run - kCycleUnits, phaseOf(d), wrapAfter)
-                                                : wrapCarry;
-                    raw -= (hRun >= kCycleUnits) ? blepBeforeCarry(phaseOf(h), hRun - kCycleUnits, phaseOf(d), fallAfter)
-                                                 : fallCarry;
+                    raw += wrap ? blepBeforeCarry(phaseOf(u), next, phaseOf(d), wrapAfter) : wrapCarry;
+                    raw -= fall ? blepBeforeCarry(phaseOf((u - p.below) & kMask), hNext, phaseOf(d), fallAfter)
+                                : fallCarry;
                     out[i] = static_cast<T>(raw - p.dc);
                     wrapCarry = wrapAfter;
                     fallCarry = fallAfter;
-                    carried = (run | hRun) >= kCycleUnits;
+                    carried = wrap || fall;
                 }
                 else
                 {
                     out[i] = (u < p.below) ? p.highOut : p.lowOut;
                 }
             }
-            u = run & kMask;
+            u = next;
         }
         return u;
     }
@@ -2856,29 +2859,31 @@ private:
     }
 
     /**
-     * @brief Whether processBlock() with frequencies writes a block that
-     *        starts at the frequency @p f by the vector kernels (the pulse of @p p)
-     *        rather than by the per-sample formula on the units (where
-     *        detail::movingBlepWide()).
+     * @brief Whether processBlock() with frequencies writes a block of @p n
+     *        samples that starts at the frequency @p f by the vector kernels
+     *        (the pulse of @p p) rather than by the per-sample formula on the
+     *        units (where detail::movingBlepWide()).
      *
-     * With four doubles to a register always. With two the formula costs
-     * less at some pitches, measured on each (Apple M1 and M2 Pro, and SSE2
-     * on three x64 processors, in blocks of 16, 64 and 512): on Apple's
-     * cores below a quarter of the sample rate (the saw 1.30 against 1.64 ns
-     * a sample at 110 Hz in blocks of 16, 1.52 against 1.59 at 10.5 kHz in
-     * blocks of 512), except for a pulse whose edges lie apart from a
-     * seventh on (the square from 7 kHz); with SSE2 for a pulse whose edges
-     * meet below a seventh (where every register next to an edge works out
-     * both of its residuals). NaN takes the formula on Apple's cores and the
-     * kernels with SSE2: each hands it to the per-sample steps. Either way
-     * gives the same samples, so the test is as short as it can be: the first
+     * The formula carries each edge's residual to the sample after it
+     * (movingPolyCarry()) and costs less at some pitches and block lengths,
+     * measured on each (Apple M1 and M2 Pro; AVX2 and SSE2 on Intel Xeon
+     * 6975P-C, AMD EPYC 7763 and 9V74; MSVC; in blocks of 16, 64 and 512).
+     * With four doubles to a register in blocks of up to 16 samples between
+     * about a fiftieth and a tenth of the sample rate (on MSVC below a
+     * quarter at any pitch), and for a pulse whose edges meet up to a fifth;
+     * with two everywhere but the long blocks of the low pitches. On Apple's
+     * cores below a quarter of the sample rate, except for a pulse whose
+     * edges lie apart from a seventh on (the square from 7 kHz). NaN takes the
+     * kernels or the formula as its comparisons fall: each hands it to the
+     * per-sample steps. Either way gives the same samples, so the test is as
+     * short as it can be: the first
      * frequency's increment against constants one instruction loads and the
      * edges apart by movingEdgesApart(), not by the kernels' own bound (every
      * instruction of it is paid by each call: on Apple's cores the pulse in
      * blocks of 16 ran 4 to 8 % slower with that bound worked out).
      */
     template <Waveform W>
-    [[nodiscard]] bool movingTakesBlocks(T f, [[maybe_unused]] const MovingPulse& p) const noexcept
+    [[nodiscard]] bool movingTakesBlocks(T f, [[maybe_unused]] size_t n, [[maybe_unused]] const MovingPulse& p) const noexcept
     {
         [[maybe_unused]] const double inc = static_cast<double>(f) * invSampleRate_;
 #if defined(DSPARK_OSC_APPLE_KERNELS)
@@ -2887,11 +2892,22 @@ private:
         else
             return inc >= kMovingBlocksInc || (inc * kMovingBlocksPulseSteps >= 1.0 && movingEdgesApart(inc, p));
 #else
-        if (detail::movingBlepFour()) return true;
+        if (detail::movingBlepFour())
+        {
+  #if defined(_MSC_VER) && !defined(__clang__)
+            return !(n <= kMovingShortBlock && inc < kMovingBlocksInc);
+  #else
+            if (n <= kMovingShortBlock && inc >= kMovingShortLow && inc < kMovingShortHigh) return false;
+            if constexpr (W == Waveform::Saw)
+                return true;
+            else
+                return !(inc < kMovingMeetHigh && !movingEdgesApart(inc, p));
+  #endif
+        }
         if constexpr (W == Waveform::Saw)
-            return true;
+            return n > kMovingShortBlock && inc < kMovingPairSaw;
         else
-            return !(inc * kMovingBlocksPulseSteps < 1.0 && !movingEdgesApart(inc, p));
+            return n > kMovingPiece && inc < kMovingPairPulse;
 #endif
     }
 
@@ -2932,7 +2948,7 @@ private:
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
     {
-        if (!detail::movingBlepWide() || n == 0 || !movingTakesBlocks<W>(frequencies[0], movingPulse()))
+        if (!detail::movingBlepWide() || n == 0 || !movingTakesBlocks<W>(frequencies[0], n, movingPulse()))
             renderMovingPolySteps<W>(out, n, frequencies);
         else
             renderMovingPolyBlocks<W>(out, n, frequencies);
@@ -3313,6 +3329,21 @@ private:
     /// as a product with 7, a constant one instruction loads).
     static constexpr double kMovingBlocksInc = 0.25;
     static constexpr double kMovingBlocksPulseSteps = 7.0;
+    /// Where the per-sample formula carrying the residual (movingPolyCarry())
+    /// costs less than the vector kernels with four doubles to a register
+    /// (see movingTakesBlocks()): blocks of up to kMovingShortBlock samples
+    /// with increments from kMovingShortLow up to kMovingShortHigh (on MSVC
+    /// up to kMovingBlocksInc from none), and a pulse whose edges meet up to
+    /// kMovingMeetHigh. With two doubles to a register the formula takes
+    /// every block but the saw's longer than kMovingShortBlock below
+    /// kMovingPairSaw and the pulse's longer than kMovingPiece below
+    /// kMovingPairPulse.
+    static constexpr size_t kMovingShortBlock = 16;
+    static constexpr double kMovingShortLow = 0.02;
+    static constexpr double kMovingShortHigh = 0.1;
+    static constexpr double kMovingMeetHigh = 0.2;
+    static constexpr double kMovingPairSaw = 0.03;
+    static constexpr double kMovingPairPulse = 0.004;
     /// The largest increment in units from which the per-sample formula on
     /// the units goes without a branch per sample (movingPolyList()): an
     /// edge every 32 samples.

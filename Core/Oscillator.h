@@ -4923,8 +4923,15 @@ private:
     {
         if (stepPending_) [[unlikely]] return nextStepSample();
         if (harmonic_) return nextHarmonicSample();
-        if (!syncOn_) return (antiAliasing_ == AntiAliasing::PolyBLEP) ? linePlainSample() : lineTableSample();
-        return nextSyncSample();
+        return syncOn_ ? nextSyncSample() : nextLineSample();
+    }
+
+    /** @brief getNextSample() for the linear triangle without hard sync, out
+     *         of line: the special way of the other waveforms (the sum of
+     *         harmonics one sample at a time) keeps the size it had. */
+    DSPARK_NOINLINE T nextLineSample() noexcept
+    {
+        return (antiAliasing_ == AntiAliasing::PolyBLEP) ? linePlainSample() : lineTableSample();
     }
 
     /** @brief Whether the waveform as set is the linear triangle (see
@@ -4994,7 +5001,7 @@ private:
             case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
             case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
             case Waveform::Triangle:
-                if (lineShape_) return static_cast<T>(lineValueStep(ph, inc, in));
+                if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
                 return stepValue<Waveform::Triangle>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
             case Waveform::Sine:   break;
         }
@@ -5127,6 +5134,113 @@ private:
         return r;
     }
 
+    /** @brief lineValueStep() as a sample, out of line: nextStepSample(),
+     *         which every waveform's held step goes through, keeps its size. */
+    [[nodiscard]] DSPARK_NOINLINE static T lineStepValue(Phase ph, Phase inc, Phase in) noexcept
+    {
+        return static_cast<T>(lineValueStep(ph, inc, in));
+    }
+
+    /** @brief The linear triangle's segments at the phase of @p u units:
+     *         lineNaive() of it, bit for bit (every step exact), without a
+     *         branch. */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase lineNaiveUnits(std::uint64_t u) noexcept
+    {
+        return 1.0 - 4.0 * std::abs(phaseOf(u) - 0.5);
+    }
+
+    /**
+     * @brief The residuals on either side of a corner that a step of @p d
+     *        units crossed, its sample landing @p past units beyond the
+     *        corner: lineBefore() of the sample whose step it was, returned,
+     *        and lineAfter() of the sample after it, in @p after, from one
+     *        quotient (bit for bit the one either sample divides in
+     *        lineCornerStep(): its numerator is exact on the grid).
+     */
+    static DSPARK_OSC_INLINE Phase lineAround(std::uint64_t past, std::uint64_t d, Phase& after) noexcept
+    {
+        const Phase inc = phaseOf(d);
+        const Phase q = phaseOf(past) / inc;
+        after = lineAfter(q, inc);
+        return lineBefore(q, inc);
+    }
+
+    /// The increment in units from which processBlock() writes the linear
+    /// triangle under PolyBLEP by lineCarry() alone: from a sixteenth of a
+    /// cycle on, the stretches between corners are too short for ramps.
+    static constexpr std::uint64_t kLineCarryUnits = kCycleUnits / 16;
+
+    /**
+     * @brief The linear triangle under PolyBLEP for @p n samples from the
+     *        phase of @p u units: lineValueStep() of each sample, bit for bit,
+     *        with one quotient a corner. Sample k steps by du[k] units
+     *        (du[0] for every sample where @p Held); @p lag is the units of
+     *        the step into the first sample, or 0 where it carries no
+     *        residual (see movingReach()). Every step at least kLeastWhole.
+     *        Returns the units after the last sample.
+     *
+     * A sample whose own step crosses a corner (the units after it below
+     * the step's, counted from the wrap or from half the cycle) takes the
+     * corner's residual before it and leaves the next sample the residual
+     * after it, from the same quotient; the first sample takes its own from
+     * @p lag, as lineCornerStep() does. A step is at most half a cycle: a
+     * sample is never after and before the same corner, and the two
+     * corners' terms add in lineValueStep()'s order, the wrap's first. The
+     * sum of a term and zero is the term, so a sample clear of both
+     * corners is its segment, one branch a sample rarely taken at low
+     * pitches.
+     */
+    template <bool Held>
+    static DSPARK_OSC_INLINE std::uint64_t lineCarry(T* out, size_t n, std::uint64_t u, const std::uint64_t* du,
+                                                     std::uint64_t lag) noexcept
+    {
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        constexpr std::uint64_t kHalf = kCycleUnits / 2;
+        Phase wrapCarry = 0.0, halfCarry = 0.0;
+        bool carried = false;
+        if (u < lag) [[unlikely]]
+        {
+            wrapCarry = lineAfter(phaseOf(u) / phaseOf(lag), phaseOf(lag));
+            carried = true;
+        }
+        else if ((u ^ kHalf) < lag) [[unlikely]]
+        {
+            halfCarry = lineAfter(phaseOf(u ^ kHalf) / phaseOf(lag), phaseOf(lag));
+            carried = true;
+        }
+        // The phase not wrapped runs on by one sum a sample (2^64 is a whole
+        // number of cycles); the units from half the cycle flip its top bit.
+        std::uint64_t run = u;
+        for (size_t k = 0; k < n; ++k)
+        {
+            std::uint64_t d;
+            if constexpr (Held) d = du[0];
+            else d = du[k];
+            run += d;
+            const std::uint64_t next = run & kMask;
+            const std::uint64_t halfNext = next ^ kHalf;
+            const bool wrap = next < d;
+            const bool half = halfNext < d;
+            const Phase naive = lineNaiveUnits(u);
+            if (wrap || half || carried) [[unlikely]]
+            {
+                Phase wrapAfter = 0.0, halfAfter = 0.0;
+                const Phase atWrap = wrap ? lineAround(next, d, wrapAfter) : wrapCarry;
+                const Phase atHalf = half ? lineAround(halfNext, d, halfAfter) : halfCarry;
+                out[k] = static_cast<T>((naive + atWrap) - atHalf);
+                wrapCarry = wrapAfter;
+                halfCarry = halfAfter;
+                carried = wrap || half;
+            }
+            else
+            {
+                out[k] = static_cast<T>(naive);
+            }
+            u = next;
+        }
+        return u;
+    }
+
     /** @brief getNextSample() for the linear triangle under PolyBLEP. */
     [[nodiscard]] DSPARK_OSC_INLINE T linePlainSample() noexcept
     {
@@ -5241,22 +5355,91 @@ private:
             renderLinePoly(out, n);
             return;
         }
-        for (size_t i = 0; i < n; ++i)
+        size_t i = 0;
+        while (i < n)
         {
-            out[i] = lineTableSample();
+            i += lineTableRun<false>(out + i, n - i, nullptr, nullptr);
             // A held note goes on as the sum of its harmonics.
             if (harmonic_) [[unlikely]]
             {
-                renderHarmonic(out + i + 1, n - i - 1);
+                renderHarmonic(out + i, n - i);
                 return;
             }
         }
     }
 
     /**
-     * @brief processBlock() for the linear triangle under PolyBLEP: the
-     *        samples clear of both corners' windows as ramps, exact on the
-     *        phase grid, and the others by lineValueStep().
+     * @brief The linear triangle on the table for up to @p n samples:
+     *        lineTableSample() of each, bit for bit, with the phase and the
+     *        history it is read late from (lineLatePhase()) in registers and
+     *        the store's slots read in place (see advanceCorrections()).
+     *        Returns the samples written: it stops after a sample whose
+     *        interval holds a corner (lineCrossCorner() queues its
+     *        correction from the next slot, and may start the sum of
+     *        harmonics) and where the store must be settled.
+     *
+     * With @p Moving, sample k takes the increment of du[k] units, the one
+     * takeFrequency() leaves for f[k] (see movingPiece()), else the one as
+     * set. With no correction pending, the store is neither read nor moved
+     * on, as takeCorrection() leaves it.
+     */
+    template <bool Moving>
+    DSPARK_OSC_INLINE size_t lineTableRun(T* out, size_t n, [[maybe_unused]] const T* f,
+                                          [[maybe_unused]] const std::uint64_t* du) noexcept
+    {
+        const bool pending = corrEnd_ != 0;
+        size_t m = n;
+        if (pending) m = std::min(m, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - corrHead_));
+        const T* const slots = corrBase() + corrHead_;
+        const Phase rests = blepDelay_ - static_cast<Phase>(kLineLateWhole);
+        Phase p0 = past_[0], p1 = past_[1], p2 = past_[2], p3 = past_[3];
+        Phase ph = phase_;
+        Phase inc = phaseInc_;
+        for (size_t k = 0; k < m; ++k)
+        {
+            if constexpr (Moving) inc = phaseOf(du[k]);
+            // lineLatePhase(), its history in registers.
+            Phase step = p2 - p3;
+            if (step < 0.0) step += 1.0;
+            Phase rest = step * rests;
+            DSPARK_OSC_ROUNDED(rest);
+            Phase late = p2 - rest;
+            if (late < 0.0) late += 1.0;
+            p3 = p2;
+            p2 = p1;
+            p1 = p0;
+            p0 = ph;
+            const Phase old = ph;
+            const Phase next = old + inc;
+            ph = next;
+            const T value = pending ? slots[k] : T(0);
+            out[k] = static_cast<T>(lineNaive(late)) + value;
+            if (next >= ((old < 0.5) ? 0.5 : 1.0)) [[unlikely]]
+            {
+                past_ = { p0, p1, p2, p3 };
+                phase_ = next;
+                if constexpr (Moving) takeFrequency<Waveform::Square>(f[k]);
+                if (pending) advanceCorrections(static_cast<int>(k + 1));
+                lineCrossCorner(old);
+                return k + 1;
+            }
+        }
+        past_ = { p0, p1, p2, p3 };
+        phase_ = ph;
+        if constexpr (Moving)
+        {
+            if (m != 0) takeMovingLast(f[m - 1], du[m - 1]);
+        }
+        if (pending) advanceCorrections(static_cast<int>(m));
+        return m;
+    }
+
+    /**
+     * @brief processBlock() for the linear triangle under PolyBLEP: from
+     *        kLineCarryUnits on by lineCarry(); below, the samples clear of
+     *        both corners' windows as ramps, exact on the phase grid, and
+     *        the others by lineCarry(), a sample before a corner with the
+     *        one after it (one quotient for both).
      *
      * A sample has a residual only where its phase lies within an increment
      * of a corner, 0 or 1/2 of the cycle, both on the grid: its units within
@@ -5271,18 +5454,24 @@ private:
         constexpr std::uint64_t kHalf = kCycleUnits / 2;
         const Phase inc = phaseInc_;
         const std::uint64_t du = unitsOf(inc);
-        // The windows' reach in units (none where polyBlep() corrects none).
-        const std::uint64_t reach = (inc >= 1e-10) ? du : 0;
-        const Phase perUnit = (du != 0) ? 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du)) : 0.0;
         std::uint64_t u = unitsOf(phase_);
+        if (du >= kLineCarryUnits)
+        {
+            phase_ = phaseOf(lineCarry<true>(out, n, u, &du, du));
+            return;
+        }
+        // The windows' reach in units (none where polyBlep() corrects none).
+        const std::uint64_t reach = (du >= kLeastWhole) ? du : 0;
+        const Phase perUnit = (du != 0) ? 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du)) : 0.0;
         size_t i = 0;
         while (i < n)
         {
             const std::uint64_t r = u & (kHalf - 1);
             if (r < reach || r > kHalf - reach)
             {
-                out[i++] = static_cast<T>(lineValueStep(phaseOf(u), inc, inc));
-                u = (u + du) & kMask;
+                const size_t m = (r < reach) ? 1 : std::min<size_t>(2, n - i);
+                u = lineCarry<true>(out + i, m, u, &du, reach);
+                i += m;
                 continue;
             }
             // The samples from this one on whose units stay at or below
@@ -5328,30 +5517,58 @@ private:
      */
     DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept
     {
-        if (antiAliasing_ == AntiAliasing::PolyBLEP)
+        const double scale = invSampleRate_ * kGridUnits;
+        alignas(32) std::uint64_t du[kMovingPiece];
+        const bool poly = antiAliasing_ == AntiAliasing::PolyBLEP;
+        for (size_t i = 0; i < n; i += kMovingPiece)
         {
-            Phase ph = phase_;
-            for (size_t i = 0; i < n; ++i)
+            const size_t m = std::min(kMovingPiece, n - i);
+            const T* const f = frequencies + i;
+            T* const o = out + i;
+            MovingRange range;
+            const bool units = movingPiece(f, static_cast<int>(m), scale, range, du);
+            if (poly)
             {
-                const Phase in = phaseInc_;
-                takeFrequency<Waveform::Square>(frequencies[i]);   // the line keeps no normalization
-                const Phase inc = phaseInc_;
-                Phase next = ph + inc;
-                if (next >= 1.0) next -= 1.0;
-                out[i] = static_cast<T>(lineValueStep(ph, inc, in));
-                ph = next;
+                if (units && range.low >= kLeastWhole) [[likely]]
+                {
+                    // The step into the first sample carries its residual.
+                    const std::uint64_t lag = movingReach(unitsOnGrid(phaseInc_));
+                    phase_ = phaseOf(lineCarry<false>(o, m, unitsOf(phase_), du, lag));
+                    takeMovingLast(f[m - 1], du[m - 1]);
+                    continue;
+                }
+                Phase ph = phase_;
+                for (size_t k = 0; k < m; ++k)
+                {
+                    const Phase in = phaseInc_;
+                    takeFrequency<Waveform::Square>(f[k]);   // the line keeps no normalization
+                    const Phase inc = phaseInc_;
+                    Phase next = ph + inc;
+                    if (next >= 1.0) next -= 1.0;
+                    o[k] = static_cast<T>(lineValueStep(ph, inc, in));
+                    ph = next;
+                }
+                phase_ = ph;
+                continue;
             }
-            phase_ = ph;
-            return;
-        }
-        for (size_t i = 0; i < n; ++i)
-        {
-            takeFrequency<Waveform::Square>(frequencies[i]);
-            out[i] = lineTableSample();
-            if (harmonic_) [[unlikely]]
+            size_t k = 0;
+            while (k < m)
             {
-                renderMovingSamples(out + i + 1, n - i - 1, frequencies + i + 1);
-                return;
+                if (units)
+                {
+                    k += lineTableRun<true>(o + k, m - k, f + k, du + k);
+                }
+                else
+                {
+                    takeFrequency<Waveform::Square>(f[k]);
+                    o[k] = lineTableSample();
+                    ++k;
+                }
+                if (harmonic_) [[unlikely]]
+                {
+                    renderMovingSamples(o + k, n - i - k, f + k);
+                    return;
+                }
             }
         }
     }
@@ -5814,9 +6031,10 @@ private:
         // otherwise run on every frequency change of every waveform: a voice
         // modulating its pitch per sample calls setFrequency() per sample.
         // setWaveform() and seedTriangle() refresh it when it is next needed,
-        // from the same pure function of the increment. The linear triangle
-        // reads neither it nor the integrator.
-        if (waveform_ == Waveform::Triangle && !lineShape_)
+        // from the same pure function of the increment. (The linear triangle
+        // reads neither, but keeps them current at no cost to the analog
+        // curve's test here.)
+        if (waveform_ == Waveform::Triangle)
         {
             updateTriNorm();
             crossTriangleSingle(held, antiAliasing_);

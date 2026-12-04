@@ -541,7 +541,6 @@ public:
         assert(sampleRate > 0.0);
         if (!(sampleRate > 0.0) || !std::isfinite(sampleRate)) return;
         if (harmonic_) leaveHarmonic(phaseInc_);
-        sampleRate_ = sampleRate;
         invSampleRate_ = 1.0 / sampleRate;
         nyquist_ = static_cast<T>(sampleRate * 0.5);
         // Touch the shared minBLEP table here so its one-time FFT build runs
@@ -915,6 +914,44 @@ private:
         }
     }
 
+    /// The factors of the PolyBLEP triangle's corrections at one increment
+    /// (see triangleCorners()), worked out by triangleKernel(): once for a
+    /// block at a held pitch, and by each sample next to an edge for itself.
+    struct TriangleKernel
+    {
+        Phase lam = 0.0;      ///< The curve's decay over a sample, ell inc.
+        Phase lead = 0.0;     ///< (3 - b) lam / 6: a corner's first term.
+        Phase after = 0.0;    ///< (3 - b) lam^2 - 3 (1 - b) lam: its second term's factor past an edge.
+        Phase before = 0.0;   ///< -((3 - b) lam^2 + 3 (1 - b) lam): the same before an edge.
+        Phase k0 = 0.0;       ///< ell (1 - inc) lam m: the drive's residual past an edge (see triangleMoment()).
+        Phase k1 = 0.0;       ///< lam (1 - k0) - ell.
+    };
+
+    /** @brief The kernel of triangleCorners() at the increment @p inc, the
+     *         decay @p ell and the weight @p blend of the triangular kernel.
+     *         Every sum takes at most one product that is not exact (the
+     *         first term, the tail and k0, which a sum would take with
+     *         another, rounded on their own). */
+    [[nodiscard]] static DSPARK_OSC_INLINE TriangleKernel triangleKernel(Phase inc, Phase ell, Phase blend) noexcept
+    {
+        TriangleKernel kn;
+        const Phase lam = ell * inc;
+        const Phase lead = (3.0 - blend) * lam;
+        Phase tail = (3.0 - 3.0 * blend) * lam;
+        DSPARK_OSC_ROUNDED(tail);
+        Phase first = lead * (1.0 / 6.0);
+        DSPARK_OSC_ROUNDED(first);
+        Phase k0 = ell * (1.0 - inc) * lam * triangleMoment(lam * lam, blend);
+        DSPARK_OSC_ROUNDED(k0);
+        kn.lam = lam;
+        kn.lead = first;
+        kn.after = lead * lam - tail;
+        kn.before = -(lead * lam + tail);
+        kn.k0 = k0;
+        kn.k1 = lam * (1.0 - k0) - ell;
+        return kn;
+    }
+
     /**
      * @brief The PolyBLEP triangle's sample at the phase @p ph: the analog
      *        curve smoothed by a kernel of two samples' support, sampled at
@@ -949,7 +986,31 @@ private:
         const Phase r = high ? ph : ph - 0.5;
         Phase raw = level;
         Phase shape = 0.0;
-        if ((r < in) | (r > 0.5 - inc)) [[unlikely]] triangleCorners(r, inc, in, ell, blend, level, raw, shape);
+        if ((r < in) | (r > 0.5 - inc)) [[unlikely]]
+        {
+            Phase carry = -1.0;
+            triangleCorners(r, inc, in, triangleKernel(inc, ell, blend), level, carry, raw, shape);
+        }
+        return triangleOutOf(raw, shape, inc, norm, tri);
+    }
+
+    /**
+     * @brief triangleValue() in a block at a held pitch: the kernel @p kn
+     *        worked out once for the block (see triangleKernel()) and the
+     *        quotient @p carry handed on from the sample before (see
+     *        triangleCorners()).
+     */
+    template <class Tri>
+    [[nodiscard]] static DSPARK_OSC_INLINE T triangleValueIn(Phase ph, Phase inc, const TriangleKernel& kn,
+                                                             Phase& carry, T norm, Tri& tri) noexcept
+    {
+        const bool high = ph < 0.5;
+        const Phase level = high ? 1.0 : -1.0;
+        const Phase r = high ? ph : ph - 0.5;
+        Phase raw = level;
+        Phase shape = 0.0;
+        if ((r < inc) | (r > 0.5 - inc)) [[unlikely]] triangleCorners(r, inc, inc, kn, level, carry, raw, shape);
+        else carry = -1.0;
         return triangleOutOf(raw, shape, inc, norm, tri);
     }
 
@@ -965,8 +1026,8 @@ private:
      * edge's place d in the interval (0 at the sample before it, 1 at the
      * sample after), the kernel centred on the sample before reaches past
      * the edge by d, and the one centred on the sample after reaches before
-     * it by q = 1 - d. With b = @p blend, the kernel's weight on the
-     * triangular shape:
+     * it by q = 1 - d. With b the kernel's weight on the triangular shape
+     * (see triangleKernel()):
      *
      * - the sample before an edge, d = (r - (0.5 - inc)) / inc: its output
      *   less level d^3 ((3 - b) lam phi3(-lam d) - 3 (1 - b) lam d phi4(-lam d));
@@ -979,42 +1040,43 @@ private:
      *   of an edge.
      *
      * phi_j(x) is the sum of x^i / (i + j)! (phi4 to its fifth term; phi3,
-     * phi2 and phi1 from it): every sample stays within 1e-7 of the exact
-     * smoothing up to 13 kHz at 44.1 kHz. Every sum takes at most one
-     * product that is not exact, so that a compiler that fuses products
-     * with sums fuses the same ones wherever this is inlined; k0 and the
-     * corners and their second terms, which two sums take, are rounded on
-     * their own.
+     * phi2 and phi1 from it), and with phi3(x) = 1/6 + x phi4(x) a corner is
+     * s^3 ((3 - b) lam / 6 + s phi4 B) with B the kernel's factor past or
+     * before the edge: every sample stays within 1e-7 of the exact smoothing
+     * up to 13 kHz at 44.1 kHz. Every sum takes at most one product that is
+     * not exact, so that a compiler that fuses products with sums fuses the
+     * same ones wherever this is inlined; a corner, which a sum takes with
+     * the other, is rounded on its own.
+     *
+     * The sample after an edge divides the same numerator by the same
+     * increment as the sample before it (r - (0.5 - inc) there is r + inc -
+     * 0.5 here, exactly on the grid): a block hands the quotient on in
+     * @p carry (negative for none), and leaves there this sample's d when it
+     * lies before an edge.
      */
-    static DSPARK_OSC_INLINE void triangleCorners(Phase r, Phase inc, Phase in, Phase ell, Phase blend, Phase level,
-                                                  Phase& raw, Phase& shape) noexcept
+    static DSPARK_OSC_INLINE void triangleCorners(Phase r, Phase inc, Phase in, const TriangleKernel& kn, Phase level,
+                                                  Phase& carry, Phase& raw, Phase& shape) noexcept
     {
-        const Phase lam = ell * inc;
-        // The factors of the corners' two terms.
-        const Phase lead = (3.0 - blend) * lam;
-        const Phase tail = 3.0 * (1.0 - blend) * lam;
         Phase corner = 0.0;
         if (r < in)
         {
-            const Phase q = 1.0 - r / in;
-            const Phase x = lam * q;
+            Phase q;
+            if (carry >= 0.0) q = 1.0 - carry;
+            else q = 1.0 - r / in;
+            const Phase x = kn.lam * q;
             const Phase p4 = trianglePhi4(x);
             const Phase p3 = (1.0 / 6.0) + x * p4;
             const Phase p2 = 0.5 + x * p3;
             const Phase p1 = 1.0 + x * p2;
-            Phase k0 = ell * (1.0 - inc) * lam * triangleMoment(lam * lam, blend);
-            DSPARK_OSC_ROUNDED(k0);
-            const Phase k1 = lam * (1.0 - k0) - ell;
-            raw += level * (2.0 * (q * p1 * k1 - k0));
-            corner = triangleCorner(lead, tail, q, p3, p4);
+            raw += level * (2.0 * (q * p1 * kn.k1 - kn.k0));
+            corner = triangleCorner(kn.lead, kn.after, q, p4);
         }
+        carry = -1.0;
         if (r > 0.5 - inc)
         {
             const Phase d = (r - (0.5 - inc)) / inc;
-            const Phase z = lam * d;
-            const Phase p4 = trianglePhi4(-z);
-            const Phase p3 = (1.0 / 6.0) - z * p4;
-            corner -= triangleCorner(lead, tail, d, p3, p4);
+            carry = d;
+            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4(-(kn.lam * d)));
         }
         shape = level * corner;
     }
@@ -1027,15 +1089,14 @@ private:
                + x * ((1.0 / 120.0) + x * ((1.0 / 720.0) + x * ((1.0 / 5040.0) + x * (1.0 / 40320.0))));
     }
 
-    /** @brief s^3 (@p lead p3 - @p tail s p4), the second term and the whole
-     *         rounded on their own: the output's correction of a corner
-     *         reached by @p s (see triangleCorners()). */
-    static DSPARK_OSC_INLINE Phase triangleCorner(Phase lead, Phase tail, Phase s, Phase p3, Phase p4) noexcept
+    /** @brief s^3 (@p lead + s @p p4 @p factor), rounded on its own: the
+     *         output's correction of a corner reached by @p s (see
+     *         triangleCorners()). */
+    static DSPARK_OSC_INLINE Phase triangleCorner(Phase lead, Phase factor, Phase s, Phase p4) noexcept
     {
         const Phase s3 = s * s * s;
-        Phase second = tail * s * p4;
-        DSPARK_OSC_ROUNDED(second);
-        Phase c = s3 * (lead * p3 - second);
+        const Phase t = s * p4;
+        Phase c = s3 * (lead + t * factor);
         DSPARK_OSC_ROUNDED(c);
         return c;
     }
@@ -1347,6 +1408,12 @@ private:
         constexpr std::int64_t kNever = std::int64_t(1) << 62;
         [[maybe_unused]] const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
         [[maybe_unused]] const Phase ell = triEll_, blend = triBlend_;
+        // The triangle's kernel, worked out at the first sample in a window,
+        // and the quotient the sample after an edge takes from the one before
+        // (see triangleCorners()).
+        [[maybe_unused]] TriangleKernel kn;
+        [[maybe_unused]] bool known = false;
+        [[maybe_unused]] Phase carry = -1.0;
         const double edgeAt = (W == Waveform::Square) ? static_cast<double>(width) : 0.5;
         // The windows: the wrap's (exact, an increment either side), then the
         // falling edge's (with the guard where the residual can be other than
@@ -1399,7 +1466,12 @@ private:
             }
             else if constexpr (W == Waveform::Triangle)
             {
-                out[k] = triangleValue(ph, inc, inc, ell, blend, norm, tri);
+                if (!known)
+                {
+                    kn = triangleKernel(inc, ell, blend);
+                    known = true;
+                }
+                out[k] = triangleValueIn(ph, inc, kn, carry, norm, tri);
             }
             else
             {
@@ -1527,10 +1599,13 @@ private:
             // their half (as the pulse's next to its wrap, for both edges at
             // once); only such samples can have corrections other than zero
             // (triangleCorners() decides), the others are the integrator over
-            // the level.
+            // the level. The kernel is worked out at the first of them, and
+            // the sample after an edge takes the quotient of the one before.
             constexpr std::uint64_t kHalf = kCycleUnits / 2;
             const std::uint64_t window = du + du;
-            const Phase ell = triEll_, blend = triBlend_;
+            TriangleKernel kn;
+            bool known = false;
+            Phase carry = -1.0;
             for (int i = 0; i < n; ++i)
             {
                 const std::uint64_t next = (u + du) & kMask;
@@ -1538,7 +1613,14 @@ private:
                 Phase raw = level;
                 Phase shape = 0.0;
                 if ((next & (kHalf - 1)) < window) [[unlikely]]
-                    triangleCorners(phaseOf(u & (kHalf - 1)), inc, inc, ell, blend, level, raw, shape);
+                {
+                    if (!known)
+                    {
+                        kn = triangleKernel(inc, triEll_, triBlend_);
+                        known = true;
+                    }
+                    triangleCorners(phaseOf(u & (kHalf - 1)), inc, inc, kn, level, carry, raw, shape);
+                }
                 out[i] = triangleOutOf(raw, shape, inc, norm, tri);
                 u = next;
             }
@@ -2311,8 +2393,9 @@ private:
     /// The normalization's anchor as processBlock() with frequencies reads it
     /// (see updateTriNormAt()): its increment in units of the grid, the
     /// widest offset from it in units the expansion takes, the normalization
-    /// there and its change per unit, the decay there and its change per
-    /// unit, and the kernel's weight there.
+    /// there and its change per unit, the decay there with its change per
+    /// unit and half its second derivative per unit squared, and the
+    /// kernel's weight there.
     struct MovingNorm
     {
         std::uint64_t anchor = 0;
@@ -2321,6 +2404,7 @@ private:
         T slope = T(0);
         Phase ell = 1.0;
         Phase ellSlope = 0.0;
+        Phase ellCurve = 0.0;
         Phase blend = 0.0;
     };
 
@@ -2334,6 +2418,7 @@ private:
         nr.slope = triNormSlope_;
         nr.ell = triAnchorEll_;
         nr.ellSlope = triEllSlope_;
+        nr.ellCurve = triEllCurve_;
         nr.blend = triBlend_;
         return nr;
     }
@@ -2364,6 +2449,9 @@ private:
         constexpr std::uint64_t kHalf = kCycleUnits / 2;
         // The phase not wrapped: one sum a sample on the chain, the wrap off it.
         std::uint64_t run = u;
+        // The quotient the sample after an edge takes from the one before
+        // (see triangleCorners()).
+        Phase carry = -1.0;
         for (int i = 0; i < n; ++i)
         {
             const std::uint64_t d = du[i];
@@ -2388,8 +2476,11 @@ private:
             Phase shape = 0.0;
             if (nearEdge) [[unlikely]]
                 triangleCorners(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
-                                triEllNear(nr.ell, nr.ellSlope, static_cast<Phase>(off)), nr.blend, level, raw,
-                                shape);
+                                triangleKernel(inc, triEllNear(nr.ell, nr.ellSlope, nr.ellCurve, static_cast<Phase>(off)),
+                                               nr.blend),
+                                level, carry, raw, shape);
+            else
+                carry = -1.0;
             const double y = Single ? tri.single(inc, 1.0 - inc, raw) : tri.step(inc, 1.0 - inc, raw);
             out[i] = static_cast<T>(y + shape) * norm;
             u = next;
@@ -6309,7 +6400,8 @@ private:
             // units of the grid: its error is below 7e-8 of the value (the
             // expansion of the peak, then divided, came to 2.4e-7), and it
             // takes no division. The PolyBLEP triangle's decay (triEll_)
-            // moves the same way, within 1e-7 of its value.
+            // moves by its second-order expansion, within 2e-10 of its value
+            // (the first order came to 2.8e-7 at half the rate).
             Phase off = (inc - triAnchorInc_) * kGridUnits;
             if (!(std::abs(off) <= triWindow())) [[unlikely]]
             {
@@ -6317,7 +6409,7 @@ private:
                 off = 0.0;
             }
             triNorm_ = triNormNear(triAnchorNorm_, triNormSlope_, static_cast<T>(off));
-            triEll_ = triEllNear(triAnchorEll_, triEllSlope_, off);
+            triEll_ = triEllNear(triAnchorEll_, triEllSlope_, triEllCurve_, off);
         }
         else
         {
@@ -6333,8 +6425,9 @@ private:
     {
         triNormInc_ = inc;
         triNorm_ = norm;
-        triEll_ = (inc > 0.0 && inc < 1.0) ? triEllNear(triAnchorEll_, triEllSlope_, (inc - triAnchorInc_) * kGridUnits)
-                                           : 1.0;
+        triEll_ = (inc > 0.0 && inc < 1.0)
+                      ? triEllNear(triAnchorEll_, triEllSlope_, triEllCurve_, (inc - triAnchorInc_) * kGridUnits)
+                      : 1.0;
     }
 
     /** @brief The widest offset from the anchor, in units of the grid, that
@@ -6352,11 +6445,14 @@ private:
         return base + change;
     }
 
-    /** @brief triNormNear() for the decay: @p base at the anchor moved on by
-     *         @p off units at @p slope a unit. */
-    static DSPARK_OSC_INLINE Phase triEllNear(Phase base, Phase slope, Phase off) noexcept
+    /** @brief triNormNear() for the decay, to second order: @p base at the
+     *         anchor moved on by @p off units at @p slope a unit and
+     *         @p curve a unit squared, each product rounded on its own. */
+    static DSPARK_OSC_INLINE Phase triEllNear(Phase base, Phase slope, Phase curve, Phase off) noexcept
     {
-        Phase change = slope * off;
+        Phase bend = curve * off;
+        DSPARK_OSC_ROUNDED(bend);
+        Phase change = off * (slope + bend);
         DSPARK_OSC_ROUNDED(change);
         return base + change;
     }
@@ -6410,10 +6506,11 @@ private:
     }
 
     /** @brief The integrator's exact steady-state peak at @p inc, which
-     *         becomes the anchor of updateTriNorm()'s first-order update:
-     *         the normalization there and its change per unit of the grid,
-     *         the PolyBLEP triangle's decay -ln(1 - inc) / inc there and its
-     *         change per unit, and its kernel there (see triangleBlendAt()). */
+     *         becomes the anchor of updateTriNorm()'s update: the
+     *         normalization there and its change per unit of the grid, the
+     *         PolyBLEP triangle's decay -ln(1 - inc) / inc there with its
+     *         change per unit and half its second derivative per unit
+     *         squared, and its kernel there (see triangleBlendAt()). */
     DSPARK_NOINLINE void solveTrianglePeak(Phase inc) noexcept
     {
         const Phase lnQ = 0.5 * std::log1p(-inc) / inc;
@@ -6432,7 +6529,11 @@ private:
         // derivative -2 dlnQ.
         triAnchorEll_ = -2.0 * lnQ;
         triEllSlope_ = -2.0 * dLnQ * (1.0 / kGridUnits);
-        triBlend_ = triangleBlendAt(inc, sampleRate_);
+        // inc ell = -ln(1 - inc) gives ell' = (1 / (1 - inc) - ell) / inc and
+        // ell'' = (1 / (1 - inc)^2 - 2 ell') / inc.
+        const Phase leak = 1.0 - inc;
+        triEllCurve_ = 0.5 * (1.0 / (leak * leak) + 4.0 * dLnQ) / (inc * kGridUnits * kGridUnits);
+        triBlend_ = triangleBlendAt(inc, 1.0 / invSampleRate_);
     }
 
     // Read or written on every sample: together at the front of the object,
@@ -6457,7 +6558,6 @@ private:
     TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
 
     // Set up by prepare() and the setters.
-    double   sampleRate_ = 48000.0;
     Phase    polyLimit_  = kBlockPulseInc;  ///< The highest increment processBlock()'s own PolyBLEP loop takes.
     double   invSampleRate_ = 1.0 / 48000.0;
     T        nyquist_    = T(24000);
@@ -6469,6 +6569,7 @@ private:
     Phase    triEll_ = 1.0;          ///< -ln(1 - inc) / inc at triNormInc_: the PolyBLEP triangle's decay (see triangleValue()).
     Phase    triAnchorEll_ = 1.0;    ///< That decay at triAnchorInc_.
     Phase    triEllSlope_ = 0.0;     ///< Its change per unit of the grid.
+    Phase    triEllCurve_ = 0.0;     ///< Half its second derivative per unit squared.
     Phase    triBlend_   = 0.0;      ///< triangleBlendAt() at triAnchorInc_: the PolyBLEP triangle's kernel.
     Phase    blepDelay_  = 0.0;      ///< MinBlepTable::dcDelay(), cached by prepare().
     Phase    perCycleInc_ = -1.0;    ///< Increment perCycle_ was computed for (cache key).

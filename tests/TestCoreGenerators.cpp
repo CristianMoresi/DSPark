@@ -3112,9 +3112,11 @@ DSPARK_TEST(Oscillator_moving_pitch_takes_the_edge_from_the_step_that_crossed_it
 // around the increment it was last solved at, within 0.1 % of it. Expanded
 // as the peak and then inverted, it came to 2.0e-7 of the exact value at
 // 23 kHz / 48 kHz; the expansion of the normalization itself stays below
-// 6e-8 there. Two oscillators with the same integrator state, one solved at
-// the increment and one expanded to it from 0.0999 % above, give samples in
-// the ratio of their normalizations.
+// 6e-8 there. The curve's decay -ln(1 - inc) / inc moves the same way, from
+// its second-order expansion (the first order alone came to 3.6e-6 of the
+// samples there). Two oscillators with the same integrator state, one
+// solved at the increment and one expanded to it from 0.0999 % above, give
+// samples in the ratio of their normalizations.
 DSPARK_TEST(Oscillator_triangle_normalization_follows_a_moving_pitch_closely)
 {
     using Osc = Oscillator<double>;
@@ -3490,19 +3492,15 @@ DSPARK_TEST(Oscillator_polyblep_triangle_is_its_curve_through_the_kernel)
     // The integral over the kernel's two samples, cut at its centre and at
     // the curve's corners.
     const auto smoothedAt = [&](double ph, double inc, double b) {
-        std::array<double, 8> cuts {};
-        size_t n = 0;
-        cuts[n++] = -1.0;
-        cuts[n++] = 0.0;
-        cuts[n++] = 1.0;
+        std::vector<double> cuts { -1.0, 0.0, 1.0 };
         for (double e = std::floor(2.0 * (ph - inc)) * 0.5; e <= ph + inc; e += 0.5)
         {
             const double t = (e - ph) / inc;
-            if (t > -1.0 && t < 1.0) cuts[n++] = t;
+            if (t > -1.0 && t < 1.0) cuts.push_back(t);
         }
-        std::sort(cuts.begin(), cuts.begin() + static_cast<std::ptrdiff_t>(n));
+        std::sort(cuts.begin(), cuts.end());
         double sum = 0.0;
-        for (size_t i = 0; i + 1 < n; ++i)
+        for (size_t i = 0; i + 1 < cuts.size(); ++i)
         {
             const double mid = 0.5 * (cuts[i] + cuts[i + 1]), half = 0.5 * (cuts[i + 1] - cuts[i]);
             for (size_t j = 0; j < 4; ++j)

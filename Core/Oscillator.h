@@ -923,15 +923,21 @@ private:
         Phase lead = 0.0;     ///< (3 - b) lam / 6: a corner's first term.
         Phase after = 0.0;    ///< (3 - b) lam^2 - 3 (1 - b) lam: its second term's factor past an edge.
         Phase before = 0.0;   ///< -((3 - b) lam^2 + 3 (1 - b) lam): the same before an edge.
-        Phase k0 = 0.0;       ///< ell (1 - inc) lam m: the drive's residual past an edge (see triangleMoment()).
-        Phase k1 = 0.0;       ///< lam (1 - k0) - ell.
+        Phase k0 = 0.0;       ///< 2 ell (1 - inc) lam m: twice the drive's residual past an edge (see triangleMoment()).
+        Phase k1 = 0.0;       ///< 2 (lam (1 - ell (1 - inc) lam m) - ell).
+        Phase per = 0.0;      ///< 1 / inc: the samples a cycle, which place an edge in its interval.
     };
 
     /** @brief The kernel of triangleCorners() at the increment @p inc, the
      *         decay @p ell and the weight @p blend of the triangular kernel.
-     *         Every sum takes at most one product that is not exact (the
-     *         first term, the tail and k0, which a sum would take with
-     *         another, rounded on their own). */
+     *
+     * Every sum takes at most one product that is not exact, and that one
+     * is used nowhere else: a product that two sums take ((3 - b) lam^2) or
+     * that a sum takes with another (the first term, the tail, k0) is
+     * rounded on its own. A compiler that fuses a product with a sum only
+     * where it finds both together would otherwise fuse it in a block,
+     * which works the kernel out whole, and not in a sample that needs one
+     * of the two sums. */
     [[nodiscard]] static DSPARK_OSC_INLINE TriangleKernel triangleKernel(Phase inc, Phase ell, Phase blend) noexcept
     {
         TriangleKernel kn;
@@ -941,14 +947,17 @@ private:
         DSPARK_OSC_ROUNDED(tail);
         Phase first = lead * (1.0 / 6.0);
         DSPARK_OSC_ROUNDED(first);
+        Phase square = lead * lam;
+        DSPARK_OSC_ROUNDED(square);
         Phase k0 = ell * (1.0 - inc) * lam * triangleMoment(lam * lam, blend);
         DSPARK_OSC_ROUNDED(k0);
         kn.lam = lam;
         kn.lead = first;
-        kn.after = lead * lam - tail;
-        kn.before = -(lead * lam + tail);
-        kn.k0 = k0;
-        kn.k1 = lam * (1.0 - k0) - ell;
+        kn.after = square - tail;
+        kn.before = -(square + tail);
+        kn.k0 = k0 + k0;
+        kn.k1 = 2.0 * (lam * (1.0 - k0) - ell);
+        kn.per = 1.0 / inc;
         return kn;
     }
 
@@ -1004,14 +1013,29 @@ private:
     [[nodiscard]] static DSPARK_OSC_INLINE T triangleValueIn(Phase ph, Phase inc, const TriangleKernel& kn,
                                                              Phase& carry, T norm, Tri& tri) noexcept
     {
+        Phase raw = 0.0;
+        Phase shape = 0.0;
+        triangleDriveIn(ph, inc, kn, carry, raw, shape);
+        return triangleOutOf(raw, shape, inc, norm, tri);
+    }
+
+    /**
+     * @brief What triangleValueIn() hands the integrator for the sample at
+     *        the phase @p ph: its drive @p raw and the correction of its
+     *        output @p shape. Neither depends on the integrator, so a block
+     *        works them out ahead of the samples before (see
+     *        polyStretches()).
+     */
+    static DSPARK_OSC_INLINE void triangleDriveIn(Phase ph, Phase inc, const TriangleKernel& kn, Phase& carry,
+                                                  Phase& raw, Phase& shape) noexcept
+    {
         const bool high = ph < 0.5;
         const Phase level = high ? 1.0 : -1.0;
         const Phase r = high ? ph : ph - 0.5;
-        Phase raw = level;
-        Phase shape = 0.0;
+        raw = level;
+        shape = 0.0;
         if ((r < inc) | (r > 0.5 - inc)) [[unlikely]] triangleCorners(r, inc, inc, kn, level, carry, raw, shape);
         else carry = -1.0;
-        return triangleOutOf(raw, shape, inc, norm, tri);
     }
 
     /**
@@ -1035,24 +1059,33 @@ private:
      *   level q^3 ((3 - b) lam phi3(lam q) - 3 (1 - b) lam q phi4(lam q)),
      *   and its drive plus level 2 (q phi1(lam q) k1 - k0), with
      *   k0 = ell (1 - inc) lam m, k1 = lam (1 - k0) - ell and m the kernel's
-     *   moments against the exponential (see triangleMoment()): the
-     *   integrator then holds the smoothed curve on every later sample clear
-     *   of an edge.
+     *   moments against the exponential (see triangleMoment()), both kept
+     *   doubled in the kernel: the integrator then holds the smoothed curve
+     *   on every later sample clear of an edge.
      *
-     * phi_j(x) is the sum of x^i / (i + j)! (phi4 to its fifth term; phi3,
-     * phi2 and phi1 from it), and with phi3(x) = 1/6 + x phi4(x) a corner is
-     * s^3 ((3 - b) lam / 6 + s phi4 B) with B the kernel's factor past or
-     * before the edge: every sample stays within 1e-7 of the exact smoothing
-     * up to 13 kHz at 44.1 kHz. Every sum takes at most one product that is
-     * not exact, so that a compiler that fuses products with sums fuses the
-     * same ones wherever this is inlined; a corner, which a sum takes with
-     * the other, is rounded on its own.
+     * phi_j(x) is the sum of x^i / (i + j)! (phi4 to its fifth term, and
+     * phi1 = 1 + x / 2 + x^2 / 6 + x^3 phi4 from it), and with
+     * phi3(x) = 1/6 + x phi4(x) a corner is s^3 ((3 - b) lam / 6 + s phi4 B)
+     * with B the kernel's factor past or before the edge: every sample stays
+     * within 1e-7 of the exact smoothing up to 13 kHz at 44.1 kHz. Both
+     * polynomials are summed from x and x^2 side by side: the drive of the
+     * sample after an edge, which the integrator waits for, comes after
+     * half the products in a row that a sum term by term would take.
      *
-     * The sample after an edge divides the same numerator by the same
-     * increment as the sample before it (r - (0.5 - inc) there is r + inc -
-     * 0.5 here, exactly on the grid): a block hands the quotient on in
-     * @p carry (negative for none), and leaves there this sample's d when it
-     * lies before an edge.
+     * Every sum takes at most one product that is not exact, used nowhere
+     * else, so that a compiler that fuses products with sums fuses the same
+     * ones wherever this is inlined; a corner, which a sum takes with the
+     * other, the level's share of k0 and each quotient are rounded on their
+     * own.
+     *
+     * The quotients are products by the samples a cycle (1 / inc, in the
+     * kernel; 1 / in for a sample after an edge that has to place it
+     * itself). The sample after an edge multiplies the same numerator by
+     * the same reciprocal as the sample before it (r - (0.5 - inc) there is
+     * r + inc - 0.5 here, exactly on the grid): a block hands the quotient
+     * on in @p carry (negative for none), and leaves there this sample's d
+     * when it lies before an edge, so that a block at a held pitch divides
+     * once.
      */
     static DSPARK_OSC_INLINE void triangleCorners(Phase r, Phase inc, Phase in, const TriangleKernel& kn, Phase level,
                                                   Phase& carry, Phase& raw, Phase& shape) noexcept
@@ -1060,33 +1093,49 @@ private:
         Phase corner = 0.0;
         if (r < in)
         {
-            Phase q;
-            if (carry >= 0.0) q = 1.0 - carry;
-            else q = 1.0 - r / in;
+            Phase past = carry;
+            if (past < 0.0)
+            {
+                past = r * (1.0 / in);
+                DSPARK_OSC_ROUNDED(past);
+            }
+            const Phase q = 1.0 - past;
             const Phase x = kn.lam * q;
-            const Phase p4 = trianglePhi4(x);
-            const Phase p3 = (1.0 / 6.0) + x * p4;
-            const Phase p2 = 0.5 + x * p3;
-            const Phase p1 = 1.0 + x * p2;
-            raw += level * (2.0 * (q * p1 * kn.k1 - kn.k0));
+            const Phase x2 = x * x;
+            const Phase p4 = trianglePhi4(x, x2);
+            // phi1 (the product by a half is exact).
+            const Phase p1Low = 1.0 + 0.5 * x;
+            const Phase p1Mid = p1Low + x2 * (1.0 / 6.0);
+            const Phase p1 = p1Mid + (x2 * x) * p4;
+            // level (q phi1 k1 - k0), the level's products exact and off the
+            // integrator's way.
+            const Phase weight = (level * q) * kn.k1;
+            Phase rest = level * kn.k0;
+            DSPARK_OSC_ROUNDED(rest);
+            const Phase residual = weight * p1 - rest;
+            raw += residual;
             corner = triangleCorner(kn.lead, kn.after, q, p4);
         }
         carry = -1.0;
         if (r > 0.5 - inc)
         {
-            const Phase d = (r - (0.5 - inc)) / inc;
+            Phase d = (r - (0.5 - inc)) * kn.per;
+            DSPARK_OSC_ROUNDED(d);
             carry = d;
-            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4(-(kn.lam * d)));
+            const Phase x = -(kn.lam * d);
+            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4(x, x * x));
         }
         shape = level * corner;
     }
 
-    /** @brief phi4(x) = 1/4! + x/5! + x^2/6! + x^3/7! + x^4/8! (see
-     *         triangleCorners()). */
-    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x) noexcept
+    /** @brief phi4(x) = 1/4! + x/5! + x^2/6! + x^3/7! + x^4/8! from x and
+     *         @p x2 = x^2, two terms at a time (see triangleCorners()). */
+    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2) noexcept
     {
-        return (1.0 / 24.0)
-               + x * ((1.0 / 120.0) + x * ((1.0 / 720.0) + x * ((1.0 / 5040.0) + x * (1.0 / 40320.0))));
+        const Phase low = (1.0 / 24.0) + x * (1.0 / 120.0);
+        const Phase mid = (1.0 / 720.0) + x * (1.0 / 5040.0);
+        const Phase high = mid + x2 * (1.0 / 40320.0);
+        return low + x2 * high;
     }
 
     /** @brief s^3 (@p lead + s @p p4 @p factor), rounded on its own: the
@@ -1410,10 +1459,16 @@ private:
         [[maybe_unused]] const Phase ell = triEll_, blend = triBlend_;
         // The triangle's kernel, worked out at the first sample in a window,
         // and the quotient the sample after an edge takes from the one before
-        // (see triangleCorners()).
+        // (see triangleCorners()). The drives and corrections of the two
+        // samples a stretch ends before are worked out ahead of the stretch:
+        // those of sample aheadAt and of the next, up to aheadEnd.
         [[maybe_unused]] TriangleKernel kn;
         [[maybe_unused]] bool known = false;
         [[maybe_unused]] Phase carry = -1.0;
+        [[maybe_unused]] Phase aheadRaw = 0.0, aheadShape = 0.0;
+        [[maybe_unused]] Phase nextRaw = 0.0, nextShape = 0.0;
+        [[maybe_unused]] std::int64_t aheadAt = 0;
+        [[maybe_unused]] std::int64_t aheadEnd = 0;
         const double edgeAt = (W == Waveform::Square) ? static_cast<double>(width) : 0.5;
         // The windows: the wrap's (exact, an increment either side), then the
         // falling edge's (with the guard where the residual can be other than
@@ -1453,6 +1508,27 @@ private:
             }
             if (first > k)
             {
+                if constexpr (W == Waveform::Triangle)
+                {
+                    // What the integrator takes at the two samples past the
+                    // stretch depends on their phases alone: worked out
+                    // before the stretch is written, it is ready when the
+                    // integrator gets there, where it would otherwise wait
+                    // for the corrections of each edge. The sample before
+                    // them lies in the stretch, clear of every edge.
+                    if (!known)
+                    {
+                        kn = triangleKernel(inc, ell, blend);
+                        known = true;
+                    }
+                    carry = -1.0;
+                    aheadAt = first;
+                    aheadEnd = std::min(first + 2, count);
+                    const std::uint64_t firstUnits = u + static_cast<std::uint64_t>(first) * du;
+                    triangleDriveIn(phaseOf(firstUnits & kMask), inc, kn, carry, aheadRaw, aheadShape);
+                    if (first + 1 < count)
+                        triangleDriveIn(phaseOf((firstUnits + du) & kMask), inc, kn, carry, nextRaw, nextShape);
+                }
                 polyStretch<W>(out + k, static_cast<int>(first - k), phaseOf((u + static_cast<std::uint64_t>(k) * du) & kMask),
                                inc, edgeAt, dc, norm, tri);
                 k = first;
@@ -1466,12 +1542,20 @@ private:
             }
             else if constexpr (W == Waveform::Triangle)
             {
-                if (!known)
+                if (k < aheadEnd)
                 {
-                    kn = triangleKernel(inc, ell, blend);
-                    known = true;
+                    const bool head = (k == aheadAt);
+                    out[k] = triangleOutOf(head ? aheadRaw : nextRaw, head ? aheadShape : nextShape, inc, norm, tri);
                 }
-                out[k] = triangleValueIn(ph, inc, kn, carry, norm, tri);
+                else
+                {
+                    if (!known)
+                    {
+                        kn = triangleKernel(inc, ell, blend);
+                        known = true;
+                    }
+                    out[k] = triangleValueIn(ph, inc, kn, carry, norm, tri);
+                }
             }
             else
             {

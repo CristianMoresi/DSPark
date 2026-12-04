@@ -192,6 +192,40 @@ DSPARK_TEST(Synth_pitch_is_exact_on_every_engine_and_offset)
     EXPECT_LT(worst, 0.01);
 }
 
+// osc.triangleShape picks the triangle of the three oscillators and of the
+// sub-oscillator, and nothing else: a saw and a square sub play the same
+// samples whichever shape is chosen.
+DSPARK_TEST(Synth_triangle_shape_reaches_every_triangle_and_nothing_else)
+{
+    const auto play = [](float oscWave, float subLevel, float subWave, float shape) {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::Osc1Wave, oscWave);
+        s.setParameter(P::Osc1Level, 1.0f - subLevel);
+        s.setParameter(P::SubLevel, subLevel);
+        s.setParameter(P::SubWave, subWave);
+        s.setParameter(P::TriangleShape, shape);
+        s.prepare({ kFs, 256, 2 }, 4);
+        return left(renderStereo(s, 12000, 256, [&](Synth& sy, int pos, int n) {
+            at(0, pos, n, [&](int o) { sy.noteOn(57, 1.0, o); });
+        }));
+    };
+    const auto apart = [](const std::vector<double>& a, const std::vector<double>& b) {
+        double d = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::abs(a[i] - b[i]));
+        return d;
+    };
+    const double osc = apart(play(1.0f, 0.0f, 0.0f, 0.0f), play(1.0f, 0.0f, 0.0f, 1.0f));
+    const double sub = apart(play(2.0f, 1.0f, 1.0f, 0.0f), play(2.0f, 1.0f, 1.0f, 1.0f));
+    const double saw = apart(play(2.0f, 0.0f, 0.0f, 0.0f), play(2.0f, 0.0f, 0.0f, 1.0f));
+    const double square = apart(play(2.0f, 1.0f, 0.0f, 0.0f), play(2.0f, 1.0f, 0.0f, 1.0f));
+    std::cout << "  analog against linear: oscillator " << osc << ", sub " << sub << "\n";
+    EXPECT_GT(osc, 0.01);
+    EXPECT_GT(sub, 0.01);
+    EXPECT_EQ(saw, 0.0);
+    EXPECT_EQ(square, 0.0);
+}
+
 // ============================================================================
 // Timing and determinism
 // ============================================================================

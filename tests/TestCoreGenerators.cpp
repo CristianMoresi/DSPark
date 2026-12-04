@@ -2438,13 +2438,15 @@ template <typename T>
 [[nodiscard]] long oscillatorBlockMismatches(typename Oscillator<T>::Waveform wave,
                                              typename Oscillator<T>::AntiAliasing mode,
                                              double sampleRate, double frequency, double width,
-                                             double syncRatio, bool modulate)
+                                             double syncRatio, bool modulate,
+                                             typename Oscillator<T>::TriangleShape shape = Oscillator<T>::TriangleShape::Analog)
 {
     Oscillator<T> single, blocked;
     for (auto* o : { &single, &blocked })
     {
         o->prepare(sampleRate);
         o->setWaveform(wave);
+        o->setTriangleShape(shape);
         o->setAntiAliasing(mode);
         o->setPulseWidth(static_cast<T>(width));
         o->setFrequency(static_cast<T>(frequency));
@@ -2487,7 +2489,8 @@ template <typename T>
     if (bad != 0)
         std::cout << "  block differs: wave " << static_cast<int>(wave) << " mode " << static_cast<int>(mode)
                   << " rate " << sampleRate << " f " << frequency << " width " << width << " sync " << syncRatio
-                  << " modulated " << modulate << " bytes " << sizeof(T) << ": " << bad << "\n";
+                  << " modulated " << modulate << " shape " << static_cast<int>(shape) << " bytes " << sizeof(T)
+                  << ": " << bad << "\n";
     return bad;
 }
 
@@ -2496,6 +2499,7 @@ template <typename T>
 {
     using WF = typename Oscillator<T>::Waveform;
     using AA = typename Oscillator<T>::AntiAliasing;
+    using TS = typename Oscillator<T>::TriangleShape;
     long bad = 0;
     for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
         for (const AA mode : { AA::MinBLEP, AA::PolyBLEP })
@@ -2507,10 +2511,16 @@ template <typename T>
                         if (width != 0.5 && wave != WF::Square) continue;
                         bad += oscillatorBlockMismatches<T>(wave, mode, rate, f, width, 0.0, false);
                         bad += oscillatorBlockMismatches<T>(wave, mode, rate, f, width, 0.0, true);
+                        if (wave == WF::Triangle)
+                        {
+                            bad += oscillatorBlockMismatches<T>(wave, mode, rate, f, width, 0.0, false, TS::Linear);
+                            bad += oscillatorBlockMismatches<T>(wave, mode, rate, f, width, 0.0, true, TS::Linear);
+                        }
                     }
     // Hard sync goes through the per-sample path inside processBlock().
     for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
         bad += oscillatorBlockMismatches<T>(wave, AA::MinBLEP, 48000.0, 330.0, 0.3, 2.7, true);
+    bad += oscillatorBlockMismatches<T>(WF::Triangle, AA::MinBLEP, 48000.0, 330.0, 0.3, 2.7, true, TS::Linear);
     return bad;
 }
 
@@ -2540,7 +2550,8 @@ namespace {
 // (k = 1 .. 70), in blocks of `block` samples, the pitch steady or moved a
 // little before every block.
 template <typename T>
-[[nodiscard]] long polyWayMismatches(typename Oscillator<T>::Waveform wave, double width, int block, bool moved)
+[[nodiscard]] long polyWayMismatches(typename Oscillator<T>::Waveform wave, double width, int block, bool moved,
+                                     typename Oscillator<T>::TriangleShape shape = Oscillator<T>::TriangleShape::Analog)
 {
     using Osc = Oscillator<T>;
     long bad = 0;
@@ -2553,6 +2564,7 @@ template <typename T>
         {
             o->prepare(48000.0);
             o->setWaveform(wave);
+            o->setTriangleShape(shape);
             o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
             o->setPulseWidth(static_cast<T>(width));
             o->setFrequency(static_cast<T>(f));
@@ -2600,6 +2612,9 @@ DSPARK_TEST(Oscillator_PolyBLEP_blocks_match_samples_across_every_way_bound)
                 bad += polyWayMismatches<float>(WF::Square, 0.5, block, moved);
                 bad += polyWayMismatches<float>(WF::Square, 0.1, block, moved);
                 bad += polyWayMismatches<float>(WF::Triangle, 0.5, block, moved);
+                bad += polyWayMismatches<float>(WF::Triangle, 0.5, block, moved, Oscillator<float>::TriangleShape::Linear);
+                bad += polyWayMismatches<double>(Oscillator<double>::Waveform::Triangle, 0.5, block, moved,
+                                                 Oscillator<double>::TriangleShape::Linear);
                 bad += polyWayMismatches<double>(Oscillator<double>::Waveform::Square, 0.1, block, moved);
             }
     }
@@ -2617,7 +2632,8 @@ namespace {
 template <typename T>
 [[nodiscard]] long movingPitchMismatches(typename Oscillator<T>::Waveform wave,
                                          typename Oscillator<T>::AntiAliasing mode, double rate, double base,
-                                         double width, double syncRatio)
+                                         double width, double syncRatio,
+                                         typename Oscillator<T>::TriangleShape shape = Oscillator<T>::TriangleShape::Analog)
 {
     using Osc = Oscillator<T>;
     Osc single, blocked;
@@ -2625,6 +2641,7 @@ template <typename T>
     {
         o->prepare(rate);
         o->setWaveform(wave);
+        o->setTriangleShape(shape);
         o->setAntiAliasing(mode);
         o->setPulseWidth(static_cast<T>(width));
         o->setFrequency(static_cast<T>(base));
@@ -2667,8 +2684,8 @@ template <typename T>
     }
     if (bad != 0)
         std::cout << "  moving pitch differs: wave " << static_cast<int>(wave) << " mode " << static_cast<int>(mode)
-                  << " rate " << rate << " f " << base << " width " << width << " sync " << syncRatio << " bytes "
-                  << sizeof(T) << ": " << bad << "\n";
+                  << " rate " << rate << " f " << base << " width " << width << " sync " << syncRatio << " shape "
+                  << static_cast<int>(shape) << " bytes " << sizeof(T) << ": " << bad << "\n";
     return bad;
 }
 
@@ -2687,6 +2704,10 @@ template <typename T>
                         if (width != 0.5 && wave != WF::Square) continue;
                         bad += movingPitchMismatches<T>(wave, mode, rate, f, width, 0.0);
                         if (rate == 48000.0) bad += movingPitchMismatches<T>(wave, mode, rate, f, width, 2.7);
+                        if (wave != WF::Triangle) continue;
+                        bad += movingPitchMismatches<T>(wave, mode, rate, f, width, 0.0, Oscillator<T>::TriangleShape::Linear);
+                        if (rate == 48000.0)
+                            bad += movingPitchMismatches<T>(wave, mode, rate, f, width, 2.7, Oscillator<T>::TriangleShape::Linear);
                     }
     return bad;
 }
@@ -3136,21 +3157,25 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
     using Osc = Oscillator<float>;
     using WF = Osc::Waveform;
     using AA = Osc::AntiAliasing;
+    using TS = Osc::TriangleShape;
     struct Setting
     {
         WF wave;
         AA mode;
         float sync;
+        TS shape;
     };
     std::vector<Setting> settings;
     for (const WF w : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
         for (const AA m : { AA::MinBLEP, AA::PolyBLEP })
             for (const float s : { 0.0f, 2.7f })
-                settings.push_back({ w, m, s });
+                for (const TS shape : { TS::Analog, TS::Linear })
+                    if (shape == TS::Analog || w == WF::Triangle) settings.push_back({ w, m, s, shape });
     const auto setUp = [](Osc& o, const Setting& s) {
         o.setWaveform(s.wave);
         o.setAntiAliasing(s.mode);
         o.setSyncRatio(s.sync);
+        o.setTriangleShape(s.shape);
     };
     long bad = 0;
     // At 3520 Hz a steady saw, pulse or triangle becomes a sum of harmonics
@@ -3202,32 +3227,39 @@ DSPARK_TEST(Oscillator_steady_waveform_as_harmonics_continues_the_table)
                                           { 1, 32 }, { 1, 30 }, { 1, 29 }, { 2, 53 }, { 1, 25 }, { 1, 23 },
                                           { 1, 22 }, { 3, 64 }, { 1, 20 }, { 1, 17 }, { 1, 16 }, { 2, 27 },
                                           { 3, 32 }, { 1, 8 },  { 2, 9 },  { 1, 5 },  { 5, 12 } };
+    struct Form
+    {
+        WF wave;
+        double width;
+        Osc::TriangleShape shape;
+    };
+    constexpr auto kAnalog = Osc::TriangleShape::Analog;
+    static constexpr Form kForms[] = { { WF::Saw, 0.5, kAnalog },      { WF::Square, 0.5, kAnalog },
+                                       { WF::Square, 0.3, kAnalog },   { WF::Square, 0.93, kAnalog },
+                                       { WF::Triangle, 0.5, kAnalog }, { WF::Triangle, 0.5, Osc::TriangleShape::Linear } };
     double worst = 0.0;
-    for (const WF wave : { WF::Saw, WF::Square, WF::Triangle })
-        for (const double width : { 0.5, 0.3, 0.93 })
-        {
-            if (width != 0.5 && wave != WF::Square) continue;
-            for (const Pitch& pitch : kPitches)
-                for (const bool blocks : { false, true })
-                {
-                    Osc osc;
-                    osc.prepare(48000.0);
-                    osc.setWaveform(wave);
-                    osc.setPulseWidth(width);
-                    osc.reset();
-                    // After the reset: the waveform then has to hold this
-                    // pitch for a while before it counts as steady.
-                    osc.setFrequency(48000.0 * pitch.cycles / pitch.samples);
-                    std::vector<double> y(12288);
-                    if (blocks)
-                        for (size_t at = 0; at < y.size(); at += 96) osc.processBlock(y.data() + at, 96);
-                    else
-                        for (auto& v : y) v = osc.getNextSample();
-                    const auto period = static_cast<size_t>(pitch.samples);
-                    for (size_t n = 2048; n + period < y.size(); ++n)
-                        worst = std::max(worst, std::abs(y[n + period] - y[n]));
-                }
-        }
+    for (const Form& form : kForms)
+        for (const Pitch& pitch : kPitches)
+            for (const bool blocks : { false, true })
+            {
+                Osc osc;
+                osc.prepare(48000.0);
+                osc.setWaveform(form.wave);
+                osc.setTriangleShape(form.shape);
+                osc.setPulseWidth(form.width);
+                osc.reset();
+                // After the reset: the waveform then has to hold this
+                // pitch for a while before it counts as steady.
+                osc.setFrequency(48000.0 * pitch.cycles / pitch.samples);
+                std::vector<double> y(12288);
+                if (blocks)
+                    for (size_t at = 0; at < y.size(); at += 96) osc.processBlock(y.data() + at, 96);
+                else
+                    for (auto& v : y) v = osc.getNextSample();
+                const auto period = static_cast<size_t>(pitch.samples);
+                for (size_t n = 2048; n + period < y.size(); ++n)
+                    worst = std::max(worst, std::abs(y[n + period] - y[n]));
+            }
     std::cout << "  table to harmonics, one period apart: " << worst << "\n";
     // The table's stopband, about -127 dB under each harmonic it leaves out.
     EXPECT_LT(worst, 2e-6);
@@ -3499,6 +3531,149 @@ DSPARK_TEST(Oscillator_triangle_has_no_component_at_the_rate_of_its_edge_positio
             worst = std::max(worst, floor);
         }
     EXPECT_LT(worst, -176.0);
+}
+
+// The linear triangle (TriangleShape::Linear) under PolyBLEP: straight
+// segments from -1 to 1 and back, each corner rounded by the ramp through
+// the parabolic kernel 3/4 (1 - t^2) one sample wide on either side, whose
+// residual at u samples from the corner is 8 inc (1 - u)^3 (3 + u) / 16 on
+// both sides. Its alias lies under the analog curve's at every pitch; under
+// MinBLEP and under hard sync it keeps the floors of the other waveforms.
+DSPARK_TEST(Oscillator_linear_triangle_has_straight_segments_and_rounded_corners)
+{
+    using Osc = Oscillator<double>;
+    using TS = Osc::TriangleShape;
+    using AA = Osc::AntiAliasing;
+    const auto lineAt = [](double ph, double inc) {
+        double y = (ph < 0.5) ? 4.0 * ph - 1.0 : 3.0 - 4.0 * ph;
+        for (const double corner : { 0.0, 0.5 })
+        {
+            double rel = ph - corner;
+            if (rel < 0.0) rel += 1.0;
+            const double u = std::min(rel, 1.0 - rel) / inc;
+            if (u < 1.0)
+                y += ((corner == 0.0) ? 8.0 : -8.0) * inc * (1.0 - u) * (1.0 - u) * (1.0 - u) * (3.0 + u) / 16.0;
+        }
+        return y;
+    };
+    double off = 0.0;
+    for (const double hz : { 1.0, 440.0, 1234.5, 7040.0, 13000.0 })
+        for (const double start : { 0.0, 0.3 })
+        {
+            Osc osc;
+            osc.setAntiAliasing(AA::PolyBLEP);
+            osc.prepare(48000.0);
+            osc.setWaveform(Osc::Waveform::Triangle);
+            osc.setTriangleShape(TS::Linear);
+            osc.setFrequency(hz);
+            osc.reset();
+            osc.setPhase(start);
+            for (int i = 0; i < 6000; ++i)
+            {
+                const double ph = osc.getPhase();
+                off = std::max(off, std::abs(osc.getNextSample() - lineAt(ph, hz / 48000.0)));
+            }
+        }
+    std::cout << "  linear triangle off its closed form: " << off << "\n";
+    EXPECT_LT(off, 1e-12);
+
+    const auto floorOf = [](TS shape, AA mode, double hz, double fs, double sync) {
+        const double f0 = binPitch(hz, fs);
+        Osc osc;
+        osc.setAntiAliasing(mode);
+        osc.prepare(fs);
+        osc.setWaveform(Osc::Waveform::Triangle);
+        osc.setTriangleShape(shape);
+        osc.setFrequency(f0);
+        osc.setSyncRatio(sync);
+        osc.reset();
+        return inharmonicFloorDb([&] { return osc.getNextSample(); }, f0, fs);
+    };
+    double least = 400.0;
+    for (const double fs : { 44100.0, 48000.0 })
+        for (const double hz : { 110.0, 440.0, 1760.0, 3520.0, 7040.0, 10560.0 })
+        {
+            const double analog = floorOf(TS::Analog, AA::PolyBLEP, hz, fs, 0.0);
+            const double line = floorOf(TS::Linear, AA::PolyBLEP, hz, fs, 0.0);
+            std::cout << "  PolyBLEP triangle " << hz << " Hz at " << fs << ": analog " << analog << " dB, linear "
+                      << line << " dB\n";
+            least = std::min(least, analog - line);
+        }
+    EXPECT_GT(least, 8.0);
+    double table = -400.0, synced = -400.0;
+    for (const double fs : { 44100.0, 48000.0 })
+        for (const double hz : { 110.0, 440.0, 1000.0, 2500.0, 5000.0, 9000.0, 14000.0 })
+            table = std::max(table, floorOf(TS::Linear, AA::MinBLEP, hz, fs, 0.0));
+    for (const double hz : { 220.0, 880.0, 2500.0 })
+        for (const double ratio : { 1.5, 2.7, 4.3 })
+            synced = std::max(synced, floorOf(TS::Linear, AA::MinBLEP, hz, 48000.0, ratio));
+    std::cout << "  linear triangle, worst MinBLEP floor " << table << " dB, synced " << synced << " dB\n";
+    EXPECT_LT(table, -135.0);
+    EXPECT_LT(synced, -130.0);
+}
+
+// The linear triangle on the correction table is its segments read
+// dcDelay() samples late plus the delayed minBLAMP of every corner (see
+// MinBlepTable::addDelayedRampAt()). Read late as the pitch was played: a
+// step of the pitch, a vibrato and a step every sample give the samples
+// rebuilt here from the phases the oscillator went through and the table
+// alone. (Read late at the increment of the moment, a step from 110 to
+// 330 Hz put 0.057 on the next three samples.)
+DSPARK_TEST(Oscillator_linear_triangle_on_the_table_is_read_late_as_it_was_played)
+{
+    using Osc = Oscillator<double>;
+    using Tab = MinBlepTable<double>;
+    const auto& tab = Tab::instance();
+    const double delay = tab.dcDelay();
+    // The history the oscillator reads late keeps four samples.
+    EXPECT_TRUE(delay >= 3.0 && delay < 4.0);
+    constexpr int kN = 4000;
+    Osc osc;
+    osc.prepare(48000.0);
+    osc.setWaveform(Osc::Waveform::Triangle);
+    osc.setTriangleShape(Osc::TriangleShape::Linear);
+    osc.setFrequency(110.0);
+    osc.reset();
+    // Below 533 Hz the waveform stays on the table (see enterHarmonic()).
+    std::vector<double> ph(kN + 1), y(kN);
+    for (int i = 0; i < kN; ++i)
+    {
+        double f = 110.0;
+        if (i >= 1000) f = 330.0;
+        if (i >= 1777) f = 147.0;
+        if (i >= 2500) f = 220.0 * (1.0 + 0.05 * std::sin(0.01 * i));
+        if (i >= 3300) f = (i % 2 == 0) ? 260.0 : 300.0;
+        osc.setFrequency(f);
+        ph[static_cast<size_t>(i)] = osc.getPhase();
+        y[static_cast<size_t>(i)] = osc.getNextSample();
+    }
+    ph[static_cast<size_t>(kN)] = osc.getPhase();
+    const auto stepOf = [&](int i) {
+        double d = ph[static_cast<size_t>(i + 1)] - ph[static_cast<size_t>(i)];
+        return (d < 0.0) ? d + 1.0 : d;
+    };
+    std::vector<double> store(static_cast<size_t>(kN + 2 * Tab::kTaps + 4 * Tab::kStoreMargin), 0.0);
+    double off = 0.0;
+    for (int i = 0; i < kN; ++i)
+    {
+        const double now = ph[static_cast<size_t>(i)], inc = stepOf(i);
+        if (i >= 4)
+        {
+            double rest = stepOf(i - 4) * (delay - 3.0);
+            double late = ph[static_cast<size_t>(i - 3)] - rest;
+            if (late < 0.0) late += 1.0;
+            const double naive = (late < 0.5) ? 4.0 * late - 1.0 : 3.0 - 4.0 * late;
+            // The corrections of the corners before the record started have
+            // run out by then.
+            if (i >= 2 * Tab::kTaps)
+                off = std::max(off, std::abs(y[static_cast<size_t>(i)] - (naive + store[static_cast<size_t>(i)])));
+        }
+        const double next = now + inc;
+        if (now < 0.5 && next >= 0.5) tab.addDelayedRampAt(store.data(), i + 1, -8.0 * inc, (next - 0.5) / inc);
+        if (now >= 0.5 && next >= 1.0) tab.addDelayedRampAt(store.data(), i + 1, 8.0 * inc, (next - 1.0) / inc);
+    }
+    std::cout << "  linear triangle on the table, off its rebuilt samples: " << off << "\n";
+    EXPECT_LT(off, 1e-12);
 }
 
 // MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted

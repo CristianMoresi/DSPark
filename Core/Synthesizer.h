@@ -13,7 +13,9 @@
  *
  * - **Engines** (parameter `engine`, latched per note): Analog - three
  *   band-limited oscillators (Oscillator: sine, triangle, saw, pulse with
- *   width modulation, hard sync to the voice pitch); FM - four sine
+ *   width modulation, hard sync to the voice pitch; `osc.triangleShape`
+ *   picks the triangle of these and of the sub-oscillator: the analog-style
+ *   curve, the default, or straight segments); FM - four sine
  *   operators in the eight classic four-operator algorithms, feedback on
  *   operator 4, an ADSR per operator; Wavetable - two oscillators morphing
  *   across a WavetableBank (four built-in banks or a user bank).
@@ -132,6 +134,7 @@ enum class VoiceMode { Poly, Mono, Legato };
 enum class GlideMode { Always, Legato };
 enum class PhaseMode { Reset, Random };
 enum class OscWave { Sine, Triangle, Saw, Pulse };
+enum class TriangleShape { Analog, Linear };
 enum class SubWave { Square, Triangle, Sine };
 enum class FilterType { Off, LadderLp24, LadderLp12, LadderBp12, LadderHp24, SvfLp, SvfHp, SvfBp, SvfNotch };
 enum class LfoMode { Free, Retrigger };
@@ -163,7 +166,7 @@ inline constexpr int kNumModDests = 26;
 enum class Param : int
 {
     Engine, VoiceMode, Polyphony, Glide, GlideMode, BendRange, Unison, UnisonDetune,
-    UnisonSpread, Drift, Seed, PhaseMode, MasterVolume, MasterTune, Oversampling,
+    UnisonSpread, Drift, Seed, PhaseMode, MasterVolume, MasterTune, Oversampling, TriangleShape,
     Osc1Wave, Osc1Level, Osc1Octave, Osc1Semitone, Osc1Fine, Osc1PulseWidth, Osc1Sync,
     Osc2Wave, Osc2Level, Osc2Octave, Osc2Semitone, Osc2Fine, Osc2PulseWidth, Osc2Sync,
     Osc3Wave, Osc3Level, Osc3Octave, Osc3Semitone, Osc3Fine, Osc3PulseWidth, Osc3Sync,
@@ -231,6 +234,7 @@ inline constexpr const char* kGlideModeLabels[] = { "Always", "Legato" };
 inline constexpr const char* kPhaseLabels[] = { "Reset", "Random" };
 inline constexpr const char* kOversamplingLabels[] = { "1x", "2x", "4x" };
 inline constexpr const char* kOscWaveLabels[] = { "Sine", "Triangle", "Saw", "Pulse" };
+inline constexpr const char* kTriangleShapeLabels[] = { "Analog", "Linear" };
 inline constexpr const char* kSubOctaveLabels[] = { "-1", "-2" };
 inline constexpr const char* kSubWaveLabels[] = { "Square", "Triangle", "Sine" };
 inline constexpr const char* kAlgorithmLabels[] = {
@@ -298,6 +302,7 @@ inline constexpr std::array<ParamInfo, kNumParams> kParams = {{
     table::cont(Param::MasterVolume, "master.volume", "Volume", -60.0f, 12.0f, -6.0f, "dB"),
     table::cont(Param::MasterTune, "master.tune", "Tune", -100.0f, 100.0f, 0.0f, "cents"),
     table::choice(Param::Oversampling, "quality.oversampling", "Oversampling", kOversamplingLabels, 0),
+    table::choice(Param::TriangleShape, "osc.triangleShape", "Triangle Shape", kTriangleShapeLabels, 0),
 
     table::choice(Param::Osc1Wave, "osc1.wave", "Osc 1 Wave", kOscWaveLabels, 2),
     table::cont(Param::Osc1Level, "osc1.level", "Osc 1 Level", 0.0f, 1.0f, 1.0f, ""),
@@ -530,6 +535,7 @@ public:
     using GlideMode = synthesizer::GlideMode;
     using PhaseMode = synthesizer::PhaseMode;
     using OscWave = synthesizer::OscWave;
+    using TriangleShape = synthesizer::TriangleShape;
     using SubWave = synthesizer::SubWave;
     using FilterType = synthesizer::FilterType;
     using LfoMode = synthesizer::LfoMode;
@@ -1884,6 +1890,9 @@ private:
         }
 
         // -- Oscillators at the period start (analog engine) and the sub.
+        const auto triangleShape = (static_cast<TriangleShape>(ip(Param::TriangleShape)) == TriangleShape::Linear)
+                                       ? Oscillator<T>::TriangleShape::Linear
+                                       : Oscillator<T>::TriangleShape::Analog;
         if (v.engine == Engine::Analog)
             for (int u = 0; u < v.unison; ++u)
                 for (int k = 0; k < 3; ++k)
@@ -1892,6 +1901,7 @@ private:
                     auto& o = uv.osc[static_cast<size_t>(k)];
                     const bool on = v.oscLevel[static_cast<size_t>(k)].live();
                     o.setWaveform(waveOf(static_cast<OscWave>(ip(oscParam(k, 0)))));
+                    o.setTriangleShape(triangleShape);
                     o.setPulseWidth(static_cast<T>(v.pulseWidth[static_cast<size_t>(k)].start));
                     if (ip(oscParam(k, 6)) != 0)
                     {
@@ -1909,6 +1919,7 @@ private:
                     uv.oscOn[static_cast<size_t>(k)] = on;
                 }
         v.sub.setWaveform(subWaveOf(static_cast<SubWave>(ip(Param::SubWave))));
+        v.sub.setTriangleShape(triangleShape);
         v.sub.setFrequency(static_cast<T>(v.subFreq.start));
     }
 

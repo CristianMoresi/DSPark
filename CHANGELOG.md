@@ -6,6 +6,21 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Added
 
+- `Oscillator::setTriangleShape()` and the synthesizer's `osc.triangleShape`
+  (Triangle Shape: Analog, Linear): the triangle as straight segments from
+  -1 to 1 and back, beside the analog-style curve that stays the default.
+  Under PolyBLEP each corner is rounded by the ramp through the parabolic
+  kernel 3/4 (1 - t^2) one sample wide on either side, two samples a
+  corner, which leaves its worst inharmonic line 8 to 38 dB below the
+  analog curve's from 110 Hz to 10.5 kHz at 44.1 and 48 kHz. Under MinBLEP
+  the corners take the delayed minBLAMP of the correction table, against
+  the segments read late from the phases of the samples before (a pitch
+  that moves is read late as it was played), hard sync corrects the jump
+  and the change of slope at every reset, and a held
+  pitch becomes the sum of its harmonics, as for the other waveforms. The
+  block forms give the same samples, bit for bit, as the per-sample form,
+  with a moving pitch too. In the synthesizer the choice covers the three
+  oscillators and the sub-oscillator.
 - `Oscillator::processBlock(T* buffer, size_t numSamples, const T* frequencies)`:
   a block whose pitch moves, one frequency for each sample, with the same
   samples, bit for bit, as `setFrequency()` and `getNextSample()` one by one,

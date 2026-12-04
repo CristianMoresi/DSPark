@@ -12,7 +12,9 @@
  * band-limited step table (MinBlepTable) by default, or with a 2-point
  * PolyBLEP when setAntiAliasing() selects it (LFO duty, where the minBLEP's
  * band-limited overshoot is unwanted). The triangle is a leaky integration of
- * the band-limited square (analog-style curve). Hard sync always uses the
+ * the band-limited square (analog-style curve), or, with setTriangleShape(),
+ * straight segments whose corners are corrected as band-limited changes of
+ * slope (a parabolic-kernel PolyBLAMP, or the table's minBLAMP). Hard sync always uses the
  * minBLEP, whose causal kernel survives the arbitrary jump amplitudes sync
  * creates.
  *
@@ -471,7 +473,9 @@ inline int movingBlepRun(Out* out, int n, const F* f, const MovingBlepSetup& s, 
  * -- a causal minimum-phase band-limited step whose alias rejection (-143 dB
  * or better, measured) is some 80-120 dB better than a 2-point PolyBLEP
  * across the keyboard. The Triangle wave is generated via a leaky integrator driven by
- * the band-limited square, providing an analog-style curve. Under hard sync
+ * the band-limited square, providing an analog-style curve; with
+ * setTriangleShape(TriangleShape::Linear) it is straight segments instead,
+ * each corner corrected as a band-limited change of slope. Under hard sync
  * (setSyncRatio) the same kernel corrects the slave edges and the reset jumps.
  * A hard-synced Sine also changes slope at every reset (a kink); it is
  * rendered dcDelay() samples late and both its jump and its kink are
@@ -509,6 +513,13 @@ public:
     {
         MinBLEP,  ///< Minimum-phase band-limited step table (default; audio duty).
         PolyBLEP  ///< 2-point polynomial step (no overshoot; LFO duty).
+    };
+
+    /** @brief The Triangle's shape (see setTriangleShape()). */
+    enum class TriangleShape
+    {
+        Analog,  ///< The leaky integral of the band-limited square: an analog-style curve (default).
+        Linear   ///< Straight segments with band-limited corners.
     };
 
     /**
@@ -620,6 +631,52 @@ public:
 
     /** @brief Returns the discontinuity correction in use (see setAntiAliasing()). */
     [[nodiscard]] AntiAliasing getAntiAliasing() const noexcept { return antiAliasing_; }
+
+    /**
+     * @brief Selects the shape of the Triangle waveform.
+     *
+     * Analog (the default) is the leaky integral of the band-limited square:
+     * two exponential arcs a cycle, an analog-style curve that runs up to
+     * 12.5 % of full scale off a straight line, its harmonics within 0.1 dB
+     * of 1/n^2. Linear draws straight segments from -1 to 1 and back and
+     * band-limits each corner, where the slope changes by 8 times the
+     * increment a sample: under PolyBLEP with the 2-point polynomial of the
+     * ramp through the parabolic kernel 3/4 (1 - t^2) (a PolyBLAMP), on the
+     * table and under hard sync with the minimum-phase band-limited ramp,
+     * the segments read dcDelay() samples late as the synced sine reads its
+     * waveform (see MinBlepTable::addDelayedRampAt()); on the table from the
+     * phases of the samples before, so that a pitch that moves is read late
+     * as it was played (see lineLatePhase()). The linear triangle
+     * keeps no integrator: processBlock() writes its segments as ramps.
+     * Under PolyBLEP its worst inharmonic line lies 8 to 38 dB below the
+     * analog curve's from 110 Hz to 10.5 kHz at 44.1 and 48 kHz. Only the Triangle is
+     * affected; a held note on the table goes on to the sum of its harmonics
+     * in either shape.
+     *
+     * @param shape The shape; the default is Analog.
+     */
+    void setTriangleShape(TriangleShape shape) noexcept
+    {
+        const bool line = shape == TriangleShape::Linear;
+        if (line == lineShape_) return;
+        if (harmonic_) leaveHarmonic(phaseInc_);
+        lineShape_ = line;
+        stepPending_ = false;
+        refreshBlockPath();
+        if (waveform_ != Waveform::Triangle) return;
+        // The analog curve picks up on its steady cycle at the phase (its
+        // normalization is not kept while the segments play).
+        if (!line) seedTriangle();
+        // The pending corrections belong to the other shape.
+        if (!syncOn_) primeMinBlep();
+        markPrimed();
+    }
+
+    /** @brief Returns the Triangle's shape (see setTriangleShape()). */
+    [[nodiscard]] TriangleShape getTriangleShape() const noexcept
+    {
+        return lineShape_ ? TriangleShape::Linear : TriangleShape::Analog;
+    }
 
     /**
      * @brief Enables band-limited hard sync.
@@ -750,7 +807,7 @@ public:
         slavePhase_ = 0.0;
         clearStep();
         clearCorrections();
-        resetAge_ = { kNoReset, kNoReset };
+        resetAge(0) = resetAge(1) = kNoReset;
         if (!syncOn_) primeMinBlep();
         seedTriangle();
         markPrimed();
@@ -1919,6 +1976,11 @@ private:
             setFrequency(frequencies[0]);
             out[0] = getNextSample();
             processBlock(out + 1, n - 1, frequencies + 1);
+            return;
+        }
+        if (lineOn() && !harmonic_ && !(syncRatio_ > T(1.001)))
+        {
+            renderMovingLine(out, n, frequencies);
             return;
         }
         for (size_t i = 0; i < n; ++i)
@@ -3129,6 +3191,11 @@ private:
             processBlock(out + 1, n - 1);
             return;
         }
+        if (lineOn() && !syncOn_ && !harmonic_)
+        {
+            renderLine(out, n);
+            return;
+        }
         for (size_t i = 0; i < n; ++i)
             out[i] = getNextSample();
     }
@@ -3432,8 +3499,11 @@ private:
         // the blocks go the special way, which takes that sample first.
         const bool poly = antiAliasing_ == AntiAliasing::PolyBLEP && waveform_ != Waveform::Sine;
         if (!poly || syncOn_ || harmonic_) stepPending_ = false;
-        special_ = syncOn_ || harmonic_ || stepPending_;
-        stepWatch_ = poly && !special_;
+        const bool plain = !(syncOn_ || harmonic_ || stepPending_);
+        stepWatch_ = poly && plain;
+        // The linear triangle's samples and blocks have paths of their own,
+        // which the special way reaches (see nextSpecialSample()).
+        special_ = !plain || lineOn();
         if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
         else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
         // polyLimit_ and polySpan_: below them processBlock() writes a
@@ -4085,11 +4155,29 @@ private:
     void primeMinBlep() noexcept
     {
         clearCorrections();
+        if (lineOn() && !syncOn_) seedLinePast(phaseInc_);
         if (antiAliasing_ != AntiAliasing::MinBLEP || waveform_ == Waveform::Sine
             || !(phaseInc_ > 0.0))
             return;
 
         const Phase period = 1.0 / phaseInc_;
+        if (lineOn())
+        {
+            // The linear triangle's corners, with their ramp corrections:
+            // the slope rises by 8 increments a sample at the wrap and falls
+            // by as much at half the cycle.
+            const auto& table = MinBlepTable<T>::instance();
+            const auto primeCorner = [&](Phase cornerPhase, T slopeJump) noexcept {
+                Phase age = (phase_ - cornerPhase) * period;
+                if (age < 0.0) age += period;
+                for (; age < static_cast<Phase>(kCorrLen); age += period)
+                    table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age);
+            };
+            primeCorner(0.0, static_cast<T>(8.0 * phaseInc_));
+            primeCorner(0.5, static_cast<T>(-8.0 * phaseInc_));
+            corrEnd_ = corrHead_ + kCorrLen;
+            return;
+        }
         const auto primeEdge = [&](Phase edgePhase, T jump) noexcept {
             // Samples elapsed since the most recent edge at edgePhase, taken
             // relative to the sample about to be emitted.
@@ -4422,9 +4510,9 @@ private:
     [[nodiscard]] int steadyCount(bool primed) const noexcept
     {
         if (!harmonicFits()) return kNeverSteady;
-        // A primed store is the steady state already, but the triangle's
-        // integrator is only seeded near it.
-        if (primed && waveform_ != Waveform::Triangle) return 1;
+        // A primed store is the steady state already, but the analog
+        // triangle's integrator is only seeded near it.
+        if (primed && !(waveform_ == Waveform::Triangle && !lineShape_)) return 1;
         return static_cast<int>(kHarmonicSettle * phaseInc_ * (waveform_ == Waveform::Saw ? 1.0 : 2.0)) + 2;
     }
 
@@ -4542,7 +4630,18 @@ private:
                 const double cr = 1.0 - std::cos(turn), ci = std::sin(turn);
                 dr = hr * cr - hi * ci;
                 di = hr * ci + hi * cr;
-                if (waveform_ == Waveform::Triangle)
+                if (waveform_ == Waveform::Triangle && lineShape_)
+                {
+                    // The straight segments rise by 4 times the square's
+                    // integral over the cycle: (2 / (pi k)) e^(-j pi / 2).
+                    // Their corrections band-limit them with the same kernel
+                    // (see setTriangleShape()).
+                    const double g = 2.0 / (pi<double> * static_cast<double>(k));
+                    const double tr = g * di;
+                    di = -g * dr;
+                    dr = tr;
+                }
+                else if (waveform_ == Waveform::Triangle)
                 {
                     // Through the leaky integrator, inc / (1 - (1 - inc) e^(-j theta)),
                     // and its normalization.
@@ -4709,7 +4808,7 @@ private:
         harmonic_ = false;
         special_ = syncOn_;
         refreshBlockPath();
-        if (waveform_ == Waveform::Triangle && harm_)
+        if (waveform_ == Waveform::Triangle && !lineShape_ && harm_)
         {
             const T last = (harmPos_ > 0) ? harm_->buf[static_cast<size_t>(harmPos_ - 1)] : harmLast_;
             tri_.last = static_cast<double>(last) / static_cast<double>(triNorm_);
@@ -4818,12 +4917,19 @@ private:
         phase_ = phaseAt(n);
     }
 
-    /** @brief getNextSample() under hard sync or as a sum of harmonics. */
+    /** @brief getNextSample() under hard sync, as a sum of harmonics, for the
+     *         sample past a held step and for the linear triangle. */
     [[nodiscard]] T nextSpecialSample() noexcept
     {
         if (stepPending_) [[unlikely]] return nextStepSample();
-        return harmonic_ ? nextHarmonicSample() : nextSyncSample();
+        if (harmonic_) return nextHarmonicSample();
+        if (!syncOn_) return (antiAliasing_ == AntiAliasing::PolyBLEP) ? linePlainSample() : lineTableSample();
+        return nextSyncSample();
     }
+
+    /** @brief Whether the waveform as set is the linear triangle (see
+     *         setTriangleShape()). */
+    [[nodiscard]] bool lineOn() const noexcept { return lineShape_ && waveform_ == Waveform::Triangle; }
 
     /**
      * @brief After a change of the increment, whether the next sample lies
@@ -4888,6 +4994,7 @@ private:
             case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
             case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
             case Waveform::Triangle:
+                if (lineShape_) return static_cast<T>(lineValueStep(ph, inc, in));
                 return stepValue<Waveform::Triangle>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, tri_);
             case Waveform::Sine:   break;
         }
@@ -4939,6 +5046,316 @@ private:
         return raw;
     }
 
+    // ---- The linear triangle (see setTriangleShape()) ----------------------
+
+    /**
+     * @brief The linear triangle under PolyBLEP at the phase @p ph and the
+     *        increment @p inc, the residual of a sample past a corner from
+     *        @p in, the increment of the step into it (see polyBlepStep()):
+     *        with @p in equal to @p inc, the waveform of a held pitch.
+     *
+     * The segments, 4 ph - 1 rising and 3 - 4 ph falling, are exact on the
+     * phase grid. Each corner adds its PolyBLAMP residual (see lineAfter()
+     * and lineBefore()): the slope rises by 8 a cycle at the wrap and falls
+     * by as much at half the cycle. One formula for getNextSample() and for
+     * processBlock(), so that the two agree bit for bit.
+     */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase lineValueStep(Phase ph, Phase inc, Phase in) noexcept
+    {
+        Phase v = lineNaive(ph);
+        v += lineCornerStep(ph, inc, in);
+        Phase half = ph + 0.5;
+        if (half >= 1.0) half -= 1.0;
+        v -= lineCornerStep(half, inc, in);
+        return v;
+    }
+
+    /** @brief The PolyBLAMP residual of the corner at phase 0 for a sample of
+     *         phase @p ph: just after it from @p in, just before it from the
+     *         sample's own increment @p inc, whose step crosses it. */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase lineCornerStep(Phase ph, Phase inc, Phase in) noexcept
+    {
+        if (in >= 1e-10 && ph < in) [[unlikely]]
+            return lineAfter(ph / in, in);
+        // The numerator is exact on the grid and is the phase of the sample
+        // after the corner: the quotient is, bit for bit, the one that sample
+        // divides (as in blepAhead()).
+        if (inc >= 1e-10 && ph > 1.0 - inc) [[unlikely]]
+            return lineBefore((ph - (1.0 - inc)) / inc, inc);
+        return 0.0;
+    }
+
+    /**
+     * @brief The corner's residual for the sample just after it, @p d = ph /
+     *        inc in [0, 1) (the corner lies d samples back), the slope rising
+     *        by 8 @p inc a sample: 8 inc (1 - d)^3 (3 + d) / 16.
+     *
+     * The ramp through the parabolic kernel 3/4 (1 - t^2) of two samples'
+     * support less the ramp itself: f(t) = (1 - |t|)^3 (3 + |t|) / 16 a unit
+     * of slope change, t the time from the corner. Its alias lies 5 to 10 dB
+     * below that of the ramp through the triangular kernel (the integral of
+     * the 2-point PolyBLEP) from 110 Hz to 10.5 kHz at 48 kHz. Every product
+     * rounded on its own: the same bits wherever the formula is inlined.
+     */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase lineAfter(Phase d, Phase inc) noexcept
+    {
+        const Phase e = 1.0 - d;
+        Phase e2 = e * e;
+        DSPARK_OSC_ROUNDED(e2);
+        Phase e3 = e2 * e;
+        DSPARK_OSC_ROUNDED(e3);
+        Phase poly = e3 * (3.0 + d);
+        DSPARK_OSC_ROUNDED(poly);
+        Phase r = poly * (0.5 * inc);
+        DSPARK_OSC_ROUNDED(r);
+        return r;
+    }
+
+    /** @brief The corner's residual for the sample just before it, @p d the
+     *         quotient of the sample after it (the corner lies 1 - d samples
+     *         ahead): 8 inc d^3 (4 - d) / 16 (see lineAfter()). */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase lineBefore(Phase d, Phase inc) noexcept
+    {
+        Phase d2 = d * d;
+        DSPARK_OSC_ROUNDED(d2);
+        Phase d3 = d2 * d;
+        DSPARK_OSC_ROUNDED(d3);
+        Phase poly = d3 * (4.0 - d);
+        DSPARK_OSC_ROUNDED(poly);
+        Phase r = poly * (0.5 * inc);
+        DSPARK_OSC_ROUNDED(r);
+        return r;
+    }
+
+    /** @brief getNextSample() for the linear triangle under PolyBLEP. */
+    [[nodiscard]] DSPARK_OSC_INLINE T linePlainSample() noexcept
+    {
+        const Phase ph = phase_;
+        const Phase inc = phaseInc_;
+        Phase next = ph + inc;
+        if (next >= 1.0) [[unlikely]] next -= 1.0;
+        phase_ = next;
+        return static_cast<T>(lineValueStep(ph, inc, inc));
+    }
+
+    /// The whole samples of MinBlepTable::dcDelay() (3.10 samples), which
+    /// lineLatePhase() reads its phases that far back for.
+    static constexpr int kLineLateWhole = 3;
+
+    /**
+     * @brief The phase blepDelay_ samples before the sample of phase @p now,
+     *        where the linear triangle on the table is read: the corrections
+     *        of its corners settle against its segments that much late (see
+     *        MinBlepTable::addDelayedRampAt()). Then the history moves on by
+     *        that sample.
+     *
+     * From the phases the four samples before kept (past_): the one
+     * kLineLateWhole samples back, less the rest of the delay at the
+     * increment it was reached with. A pitch that moves is read late as it
+     * was played, a step of it as well: no late segment takes the
+     * increment of a later one.
+     */
+    [[nodiscard]] DSPARK_OSC_INLINE Phase lineLatePhase(Phase now) noexcept
+    {
+        const Phase back3 = past_[kLineLateWhole - 1];
+        Phase step = back3 - past_[kLineLateWhole];
+        if (step < 0.0) step += 1.0;
+        Phase rest = step * (blepDelay_ - static_cast<Phase>(kLineLateWhole));
+        DSPARK_OSC_ROUNDED(rest);
+        Phase late = back3 - rest;
+        if (late < 0.0) late += 1.0;
+        past_[3] = past_[2];
+        past_[2] = past_[1];
+        past_[1] = past_[0];
+        past_[0] = now;
+        return late;
+    }
+
+    /** @brief The history lineLatePhase() reads, for a pitch held at the
+     *         increment @p inc up to the phase now: the start of a stream. */
+    void seedLinePast(Phase inc) noexcept
+    {
+        for (std::size_t k = 0; k < past_.size(); ++k)
+        {
+            Phase ph = phase_ - static_cast<Phase>(k + 1) * inc;   // exact on the phase grid
+            ph -= std::floor(ph);
+            past_[k] = ph;
+        }
+    }
+
+    /** @brief The linear triangle's segments at the phase @p ph in [0, 1):
+     *         -1 at the wrap, 1 at half the cycle. */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase lineNaive(Phase ph) noexcept
+    {
+        return (ph < 0.5) ? 4.0 * ph - 1.0 : 3.0 - 4.0 * ph;
+    }
+
+    /**
+     * @brief getNextSample() for the linear triangle on the correction table:
+     *        its segments read late (lineLatePhase()) plus the pending correction;
+     *        a corner inside the interval queues its correction.
+     */
+    [[nodiscard]] DSPARK_OSC_INLINE T lineTableSample() noexcept
+    {
+        const T pending = takeCorrection();
+        const Phase old = phase_;
+        const Phase inc = phaseInc_;
+        const Phase next = old + inc;
+        phase_ = next;
+        const T out = static_cast<T>(lineNaive(lineLatePhase(old))) + pending;
+        if (next >= ((old < 0.5) ? 0.5 : 1.0)) [[unlikely]] lineCrossCorner(old);
+        return out;
+    }
+
+    /**
+     * @brief The corner inside the interval from @p old to the phase one
+     *        sample on (before its wrap): its minimum-phase ramp correction,
+     *        timed at the corner, from the next sample's slot. The increment
+     *        is at most half a cycle, so an interval holds one corner at most.
+     */
+    DSPARK_NOINLINE void lineCrossCorner(Phase old) noexcept
+    {
+        const auto& table = MinBlepTable<T>::instance();
+        const Phase next = phase_;
+        const Phase inc = phaseInc_;
+        const Phase perCycle = samplesPerCycle();
+        if (old < 0.5)
+        {
+            table.addDelayedRampAt(corrBase(), corrHead_, static_cast<T>(-8.0 * inc), (next - 0.5) * perCycle);
+        }
+        else
+        {
+            table.addDelayedRampAt(corrBase(), corrHead_, static_cast<T>(8.0 * inc), (next - 1.0) * perCycle);
+            phase_ = next - 1.0;
+        }
+        corrEnd_ = corrHead_ + kCorrLen;
+        if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
+    }
+
+    /** @brief processBlock() for the linear triangle (no hard sync, no sum
+     *         of harmonics): what @p n calls of getNextSample() return. */
+    DSPARK_NOINLINE void renderLine(T* out, size_t n) noexcept
+    {
+        if (antiAliasing_ == AntiAliasing::PolyBLEP)
+        {
+            renderLinePoly(out, n);
+            return;
+        }
+        for (size_t i = 0; i < n; ++i)
+        {
+            out[i] = lineTableSample();
+            // A held note goes on as the sum of its harmonics.
+            if (harmonic_) [[unlikely]]
+            {
+                renderHarmonic(out + i + 1, n - i - 1);
+                return;
+            }
+        }
+    }
+
+    /**
+     * @brief processBlock() for the linear triangle under PolyBLEP: the
+     *        samples clear of both corners' windows as ramps, exact on the
+     *        phase grid, and the others by lineValueStep().
+     *
+     * A sample has a residual only where its phase lies within an increment
+     * of a corner, 0 or 1/2 of the cycle, both on the grid: its units within
+     * the half cycle, r, then lie below du (just past it) or above half less
+     * du (just before it), as lineCornerStep() tests them. The samples
+     * between are the segment, v0 + j dv with every sum exact, as the ramp
+     * kernel writes them.
+     */
+    DSPARK_NOINLINE void renderLinePoly(T* out, size_t n) noexcept
+    {
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        constexpr std::uint64_t kHalf = kCycleUnits / 2;
+        const Phase inc = phaseInc_;
+        const std::uint64_t du = unitsOf(inc);
+        // The windows' reach in units (none where polyBlep() corrects none).
+        const std::uint64_t reach = (inc >= 1e-10) ? du : 0;
+        const Phase perUnit = (du != 0) ? 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du)) : 0.0;
+        std::uint64_t u = unitsOf(phase_);
+        size_t i = 0;
+        while (i < n)
+        {
+            const std::uint64_t r = u & (kHalf - 1);
+            if (r < reach || r > kHalf - reach)
+            {
+                out[i++] = static_cast<T>(lineValueStep(phaseOf(u), inc, inc));
+                u = (u + du) & kMask;
+                continue;
+            }
+            // The samples from this one on whose units stay at or below
+            // half less the reach: the least s with r + s du beyond it.
+            std::uint64_t m = n - i;
+            if (du != 0)
+            {
+                const std::uint64_t room = kHalf - reach - r;
+                auto s = static_cast<std::uint64_t>(static_cast<Phase>(static_cast<std::int64_t>(room)) * perUnit) + 1;
+                while (s > 1 && (s - 1) * du > room) --s;
+                while (s * du <= room) ++s;
+                m = std::min<std::uint64_t>(m, s);
+            }
+            const auto count = static_cast<int>(m);
+            const Phase ph = phaseOf(u);
+            const Phase v0 = (u < kHalf) ? 4.0 * ph - 1.0 : 3.0 - 4.0 * ph;
+            const Phase dv = (u < kHalf) ? 4.0 * inc : -4.0 * inc;
+            if (count >= 8)
+            {
+                detail::rampBlock(out + i, count, v0, dv);
+            }
+            else
+            {
+                for (int j = 0; j < count; ++j)
+                    out[i + static_cast<size_t>(j)] = static_cast<T>(v0 + static_cast<Phase>(j) * dv);
+            }
+            i += m;
+            u = (u + m * du) & kMask;
+        }
+        phase_ = phaseOf(u);
+    }
+
+    /**
+     * @brief processBlock() with frequencies for the linear triangle (no hard
+     *        sync, no sum of harmonics): what setFrequency() and
+     *        getNextSample() return sample by sample.
+     *
+     * Under PolyBLEP a sample past a corner takes its residual from the step
+     * into it, which setFrequency() holds for it (see watchStep()). Where it
+     * holds none, the sample lies more than both increments from every
+     * corner and lineValueStep() gives the same with either, so every sample
+     * takes it from the increment before its own.
+     */
+    DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept
+    {
+        if (antiAliasing_ == AntiAliasing::PolyBLEP)
+        {
+            Phase ph = phase_;
+            for (size_t i = 0; i < n; ++i)
+            {
+                const Phase in = phaseInc_;
+                takeFrequency<Waveform::Square>(frequencies[i]);   // the line keeps no normalization
+                const Phase inc = phaseInc_;
+                Phase next = ph + inc;
+                if (next >= 1.0) next -= 1.0;
+                out[i] = static_cast<T>(lineValueStep(ph, inc, in));
+                ph = next;
+            }
+            phase_ = ph;
+            return;
+        }
+        for (size_t i = 0; i < n; ++i)
+        {
+            takeFrequency<Waveform::Square>(frequencies[i]);
+            out[i] = lineTableSample();
+            if (harmonic_) [[unlikely]]
+            {
+                renderMovingSamples(out + i + 1, n - i - 1, frequencies + i + 1);
+                return;
+            }
+        }
+    }
+
     /**
      * @brief Back on the correction table for an oscillator copied while it
      *        summed its harmonics, whose copy of the sum's state could not be
@@ -4968,17 +5385,22 @@ private:
      */
     [[nodiscard]] T nextSyncSample() noexcept
     {
+        const bool line = lineOn();
         const bool squareLike =
-            waveform_ == Waveform::Square || waveform_ == Waveform::Triangle;
+            waveform_ == Waveform::Square || (waveform_ == Waveform::Triangle && !line);
+        // The sine and the linear triangle are read dcDelay() samples late
+        // (see delayedSinePhase()), and both their jumps and their kinks are
+        // corrected against that.
+        const bool late = waveform_ == Waveform::Sine || line;
 
         // --- emit: raw value plus the pending band-limiting correction ------
-        // The sine is evaluated dcDelay() samples late (see delayedSinePhase).
-        const T naive = (waveform_ == Waveform::Sine)
-            ? static_cast<T>(fastSin(delayedSinePhase() * twoPi<Phase>))
-            : rawSlaveValue(slavePhase_);
+        T naive;
+        if (waveform_ == Waveform::Sine) naive = static_cast<T>(fastSin(delayedSinePhase() * twoPi<Phase>));
+        else if (line) naive = static_cast<T>(lineNaive(delayedSinePhase()));
+        else naive = rawSlaveValue(slavePhase_);
         T raw = naive + takeCorrection();
-        resetAge_[0] += 1.0;
-        resetAge_[1] += 1.0;
+        resetAge(0) += 1.0;
+        resetAge(1) += 1.0;
 
         T out = raw;
         if (waveform_ == Waveform::Saw)
@@ -4990,7 +5412,7 @@ private:
         {
             out -= pulseDc_;   // the free-running pulse's DC (see setPulseWidth())
         }
-        else if (waveform_ == Waveform::Triangle)
+        else if (waveform_ == Waveform::Triangle && !line)
         {
             // Feed the integrator with the duty-compensated square: the synced
             // square has inherent DC (see updatePhaseInc) and the integrator's
@@ -5021,7 +5443,26 @@ private:
                 if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
                     scheduleMinBlep(jump, 1.0 - alphaEdge);
             };
-            if (squareLike)
+            if (line)
+            {
+                // The linear triangle's corners: its slope falls by 8
+                // increments a sample at half the cycle and rises by as much
+                // at the wrap (one of them at most: the increment is at most
+                // half a cycle).
+                const auto corner = [&](Phase at, T slopeJump) noexcept {
+                    const Phase alphaEdge = (at - slaveOld) / slaveInc_;
+                    if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
+                    {
+                        MinBlepTable<T>::instance().addDelayedRampAt(corrBase(), corrHead_, slopeJump, 1.0 - alphaEdge);
+                        corrEnd_ = corrHead_ + kCorrLen;
+                    }
+                };
+                if (slaveOld < 0.5 && slavePhase_ >= 0.5)
+                    corner(0.5, static_cast<T>(-8.0 * slaveInc_));
+                if (slavePhase_ >= 1.0)
+                    corner(1.0, static_cast<T>(8.0 * slaveInc_));
+            }
+            else if (squareLike)
             {
                 // Falling edge, wrap, and (narrow pulse) the next falling edge,
                 // in time order; the symmetric square crosses at most one.
@@ -5048,26 +5489,37 @@ private:
             // jump lands on the freshly seeded phase-0 value.
             Phase atJump = slaveOld + alphaSync * slaveInc_;
             atJump -= std::floor(atJump);
-            const T jump = rawSlaveValue(0.0) - rawSlaveValue(atJump);
-            if (waveform_ == Waveform::Sine)
+            if (late)
             {
-                // Jump and kink, against the delayed naive sine: the slope
-                // per sample goes from 2 pi inc cos(2 pi atJump) to 2 pi inc.
+                // Jump and kink, against the delayed naive waveform: the
+                // sine's slope per sample goes from 2 pi inc cos(2 pi atJump)
+                // to 2 pi inc; the linear triangle's to 4 inc from 4 inc
+                // (rising) or -4 inc (falling, from half the cycle on).
                 const auto& table = MinBlepTable<T>::instance();
                 const Phase age = 1.0 - alphaSync;
-                const auto slopeJump = static_cast<T>(
-                    twoPi<Phase> * slaveInc_ * (1.0 - std::cos(twoPi<Phase> * atJump)));
+                T jump, slopeJump;
+                if (line)
+                {
+                    jump = static_cast<T>(lineNaive(0.0) - lineNaive(atJump));
+                    slopeJump = static_cast<T>((atJump < 0.5) ? 0.0 : 8.0 * slaveInc_);
+                }
+                else
+                {
+                    jump = rawSlaveValue(0.0) - rawSlaveValue(atJump);
+                    slopeJump = static_cast<T>(twoPi<Phase> * slaveInc_ * (1.0 - std::cos(twoPi<Phase> * atJump)));
+                }
                 table.addDelayedStepAt(corrBase(), corrHead_, jump, age);
                 table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age);
                 corrEnd_ = corrHead_ + kCorrLen;
-                resetAge_[1] = resetAge_[0];
-                prePhase_[1] = prePhase_[0];
-                resetAge_[0] = age;
-                prePhase_[0] = atJump;
+                resetAge(1) = resetAge(0);
+                prePhase(1) = prePhase(0);
+                resetAge(0) = age;
+                prePhase(0) = atJump;
             }
-            else if (jump != T(0))
+            else
             {
-                scheduleMinBlep(jump, 1.0 - alphaSync);
+                const T jump = rawSlaveValue(0.0) - rawSlaveValue(atJump);
+                if (jump != T(0)) scheduleMinBlep(jump, 1.0 - alphaSync);
             }
 
             phase_ -= 1.0;
@@ -5220,14 +5672,15 @@ private:
         slavePhase_ = phase_ * r;
         slavePhase_ -= std::floor(slavePhase_);
         clearCorrections();
-        resetAge_ = { kNoReset, kNoReset };
+        resetAge(0) = resetAge(1) = kNoReset;
     }
 
     /**
-     * @brief Phase of the synced sine dcDelay() samples ago.
+     * @brief Phase of the synced slave dcDelay() samples ago, where the
+     *        synced sine and linear triangle are read.
      *
      * The minimum-phase ramp correction settles only against a waveform that
-     * is that much late, so the synced sine is read on the segment the
+     * is that much late, so the synced waveform is read on the segment the
      * delayed instant falls in: the current one, or one of the two before it
      * (resets are at least two samples apart: the master increment is at
      * most 0.5).
@@ -5236,11 +5689,19 @@ private:
     {
         const Phase d = blepDelay_;
         Phase ph;
-        if (resetAge_[0] >= d)      ph = slavePhase_ - slaveInc_ * d;
-        else if (resetAge_[1] >= d) ph = prePhase_[0] - slaveInc_ * (d - resetAge_[0]);
-        else                        ph = prePhase_[1] - slaveInc_ * (d - resetAge_[1]);
+        if (resetAge(0) >= d)      ph = slavePhase_ - slaveInc_ * d;
+        else if (resetAge(1) >= d) ph = prePhase(0) - slaveInc_ * (d - resetAge(0));
+        else                       ph = prePhase(1) - slaveInc_ * (d - resetAge(1));
         return ph - std::floor(ph);
     }
+
+    /** @brief Under hard sync, the samples since the slave's @p k-th last
+     *         reset (see past_). */
+    [[nodiscard]] Phase& resetAge(std::size_t k) noexcept { return past_[k]; }
+    [[nodiscard]] Phase resetAge(std::size_t k) const noexcept { return past_[k]; }
+    /** @brief Under hard sync, the slave's phase just before that reset. */
+    [[nodiscard]] Phase& prePhase(std::size_t k) noexcept { return past_[2 + k]; }
+    [[nodiscard]] Phase prePhase(std::size_t k) const noexcept { return past_[2 + k]; }
 
     /**
      * @brief Computes the PolyBLEP residual.
@@ -5353,8 +5814,9 @@ private:
         // otherwise run on every frequency change of every waveform: a voice
         // modulating its pitch per sample calls setFrequency() per sample.
         // setWaveform() and seedTriangle() refresh it when it is next needed,
-        // from the same pure function of the increment.
-        if (waveform_ == Waveform::Triangle)
+        // from the same pure function of the increment. The linear triangle
+        // reads neither it nor the integrator.
+        if (waveform_ == Waveform::Triangle && !lineShape_)
         {
             updateTriNorm();
             crossTriangleSingle(held, antiAliasing_);
@@ -5376,6 +5838,8 @@ private:
             refreshBlockPath();
             // The synced triangle steps its integrator one sample at a time.
             tri_.align(phaseInc_);
+            // The history the linear triangle reads late held the resets.
+            if (lineOn()) seedLinePast(phaseInc_);
         }
         else if (harmonic_ && phaseInc_ != held)
         {
@@ -5510,7 +5974,7 @@ private:
     bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
-    bool     special_    = false;    ///< syncOn_ or harmonic_: getNextSample() takes nextSpecialSample().
+    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
@@ -5550,6 +6014,7 @@ private:
     bool     harmonic_   = false;
     bool     harmOdd_    = false;    ///< The harmonics summed are the odd ones (see harmonicOdd()).
     bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
+    bool     lineShape_  = false;    ///< The Triangle is drawn as straight segments (see setTriangleShape()).
     int      harmCount_  = 0;        ///< Terms summed.
     int      harmPos_    = 0;        ///< Next sample of harm_->buf (kHarmonicGroup: none left).
     int      steadyCrossings_ = 0;   ///< Samples with a discontinuity since the pitch and width last changed.
@@ -5569,8 +6034,13 @@ private:
     Phase    slaveInc_   = 0.0;
     Phase    syncSquareDc_ = 0.0;      ///< Analytic duty-cycle DC of the synced square.
     static constexpr Phase kNoReset = 1e9;
-    std::array<Phase, 2> resetAge_{ kNoReset, kNoReset }; ///< Synced sine: samples since the last two resets.
-    std::array<Phase, 2> prePhase_{};  ///< Synced sine: slave phase just before those resets.
+    /// What a waveform read dcDelay() samples late keeps of its past.
+    /// Under hard sync, for the synced sine and linear triangle: the samples
+    /// since the slave's last two resets (resetAge()) and its phase just
+    /// before each (prePhase()). The free-running linear triangle on the
+    /// table: its phase at the last four samples, the newest first (see
+    /// lineLatePhase()).
+    std::array<Phase, 4> past_{ kNoReset, kNoReset, 0.0, 0.0 };
     /// Slots kept free beyond the store's last one: a correction is added
     /// in whole groups of 32 bytes counted from slot 0.
     static constexpr int kCorrMargin = MinBlepTable<T>::kStoreMargin;

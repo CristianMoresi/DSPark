@@ -11,8 +11,8 @@ All notable user-facing changes to DSPark are documented here.
   -1 to 1 and back, beside the analog-style curve that stays the default.
   Under PolyBLEP each corner is rounded by the ramp through the parabolic
   kernel 3/4 (1 - t^2) one sample wide on either side, two samples a
-  corner, which leaves its worst inharmonic line 8 to 38 dB below the
-  analog curve's from 110 Hz to 10.5 kHz at 44.1 and 48 kHz. Under MinBLEP
+  corner, the kernel the analog curve now takes too below about 4 kHz (see
+  Fixed). Under MinBLEP
   the corners take the delayed minBLAMP of the correction table, against
   the segments read late from the phases of the samples before (a pitch
   that moves is read late as it was played), hard sync corrects the jump
@@ -389,6 +389,25 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `Oscillator`, PolyBLEP triangle (the analog curve, the default shape): it
+  was the leaky integral of the PolyBLEP square, whose residuals, once
+  integrated, let 8 to 38 dB more alias through than the corners of a
+  straight triangle rounded by a ramp two samples wide. Each sample is now
+  the analog curve itself smoothed by a kernel two samples wide, at the
+  sample's own phase: below about 4 kHz the parabolic kernel 3/4 (1 - t^2),
+  above it that kernel mixed with the triangular one so that the mixture's
+  zero falls on the loudest alias (the lowest odd harmonic that folds back
+  to 20 kHz or below). From 55 Hz to 19.9 kHz at 44.1 and 48 kHz its worst
+  inharmonic line falls by 8 to 44 dB, 13 dB on average, wherever it lay
+  above -160 dB, and rises nowhere:
+  10560 Hz at 44.1 kHz -27.5 -> -66.0 dB, 3520 Hz at 48 kHz -45.5 ->
+  -62.6 dB, 13.7 kHz at 48 kHz -34 -> -78 dB, 110 Hz at 48 kHz -102 ->
+  -112 dB. The kernel lowers harmonics near a quarter of the rate by up to
+  2.2 dB, 0.4 dB more than before below about 4 kHz and less above; the
+  curve now lies at each sample's own phase, where it ran half a sample
+  ahead, in step with the square and the saw. A re-phase still continues
+  the free-running waveform (the seed is the curve through the kernel), and
+  every block form gives the per-sample samples bit for bit.
 - `Oscillator`, PolyBLEP saw, pulse and triangle under a pitch that moves
   (`setFrequency()` between samples, `processBlock()` with frequencies): the
   sample just past an edge took its residual from its own increment, while

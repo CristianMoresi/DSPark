@@ -3445,74 +3445,125 @@ DSPARK_TEST(MinBlepTable_corrections_add_up_to_their_total_when_asked)
     EXPECT_GT(asDesigned, 5e-8);
 }
 
+// The PolyBLEP triangle (TriangleShape::Analog) is its analog curve, the
+// leaky integral of the square of 1 and -1 (two exponential arcs a cycle),
+// smoothed by a kernel two samples wide and sampled at each sample's own
+// phase. The kernel is the parabolic one 3/4 (1 - t^2) mixed with the
+// triangular one 1 - |t| by the weight that puts the mixture's zero on the
+// lowest odd harmonic whose alias lands at or below 20 kHz, where the
+// parabolic kernel's response 3 (sin x - x cos x) / x^3 is negative, and
+// by none elsewhere. Every sample, from a reset, after a re-phase and
+// re-phased at every sample, is a quadrature of that smoothing written here
+// from the definition, to a few parts in 1e8 of full scale.
+DSPARK_TEST(Oscillator_polyblep_triangle_is_its_curve_through_the_kernel)
+{
+    using Osc = Oscillator<double>;
+    // Gauss-Legendre on [-1, 1], eight nodes (the positive four).
+    static constexpr double kNode[4] = { 0.18343464249564978, 0.525532409916329, 0.7966664774136267,
+                                         0.9602898564975362 };
+    static constexpr double kWeight[4] = { 0.36268378337836166, 0.3137066458778869, 0.22238103445337443,
+                                           0.10122853629037706 };
+    const auto weightOf = [](double inc, double fs) {
+        // A harmonic at f times the rate folds back to 20 kHz or below from
+        // f = low to 2 - low (the whole band under 40 kHz).
+        const double low = std::max(0.5, 1.0 - 20000.0 / fs);
+        for (int k = 1; k * inc <= 2.0 - low; k += 2)
+        {
+            const double f = k * inc;
+            if (f < low) continue;
+            const double x = 2.0 * pi<double> * f;
+            const double par = 3.0 * (std::sin(x) - x * std::cos(x)) / (x * x * x);
+            const double tri = std::sin(pi<double> * f) / (pi<double> * f);
+            return (par < 0.0) ? par / (par - tri * tri) : 0.0;
+        }
+        return 0.0;
+    };
+    const auto curveAt = [](double ph, double inc) {
+        const double decay = std::log1p(-inc) / inc;   // ln of the leak per unit of phase
+        const double q = std::exp(0.5 * decay);
+        const double peak = (1.0 - q) / (1.0 + q);
+        ph -= std::floor(ph);
+        const double v = (ph < 0.5) ? -peak - (1.0 + peak) * std::expm1(ph * decay)
+                                    : peak + (1.0 + peak) * std::expm1((ph - 0.5) * decay);
+        return v / peak;
+    };
+    // The integral over the kernel's two samples, cut at its centre and at
+    // the curve's corners.
+    const auto smoothedAt = [&](double ph, double inc, double b) {
+        std::array<double, 8> cuts {};
+        size_t n = 0;
+        cuts[n++] = -1.0;
+        cuts[n++] = 0.0;
+        cuts[n++] = 1.0;
+        for (double e = std::floor(2.0 * (ph - inc)) * 0.5; e <= ph + inc; e += 0.5)
+        {
+            const double t = (e - ph) / inc;
+            if (t > -1.0 && t < 1.0) cuts[n++] = t;
+        }
+        std::sort(cuts.begin(), cuts.begin() + static_cast<std::ptrdiff_t>(n));
+        double sum = 0.0;
+        for (size_t i = 0; i + 1 < n; ++i)
+        {
+            const double mid = 0.5 * (cuts[i] + cuts[i + 1]), half = 0.5 * (cuts[i + 1] - cuts[i]);
+            for (size_t j = 0; j < 4; ++j)
+                for (const double side : { -1.0, 1.0 })
+                {
+                    const double t = mid + side * half * kNode[j];
+                    const double kernel = (1.0 - b) * 0.75 * (1.0 - t * t) + b * (1.0 - std::abs(t));
+                    sum += half * kWeight[j] * kernel * curveAt(ph + t * inc, inc);
+                }
+        }
+        return sum;
+    };
+    double worst = 0.0;
+    int mixed = 0;
+    for (const double fs : { 44100.0, 48000.0 })
+        for (const double hz : { 1.0, 55.0, 440.0, 1760.0, 7040.0, 9000.0, 13000.0 })
+        {
+            const double inc = hz / fs, b = weightOf(inc, fs);
+            if (b > 0.1) ++mixed;
+            const auto setUp = [&](Osc& osc) {
+                osc.setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                osc.prepare(fs);
+                osc.setWaveform(Osc::Waveform::Triangle);
+                osc.setFrequency(hz);
+                osc.reset();
+            };
+            double off = 0.0;
+            for (const double start : { -1.0, 0.3, 0.4999 })
+            {
+                Osc osc;
+                setUp(osc);
+                if (start >= 0.0) osc.setPhase(start);
+                for (int i = 0; i < 3000; ++i)
+                {
+                    const double ph = osc.getPhase();
+                    off = std::max(off, std::abs(osc.getNextSample() - smoothedAt(ph, inc, b)));
+                }
+            }
+            Osc osc;
+            setUp(osc);
+            for (int i = 0; i < 500; ++i)
+            {
+                double ph = 0.1 + 0.6180339887498949 * i;
+                ph -= std::floor(ph);
+                osc.setPhase(ph);
+                off = std::max(off, std::abs(osc.getNextSample() - smoothedAt(ph, inc, b)));
+            }
+            std::cout << "  PolyBLEP triangle " << hz << " Hz at " << fs << " (weight " << b << "): " << off
+                      << " off its curve through the kernel\n";
+            worst = std::max(worst, off);
+        }
+    EXPECT_LT(worst, 3e-7);
+    EXPECT_GT(mixed, 2);
+}
+
 // A waveform that integrates its discontinuities turns what their corrections'
 // totals are off by into a component at the rate the sub-sample positions
 // cycle at, a few Hz to a few hundred below the fundamental: the triangle's
 // worst inharmonic component at pitches whose periods are a few hundredths
 // of a sample off a whole number, and at others. With the rows at their
 // totals it is 11 to 24 dB lower.
-// The triangle's integrator takes each sample from the one two samples back
-// (Oscillator::TriangleState), so that a sample does not wait for the one
-// before it: the same recursion, y[n] = (1 - inc) y[n-1] + inc x[n]. With
-// PolyBLEP the drive is the square of half width, which the Square waveform
-// returns as it is: every triangle sample must be the previous one decayed
-// plus the square's sample, at every pitch and after a re-phase, to the
-// rounding of the double precision it runs in. (The normalisation, one
-// factor for a steady pitch, is taken from the samples themselves.)
-DSPARK_TEST(Oscillator_triangle_is_the_leaky_integral_of_its_square)
-{
-    using Osc = Oscillator<double>;
-    double worst = 0.0;
-    for (const double hz : { 1.0, 55.0, 440.0, 1760.0, 7040.0 })
-        for (const bool rephase : { false, true })
-        {
-            Osc tri, square;
-            for (Osc* osc : { &tri, &square })
-            {
-                osc->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
-                osc->prepare(48000.0);
-                osc->setFrequency(hz);
-                osc->reset();
-            }
-            tri.setWaveform(Osc::Waveform::Triangle);
-            square.setWaveform(Osc::Waveform::Square);
-            if (rephase)
-            {
-                tri.setPhase(0.3);
-                square.setPhase(0.3);
-            }
-            constexpr int kN = 6000;
-            std::vector<double> y(kN), x(kN), inc(kN);
-            for (int i = 0; i < kN; ++i)
-            {
-                const double before = tri.getPhase();
-                y[static_cast<size_t>(i)] = tri.getNextSample();
-                x[static_cast<size_t>(i)] = square.getNextSample();
-                double step = tri.getPhase() - before;
-                if (step < 0.0) step += 1.0;
-                inc[static_cast<size_t>(i)] = step;
-            }
-            // y[n] - (1 - inc) y[n-1] = norm inc x[n]: the norm, and how far
-            // each sample is off the recursion.
-            double num = 0.0, den = 0.0, peak = 0.0;
-            for (size_t i = 1; i < kN; ++i)
-            {
-                const double drive = inc[i] * x[i];
-                num += (y[i] - (1.0 - inc[i]) * y[i - 1]) * drive;
-                den += drive * drive;
-                peak = std::max(peak, std::abs(y[i]));
-            }
-            const double norm = num / den;
-            for (size_t i = 1; i < kN; ++i)
-            {
-                const double off = y[i] - (1.0 - inc[i]) * y[i - 1] - norm * inc[i] * x[i];
-                worst = std::max(worst, std::abs(off) / peak);
-            }
-        }
-    std::cout << "  the triangle off its one-sample recursion: " << worst << "\n";
-    EXPECT_LT(worst, 1e-13);
-}
-
 DSPARK_TEST(Oscillator_triangle_has_no_component_at_the_rate_of_its_edge_positions)
 {
     using Osc = Oscillator<double>;
@@ -3537,8 +3588,10 @@ DSPARK_TEST(Oscillator_triangle_has_no_component_at_the_rate_of_its_edge_positio
 // segments from -1 to 1 and back, each corner rounded by the ramp through
 // the parabolic kernel 3/4 (1 - t^2) one sample wide on either side, whose
 // residual at u samples from the corner is 8 inc (1 - u)^3 (3 + u) / 16 on
-// both sides. Its alias lies under the analog curve's at every pitch; under
-// MinBLEP and under hard sync it keeps the floors of the other waveforms.
+// both sides. The analog curve, smoothed by the same kernel below about
+// 4 kHz and by its mixture with the triangular one above, lets no more alias
+// through at any pitch and far less at 14 kHz; under MinBLEP and under hard
+// sync the line keeps the floors of the other waveforms.
 DSPARK_TEST(Oscillator_linear_triangle_has_straight_segments_and_rounded_corners)
 {
     using Osc = Oscillator<double>;
@@ -3589,17 +3642,19 @@ DSPARK_TEST(Oscillator_linear_triangle_has_straight_segments_and_rounded_corners
         osc.reset();
         return inharmonicFloorDb([&] { return osc.getNextSample(); }, f0, fs);
     };
-    double least = 400.0;
+    double above = -400.0, high = 400.0;
     for (const double fs : { 44100.0, 48000.0 })
-        for (const double hz : { 110.0, 440.0, 1760.0, 3520.0, 7040.0, 10560.0 })
+        for (const double hz : { 110.0, 440.0, 1760.0, 3520.0, 7040.0, 10560.0, 14000.0 })
         {
             const double analog = floorOf(TS::Analog, AA::PolyBLEP, hz, fs, 0.0);
             const double line = floorOf(TS::Linear, AA::PolyBLEP, hz, fs, 0.0);
             std::cout << "  PolyBLEP triangle " << hz << " Hz at " << fs << ": analog " << analog << " dB, linear "
                       << line << " dB\n";
-            least = std::min(least, analog - line);
+            above = std::max(above, analog - line);
+            if (hz == 14000.0) high = std::min(high, line - analog);
         }
-    EXPECT_GT(least, 8.0);
+    EXPECT_LT(above, 0.2);
+    EXPECT_GT(high, 15.0);
     double table = -400.0, synced = -400.0;
     for (const double fs : { 44100.0, 48000.0 })
         for (const double hz : { 110.0, 440.0, 1000.0, 2500.0, 5000.0, 9000.0, 14000.0 })

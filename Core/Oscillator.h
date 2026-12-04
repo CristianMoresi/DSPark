@@ -4922,13 +4922,14 @@ private:
     [[nodiscard]] T nextSpecialSample() noexcept
     {
         if (stepPending_) [[unlikely]] return nextStepSample();
-        if (harmonic_) return nextHarmonicSample();
-        return syncOn_ ? nextSyncSample() : nextLineSample();
+        // The linear triangle without hard sync goes through nextSyncSample()
+        // too: getNextSample(), which takes this function in, then keeps the
+        // calls it had in its loop.
+        return harmonic_ ? nextHarmonicSample() : nextSyncSample();
     }
 
     /** @brief getNextSample() for the linear triangle without hard sync, out
-     *         of line: the special way of the other waveforms (the sum of
-     *         harmonics one sample at a time) keeps the size it had. */
+     *         of line (see nextSpecialSample()). */
     DSPARK_NOINLINE T nextLineSample() noexcept
     {
         return (antiAliasing_ == AntiAliasing::PolyBLEP) ? linePlainSample() : lineTableSample();
@@ -4968,9 +4969,16 @@ private:
      */
     DSPARK_NOINLINE void holdStep(Phase held) noexcept
     {
+        // Only while stepWatch_ stands (a PolyBLEP waveform played by
+        // itself), so with the step pending refreshBlockPath() would come to
+        // this and leave the rest as it is; nextStepSample() refreshes all
+        // of it. A pitch moved every sample reaches here at every edge.
         stepInc_ = held;
         stepPending_ = true;
-        refreshBlockPath();
+        stepWatch_ = false;
+        special_ = true;
+        blockPath_ = kPathOther;
+        samplePath_ = kSampleSpecial;
     }
 
     /// A step held by holdStep() given up (a new stream: reset(), setPhase(),
@@ -5498,7 +5506,7 @@ private:
                 for (int j = 0; j < count; ++j)
                     out[i + static_cast<size_t>(j)] = static_cast<T>(v0 + static_cast<Phase>(j) * dv);
             }
-            i += m;
+            i += static_cast<size_t>(m);
             u = (u + m * du) & kMask;
         }
         phase_ = phaseOf(u);
@@ -5589,6 +5597,30 @@ private:
     }
 
     /**
+     * @brief The synced linear triangle's corners inside the slave's step
+     *        from @p slaveOld that come before the master's reset (at
+     *        @p alphaSync of the step; 2 for none): its slope falls by 8
+     *        increments a sample at half the cycle and rises by as much at
+     *        the wrap (one of them at most: the increment is at most half a
+     *        cycle). Out of line, so that nextSyncSample() keeps its size for
+     *        the other waveforms.
+     */
+    DSPARK_NOINLINE void lineSyncCorners(Phase slaveOld, Phase alphaSync) noexcept
+    {
+        const auto& table = MinBlepTable<T>::instance();
+        const auto corner = [&](Phase at, T slopeJump) noexcept {
+            const Phase alphaEdge = (at - slaveOld) / slaveInc_;
+            if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
+            {
+                table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, 1.0 - alphaEdge);
+                corrEnd_ = corrHead_ + kCorrLen;
+            }
+        };
+        if (slaveOld < 0.5 && slavePhase_ >= 0.5) corner(0.5, static_cast<T>(-8.0 * slaveInc_));
+        if (slavePhase_ >= 1.0) corner(1.0, static_cast<T>(8.0 * slaveInc_));
+    }
+
+    /**
      * @brief One sample of the hard-synced slave with table-minBLEP correction.
      *
      * The minBLEP kernel is causal (minimum phase): every correction lands at
@@ -5602,6 +5634,9 @@ private:
      */
     [[nodiscard]] T nextSyncSample() noexcept
     {
+        // The special way without sync: the linear triangle (see
+        // nextSpecialSample()).
+        if (!syncOn_) [[unlikely]] return nextLineSample();
         const bool line = lineOn();
         const bool squareLike =
             waveform_ == Waveform::Square || (waveform_ == Waveform::Triangle && !line);
@@ -5660,24 +5695,9 @@ private:
                 if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
                     scheduleMinBlep(jump, 1.0 - alphaEdge);
             };
-            if (line)
+            if (line) [[unlikely]]
             {
-                // The linear triangle's corners: its slope falls by 8
-                // increments a sample at half the cycle and rises by as much
-                // at the wrap (one of them at most: the increment is at most
-                // half a cycle).
-                const auto corner = [&](Phase at, T slopeJump) noexcept {
-                    const Phase alphaEdge = (at - slaveOld) / slaveInc_;
-                    if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
-                    {
-                        MinBlepTable<T>::instance().addDelayedRampAt(corrBase(), corrHead_, slopeJump, 1.0 - alphaEdge);
-                        corrEnd_ = corrHead_ + kCorrLen;
-                    }
-                };
-                if (slaveOld < 0.5 && slavePhase_ >= 0.5)
-                    corner(0.5, static_cast<T>(-8.0 * slaveInc_));
-                if (slavePhase_ >= 1.0)
-                    corner(1.0, static_cast<T>(8.0 * slaveInc_));
+                lineSyncCorners(slaveOld, alphaSync);
             }
             else if (squareLike)
             {

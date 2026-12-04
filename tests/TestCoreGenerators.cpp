@@ -3618,7 +3618,14 @@ DSPARK_TEST(Oscillator_linear_triangle_has_straight_segments_and_rounded_corners
 // step of the pitch, a vibrato and a step every sample give the samples
 // rebuilt here from the phases the oscillator went through and the table
 // alone. (Read late at the increment of the moment, a step from 110 to
-// 330 Hz put 0.057 on the next three samples.)
+// 330 Hz put 0.057 on the next three samples.) The table adds a kernel in
+// groups of slots counted from the store's slot 0, bit for bit alike only
+// at the same place in a group (see
+// MinBlepTable_addStepAt_adds_the_residual_at_every_slot), and the
+// oscillator's store counts its slots from where it last emptied: each
+// rebuilt sample may differ from the oscillator's by how far the kernels of
+// the corrections on it differ between the places in a group, worked out
+// here for every corner, and by nothing more.
 DSPARK_TEST(Oscillator_linear_triangle_on_the_table_is_read_late_as_it_was_played)
 {
     using Osc = Oscillator<double>;
@@ -3653,7 +3660,29 @@ DSPARK_TEST(Oscillator_linear_triangle_on_the_table_is_read_late_as_it_was_playe
         return (d < 0.0) ? d + 1.0 : d;
     };
     std::vector<double> store(static_cast<size_t>(kN + 2 * Tab::kTaps + 4 * Tab::kStoreMargin), 0.0);
-    double off = 0.0;
+    std::vector<double> slack(store.size(), 0.0);
+    constexpr int kGroup = detail::kBlepGroup<double>;
+    std::vector<double> scratch(static_cast<size_t>(Tab::kTaps + 4 * Tab::kStoreMargin + kGroup));
+    std::array<double, Tab::kTaps> lo {}, hi {};
+    const auto corner = [&](int at, double jump, double frac) {
+        tab.addDelayedRampAt(store.data(), at, jump, frac);
+        lo.fill(1.0e300);
+        hi.fill(-1.0e300);
+        for (int place = 0; place < kGroup; ++place)
+        {
+            std::fill(scratch.begin(), scratch.end(), 0.0);
+            tab.addDelayedRampAt(scratch.data(), place, jump, frac);
+            for (int j = 0; j < Tab::kTaps; ++j)
+            {
+                const double v = scratch[static_cast<size_t>(place + j)];
+                lo[static_cast<size_t>(j)] = std::min(lo[static_cast<size_t>(j)], v);
+                hi[static_cast<size_t>(j)] = std::max(hi[static_cast<size_t>(j)], v);
+            }
+        }
+        for (int j = 0; j < Tab::kTaps; ++j)
+            slack[static_cast<size_t>(at + j)] += hi[static_cast<size_t>(j)] - lo[static_cast<size_t>(j)];
+    };
+    double off = 0.0, allowed = 0.0, beyond = 0.0;
     for (int i = 0; i < kN; ++i)
     {
         const double now = ph[static_cast<size_t>(i)], inc = stepOf(i);
@@ -3666,14 +3695,25 @@ DSPARK_TEST(Oscillator_linear_triangle_on_the_table_is_read_late_as_it_was_playe
             // The corrections of the corners before the record started have
             // run out by then.
             if (i >= 2 * Tab::kTaps)
-                off = std::max(off, std::abs(y[static_cast<size_t>(i)] - (naive + store[static_cast<size_t>(i)])));
+            {
+                const double d = std::abs(y[static_cast<size_t>(i)] - (naive + store[static_cast<size_t>(i)]));
+                off = std::max(off, d);
+                allowed = std::max(allowed, slack[static_cast<size_t>(i)]);
+                beyond = std::max(beyond, d - slack[static_cast<size_t>(i)]);
+            }
         }
-        const double next = now + inc;
-        if (now < 0.5 && next >= 0.5) tab.addDelayedRampAt(store.data(), i + 1, -8.0 * inc, (next - 0.5) / inc);
-        if (now >= 0.5 && next >= 1.0) tab.addDelayedRampAt(store.data(), i + 1, 8.0 * inc, (next - 1.0) / inc);
+        // The corner's place in the interval as the oscillator works it out:
+        // times the reciprocal of the increment.
+        const double next = now + inc, perCycle = 1.0 / inc;
+        if (now < 0.5 && next >= 0.5) corner(i + 1, -8.0 * inc, (next - 0.5) * perCycle);
+        if (now >= 0.5 && next >= 1.0) corner(i + 1, 8.0 * inc, (next - 1.0) * perCycle);
     }
-    std::cout << "  linear triangle on the table, off its rebuilt samples: " << off << "\n";
-    EXPECT_LT(off, 1e-12);
+    std::cout << "  linear triangle on the table, off its rebuilt samples: " << off << " (the kernels' places in a group "
+              << allowed << "), beyond them " << beyond << "\n";
+    // Rounding of the sums alone beyond the places in a group, and those
+    // places a few parts in 10^11 of the corrections.
+    EXPECT_LT(beyond, 1e-14);
+    EXPECT_LT(allowed, 1e-10);
 }
 
 // MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted

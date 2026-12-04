@@ -19,8 +19,13 @@ All notable user-facing changes to DSPark are documented here.
   and the change of slope at every reset, and a held
   pitch becomes the sum of its harmonics, as for the other waveforms. The
   block forms give the same samples, bit for bit, as the per-sample form,
-  with a moving pitch too. In the synthesizer the choice covers the three
-  oscillators and the sub-oscillator.
+  with a moving pitch too. Under PolyBLEP at 48 kHz, ns per sample on x64
+  (EPYC 7763), linear against analog: held in blocks of 512 (of 16) 110 Hz
+  0.22 (1.29) against 0.82 (1.10), 14080 Hz 3.15 (3.73) against 2.48
+  (2.85); a pitch that moves every sample, blocks of 512, 2.11 to 3.85
+  against 3.06 to 6.21; one sample at a time 6.0 to 7.1 against 4.0 to 4.7
+  held. In the synthesizer the choice covers the three oscillators and the
+  sub-oscillator.
 - `Oscillator::processBlock(T* buffer, size_t numSamples, const T* frequencies)`:
   a block whose pitch moves, one frequency for each sample, with the same
   samples, bit for bit, as `setFrequency()` and `getNextSample()` one by one,

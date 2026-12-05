@@ -71,10 +71,12 @@ All notable user-facing changes to DSPark are documented here.
     and the gain the limiter applies.
   - A change of preset fades the sound out over 5 ms with its own values and
     starts the synthesizer afresh with the new ones: the new notes no longer
-    start at the last preset's volume on its way to their own (up to 27 dB
-    over for some 40 ms), nor the old notes go on with the new values. The
-    slot's first sound takes its values whole (its first 50 ms came 1.7 dB
-    over the rest). The two FM presets play at 2x oversampling (at 1x their
+    start at the last preset's volume on its way to their own, nor the old
+    notes go on with the new values (from the loudest preset, 42 changes of
+    61 went over the louder of the two presets, most of them held at -1 dBFS
+    by the limiter). The slot's first sound takes its values whole (its first
+    50 ms peaked at -4.3 dBFS, where the same start with the values in place
+    peaks at -7.8). The two FM presets play at 2x oversampling (at 1x their
     highest sidebands fold back, 42 and 55 dB down), and the bottom octave's
     sub is a sine (a square at 8 Hz is a train of clicks).
   - `DSParkLab/CheckSynthesizerPresets.cpp` renders every preset and fails
@@ -516,8 +518,8 @@ All notable user-facing changes to DSPark are documented here.
   set since: a volume set just before a reset came in from the old one, so
   the notes after it started at the old level on their way to the new (a
   host that sets every parameter after `prepare()` heard its first chord
-  1.7 dB over in its first 50 ms, and a change of patch from -6 to -30 dB
-  started the new one's first note 24 dB over). `reset()` now reads the
+  3.5 dB over in its first 50 ms, and after a change from -6 to -30 dB the
+  first note came at least 19 dB over its level). `reset()` now reads the
   parameters first; a reset with nothing changed is as before.
 - `WavetableBank::readBlock()`: the last samples of a block, fewer than a
   group of its kernels, went to `read()`, whose multiply-adds a build may

@@ -97,8 +97,9 @@ struct SynthesizerPlayer
     // values, and the synthesizer starts afresh with the new ones, every
     // voice and every smoothed value (the master volume among them) at the
     // preset's own. Before, the new notes started at the last preset's
-    // volume on its way to the new one, up to 27 dB over their level for
-    // some 40 ms, and the old notes went on with the new values.
+    // volume on its way to the new one and the old notes went on with the
+    // new values: from the loudest preset, 42 changes of 61 went over the
+    // louder of the two presets, most of them up to the limiter's ceiling.
     std::atomic<bool>     fadeWanted { false };     // fade out and hold silence
     std::atomic<bool>     restartWanted { false };  // start afresh with the values now set
     std::atomic<bool>     silent { false };         // the fade is done (audio thread to interface)
@@ -161,8 +162,9 @@ struct SynthesizerPlayer
         restart();
         // The values the interface sets after this (the defaults, a preset)
         // are taken whole by the first block, not reached by smoothing from
-        // the ones before: the first 50 ms at the default Volume came 1.7 dB
-        // over the rest, the synthesizer's own volume moving to the slot's.
+        // the ones before: the first 50 ms at the default Volume peaked
+        // 3.5 dB over the same start with the values in place, the
+        // synthesizer's own volume moving to the slot's.
         restartWanted.store(true, std::memory_order_release);
     }
 

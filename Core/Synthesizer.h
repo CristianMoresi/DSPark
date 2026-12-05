@@ -1506,7 +1506,7 @@ public:
     {
         // The parameters are read at a block's start: one set since the last
         // block would otherwise reach this reset late (a volume set before a
-        // reset came in from the old one, 1.7 dB over in the first 50 ms of
+        // reset came in from the old one, 3.5 dB over in the first 50 ms of
         // a chord whose volume had moved from -6 to -13.5 dB).
         if (prepared_) snapshotParameters(false);
         for (auto& v : voices_) v.active = false;

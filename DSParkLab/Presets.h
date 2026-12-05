@@ -140,7 +140,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Op 1 Sustain", 0.3f }, { "Op 3 Decay", 2500 }, { "Op 3 Sustain", 0.2f }, { "Filter Type", 0 }, { "Pattern", 1 },
           { "Root Note", 48 } });
     s.addPreset("Keys: FM bell", "Four operators as two pairs, the modulators at ratios 3.5 and 7, which no harmonic series has: the partials of a bell. Each note rings three seconds. At 2x Oversampling: at 1x the highest sidebands fold back under the bell, 55 dB down.",
-        { { "Volume", -4 }, { "Engine", 1 }, { "Oversampling", 1 }, { "FM Algorithm", 4 }, { "Op 1 Decay", 3000 }, { "Op 1 Sustain", 0 }, { "Op 1 Release", 2500 },
+        { { "Volume", -4.3f }, { "Engine", 1 }, { "Oversampling", 1 }, { "FM Algorithm", 4 }, { "Op 1 Decay", 3000 }, { "Op 1 Sustain", 0 }, { "Op 1 Release", 2500 },
           { "Op 2 Ratio", 3.5f }, { "Op 2 Level", 0.3f }, { "Op 2 Decay", 1800 }, { "Op 2 Sustain", 0 }, { "Op 3 Level", 0.5f },
           { "Op 3 Detune", 6 }, { "Op 3 Decay", 2500 }, { "Op 3 Sustain", 0 }, { "Op 3 Release", 2000 }, { "Op 4 Ratio", 7 },
           { "Op 4 Level", 0.25f }, { "Op 4 Decay", 500 }, { "Op 4 Sustain", 0 }, { "Env 1 Release", 3000 }, { "Filter Type", 0 },
@@ -196,7 +196,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", -6.2f }, { "Root Note", 84 }, { "Chord", 3 }, { "Pattern", 1 }, { "Tempo", 90 }, { "Filter Type", 0 },
           { "Osc 2 Level", 1 }, { "Osc 2 Wave", 3 }, { "Osc 2 Pulse Width", 0.2f }, { "Note Length", 0.8f } });
     s.addPreset("Stress: bottom octave", "32.7 Hz with a sine two octaves under it, at 8 Hz, below hearing (a square there would be a train of clicks). Notes must start and end clean and the level must hold steady.",
-        { { "Volume", -10.9f }, { "Root Note", 24 }, { "Pattern", 2 }, { "Tempo", 80 }, { "Note Length", 0.6f }, { "Sub Level", 1 },
+        { { "Volume", -8.8f }, { "Root Note", 24 }, { "Pattern", 2 }, { "Tempo", 80 }, { "Note Length", 0.6f }, { "Sub Level", 1 },
           { "Sub Octave", 1 }, { "Sub Wave", 2 }, { "Cutoff", 400 }, { "Voice Mode", 1 } });
     s.addPreset("Stress: FM at full depth", "Six operators at full level and full feedback, high on the keyboard: a harsh, noisy tone by design. Switch Oversampling from 1x to 4x: what goes away is the aliasing.",
         { { "Volume", -4.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 1 }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },

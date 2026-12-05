@@ -1378,8 +1378,9 @@ DSPARK_TEST(Synth_zero_sample_block_keeps_its_events)
 
 // reset() read the parameters of the last block: a volume set just before it
 // came in from the old one, so a note after it started at -6 dB on its way to
-// -30 dB (up to 24 dB over in its first milliseconds). After a reset the
-// synthesizer must play as one prepared with those parameters.
+// -30 dB (its first block 0.43 away from the right one, whose peak is 0.043).
+// After a reset the synthesizer must play as one prepared with those
+// parameters.
 DSPARK_TEST(Synth_reset_takes_the_parameters_set_now)
 {
     const auto firstBlock = [](Synth& s) {

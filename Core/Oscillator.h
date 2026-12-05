@@ -107,7 +107,9 @@
 // the minBLEP path are forced into their callers (DSPARK_OSC_GNU_INLINE).
 // setFrequency() is forced into its caller on every compiler for the same
 // reason: a pitch that moves every sample runs it every sample, and a few
-// statements more in it left a call there (GCC at -O2, MSVC).
+// statements more in it left a call there (GCC at -O2, MSVC). On MSVC only
+// what every waveform runs goes in line: the triangle's part is a function
+// there (see Oscillator::moveTriangle()).
 #if defined(_MSC_VER) && !defined(__clang__)
   #define DSPARK_OSC_OUTLINE DSPARK_NOINLINE
   #define DSPARK_OSC_MSVC_INLINE __forceinline
@@ -189,14 +191,6 @@
   #define DSPARK_OSC_TRIANGLE_APART 1
 #else
   #define DSPARK_OSC_TRIANGLE_APART 0
-#endif
-// processBlock()'s samples next to a discontinuity are a function on MSVC
-// (Oscillator::nextPlainEdge()), and there the triangle's is one of its own
-// behind it: in line, its frame was every waveform's.
-#if defined(_MSC_VER) && !defined(__clang__)
-  #define DSPARK_OSC_EDGE_APART 1
-#else
-  #define DSPARK_OSC_EDGE_APART 0
 #endif
 // Where the PolyBLEP block by the per-sample formula on the phase in units
 // goes (see polyLoopUnits()): in line in renderPolyOf(), except on MSVC,
@@ -2052,23 +2046,10 @@ private:
             case Waveform::Sine:     return plainSample<Waveform::Sine>();
             case Waveform::Saw:      return plainSample<Waveform::Saw>();
             case Waveform::Square:   return plainSample<Waveform::Square>();
-#if DSPARK_OSC_EDGE_APART
-            case Waveform::Triangle: return triangleEdge();
-#else
             case Waveform::Triangle: return plainSample<Waveform::Triangle>();
-#endif
         }
         return T(0);
     }
-
-#if DSPARK_OSC_EDGE_APART
-    /** @brief nextPlainEdge() for the triangle, in a function of its own
-     *         (see DSPARK_OSC_EDGE_APART). */
-    [[nodiscard]] DSPARK_NOINLINE T triangleEdge() noexcept
-    {
-        return plainSample<Waveform::Triangle>();
-    }
-#endif
 
     /**
      * @brief How many of the next samples (at most @p cap) advance without
@@ -5375,14 +5356,23 @@ private:
         {
             case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_);
             case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
-            case Waveform::Triangle:
-                if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
-                // Placed by the step into it, with the decay and the kernel
-                // of its own increment (see triangleValue()).
-                return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
+            case Waveform::Triangle: return triangleStep(ph, inc, in);
             case Waveform::Sine:   break;
         }
         return plainValue<Waveform::Sine>(ph, inc, pulseWidth_, pulseDc_);
+    }
+
+    /** @brief nextStepSample() for the Triangle at the phase @p ph and the
+     *         increment @p inc, past an edge the step of @p in crossed. In
+     *         line on GCC and Clang; a function of its own on MSVC, where
+     *         the curve in line gave nextStepSample() a larger frame for
+     *         every waveform. */
+    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T triangleStep(Phase ph, Phase inc, Phase in) noexcept
+    {
+        if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
+        // Placed by the step into it, with the decay and the kernel of its
+        // own increment (see triangleValue()).
+        return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
     }
 
     /**
@@ -6410,13 +6400,23 @@ private:
         // normalization. This function is inside setFrequency(), and that
         // inside its caller: what a change of pitch runs stays in line, the
         // rare parts behind calls.
-        if (waveform_ == Waveform::Triangle)
-        {
-            // Under hard sync the integrator runs at the slave rate.
-            updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,
-                            antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);
-            crossTriangleSingle(held, antiAliasing_);
-        }
+        if (waveform_ == Waveform::Triangle) moveTriangle(held);
+    }
+
+    /** @brief updatePhaseInc() for the Triangle: the normalization at the
+     *         integrator's increment, with the curve's decay where the curve
+     *         plays under PolyBLEP, and the state ready for two chains when
+     *         the increment, @p held before, has just left single(). In line
+     *         on GCC and Clang. A function of its own on MSVC: in line there,
+     *         its constants took registers of the caller's per-sample loop,
+     *         which then loaded its own again on every sample of every
+     *         waveform. */
+    DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE void moveTriangle(Phase held) noexcept
+    {
+        // Under hard sync the integrator runs at the slave rate.
+        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,
+                        antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);
+        crossTriangleSingle(held, antiAliasing_);
     }
 
     /** @brief The slave's increment, the synced square's DC and the sync state

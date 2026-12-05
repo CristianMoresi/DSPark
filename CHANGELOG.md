@@ -6,6 +6,56 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Added
 
+- `Synthesizer`: four more engines, six more filter models, a second filter,
+  more modulation sources, per-note expression and tuning tables. Every
+  addition is a new value or a new parameter whose default leaves the output
+  as it was.
+  - Engines (`engine`): FM 6 (six operators in the thirty-two classic
+    algorithms, `fm6.algorithm`; sidebands within 1.3e-6 dB of the Bessel
+    functions), String (a plucked string, in tune within 0.002 cent whatever
+    its damping, its fundamental falling 60 dB in `string.decay` as far as
+    the damping allows), Modal (sixteen modes of a string, a bar, a membrane
+    or a bell, each on its ratio and falling in `modal.decay`), Additive (up
+    to 64 partials within 3e-6 dB of their levels, with a tilt, an odd/even
+    balance and the stretch of a stiff string) and Granular (grains of the
+    note's sample zone; a grain starts where it can end inside the
+    recording).
+  - Oscillators: oscillator 2 moves the frequency of oscillator 1 through
+    zero (`osc.fm`) and multiplies it (`osc.ring`); each wavetable takes a
+    warp of its phase (`wt1.warp`, `wt2.warp`: bend, squeeze, sync, soft
+    sync, phase distortion, formant) and table 2 can push the phase of
+    table 1. A pitch envelope (`pitchEnv.amount`, attack, decay).
+  - Filters (`filter.type`): a diode ladder and a K35 low-pass and high-pass
+    that self-oscillate at the cutoff (within 0.03 and 0.7 cent), a two-pole
+    filter that `filter.morph` takes from low-pass through a notch to
+    high-pass, a comb and a formant filter. Without resonance the diode
+    ladder, the K35 and the two-pole filter are within 2e-7 dB of their
+    transfer functions. `filter.fm` moves the cutoff at audio rate,
+    `filter.saturation` drives the sources ahead of the filter and a second
+    filter (`filter2.type`) follows the first or runs beside it
+    (`filter.routing`).
+  - Modulation: LFO 3 and LFO 4, two drawn envelopes of up to eight points
+    with curves and a loop (`mseg1`, `mseg2`), a step sequencer of up to
+    sixteen steps as a source (`seq`), sixteen matrix slots, the sources
+    Timbre and Note Bend, and the destinations Op 5 Level, Op 6 Level, LFO 3
+    Rate, LFO 4 Rate, Osc 2 to 1 FM, Ring Level, WT Warp, Filter Morph,
+    Filter 2 Cutoff, Filter FM and Engine Color. None steps at the control
+    rate: a drawn envelope routed to the amplifier moves by its own slope on
+    every sample.
+  - Expression: `noteOnChannel()`, `noteOffChannel()`, `setNotePitchBend()`,
+    `setNotePressure()` and `setNoteTimbre()` reach the notes of one
+    expression channel (`mpe.bendRange`); a bend that jumps an octave leaves
+    no step in the wave. `synthesizer::Tuning` reads Scala scale and keyboard
+    mapping text, and `setTuning()` retunes the keyboard (each key within
+    0.0001 cent of its table).
+  - Memory: `prepare()` reserves three delay lines per voice for the string
+    engine and the comb filter, 8192 samples each at 48 kHz (about 3 MiB for
+    sixteen voices in float).
+- DSParkLab: a Synthesizer slot that plays by itself (a held chord, an
+  arpeggio or a single note), with a tab for each section of the parameter
+  table, a recording of its own for the sample source and the grains,
+  tunings, the root note's own bend, pressure and timbre, and a preset for
+  each part named above. `build.bat` compiles with `/bigobj`.
 - `Oscillator::setTriangleShape()` and the synthesizer's `osc.triangleShape`
   (Triangle Shape: Analog, Linear): the triangle as straight segments from
   -1 to 1 and back, beside the analog-style curve that stays the default.
@@ -64,6 +114,24 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Synthesizer`: on Apple's arm64 cores the filters of four voices run
+  interleaved instead of two for the ladder, diode ladder, K35 and
+  state-variable models. With 8 and 32 voices sounding, a voice and sample
+  costs 0.79 to 0.85 of what it did with the ladder (38.8 to 32.2 ns with 8
+  voices, oscillator and amplifier included), 0.78 to 0.86 with the diode
+  ladder, 0.75 to 0.80 with the K35 and 0.90 to 0.98 with the state-variable
+  filter (three runs on Apple M1, Clang), with the same samples bit for bit.
+  The two-pole, comb and formant models keep two voices in flight there, and
+  so does every model on the other targets, where four gained nothing
+  (0.97 to 1.00 on x86-64 with GCC, 1.00 to 1.10 with MSVC, 1.00 to 1.03 on
+  Neoverse).
+- `Oscillator`, hard sync: each waveform runs the slave's step in a function
+  of its own, and a block keeps the state in registers instead of calling
+  the per-sample function for every sample. Per sample, the mean over every
+  waveform, ratio and pitch is 0.79 of what it was with GCC on x64, 0.87 on
+  arm64, 0.81 on Apple M1 and 0.74 with MSVC. A pitch moved on every sample
+  no longer works out what only the Triangle reads. The floors under sync
+  are those of before.
 - `Oscillator`, PolyBLEP analog triangle: the factors of the edge kernel
   that cost the most (its moments and a division) are worked out once per
   pitch and kept in the object, in the unused half of the integrator's
@@ -371,9 +439,10 @@ All notable user-facing changes to DSPark are documented here.
   5.64 -> 2.17, 10.2 -> 3.6 and 32.4 -> 11.8; PolyBLEP saw 3.68 -> 0.23,
   3.84 -> 0.41 and 3.82 -> 0.96 at the first three. MSVC: minBLEP saw
   4.45 -> 0.39 and 4.82 -> 0.91, square 6.14 -> 0.38 and 6.76 -> 1.14 at 55
-  and 440 Hz. Hard sync, the sine and pitches above a sixteenth of the sample
-  rate (an eighth for the saw) are rendered sample by sample inside it: their
-  stretches are too short to gain.
+  and 440 Hz. The sine and pitches above a sixteenth of the sample rate (an
+  eighth for the saw) are rendered sample by sample inside it: their
+  stretches are too short to gain. Hard sync has loops of its own, described
+  in its entry.
 - `Oscillator::getNextSample()` costs less on every waveform. Each
   discontinuity adds its 128-tap correction with the vector kernels as one
   contiguous run (the pending corrections are stored linearly from the sample
@@ -417,6 +486,22 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `WavetableBank::readBlock()`: the last samples of a block, fewer than a
+  group of its kernels, went to `read()`, whose multiply-adds a build may
+  fuse (GCC with FMA enabled at compile time, Clang on arm64) while the
+  kernels' are never fused: there the same phase got a value one bit away
+  when it fell at the end of a block, and a `Synthesizer` on its wavetable
+  engine changed its output with the host's block size. The widest kernel
+  in use now reads the short end too, from a copy filled up with its last
+  sample: while the phases lie in [0, 1), a sample's value does not depend
+  on its block. Builds that fuse nothing return what they did.
+- `Oscillator`, hard sync: the sine and the linear triangle, which are read
+  late to line up with the corrections, took that late phase from the
+  slave's increment of the moment, so a master pitch or a sync ratio that
+  moved was played wrong for the samples inside the delay (a synced sine
+  after a jump of the master: 1.63 of full scale away from the wave played,
+  5.8e-10 now). Each step now keeps the phase the slave went through and
+  the sample four steps later reads it.
 - `Oscillator`, PolyBLEP triangle (the analog curve, the default shape): it
   was the leaky integral of the PolyBLEP square, whose residuals, once
   integrated, let 8 to 38 dB more alias through than the corners of a

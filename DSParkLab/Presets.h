@@ -139,8 +139,8 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Op 4 Sustain", 0 }, { "Op 5 Level", 0.3f }, { "Op 6 Level", 0.15f }, { "Op 6 Ratio", 2 }, { "Op 1 Decay", 2500 },
           { "Op 1 Sustain", 0.3f }, { "Op 3 Decay", 2500 }, { "Op 3 Sustain", 0.2f }, { "Filter Type", 0 }, { "Pattern", 1 },
           { "Root Note", 48 } });
-    s.addPreset("Keys: FM bell", "Four operators as two pairs, the modulators at ratios 3.5 and 7, which no harmonic series has: the partials of a bell. Each note rings three seconds.",
-        { { "Volume", -4 }, { "Engine", 1 }, { "FM Algorithm", 4 }, { "Op 1 Decay", 3000 }, { "Op 1 Sustain", 0 }, { "Op 1 Release", 2500 },
+    s.addPreset("Keys: FM bell", "Four operators as two pairs, the modulators at ratios 3.5 and 7, which no harmonic series has: the partials of a bell. Each note rings three seconds. At 2x Oversampling: at 1x the highest sidebands fold back under the bell, 55 dB down.",
+        { { "Volume", -4 }, { "Engine", 1 }, { "Oversampling", 1 }, { "FM Algorithm", 4 }, { "Op 1 Decay", 3000 }, { "Op 1 Sustain", 0 }, { "Op 1 Release", 2500 },
           { "Op 2 Ratio", 3.5f }, { "Op 2 Level", 0.3f }, { "Op 2 Decay", 1800 }, { "Op 2 Sustain", 0 }, { "Op 3 Level", 0.5f },
           { "Op 3 Detune", 6 }, { "Op 3 Decay", 2500 }, { "Op 3 Sustain", 0 }, { "Op 3 Release", 2000 }, { "Op 4 Ratio", 7 },
           { "Op 4 Level", 0.25f }, { "Op 4 Decay", 500 }, { "Op 4 Sustain", 0 }, { "Env 1 Release", 3000 }, { "Filter Type", 0 },
@@ -195,9 +195,9 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("Stress: top octaves", "A saw and a narrow pulse up to 4186 Hz with no filter. Every tone must belong to the note: one below it, or one that moves when the note does not, would be aliasing.",
         { { "Volume", -6.2f }, { "Root Note", 84 }, { "Chord", 3 }, { "Pattern", 1 }, { "Tempo", 90 }, { "Filter Type", 0 },
           { "Osc 2 Level", 1 }, { "Osc 2 Wave", 3 }, { "Osc 2 Pulse Width", 0.2f }, { "Note Length", 0.8f } });
-    s.addPreset("Stress: bottom octave", "32.7 Hz with a square two octaves under it, at 8 Hz, below hearing. Notes must start and end clean and the level must hold steady.",
+    s.addPreset("Stress: bottom octave", "32.7 Hz with a sine two octaves under it, at 8 Hz, below hearing (a square there would be a train of clicks). Notes must start and end clean and the level must hold steady.",
         { { "Volume", -10.9f }, { "Root Note", 24 }, { "Pattern", 2 }, { "Tempo", 80 }, { "Note Length", 0.6f }, { "Sub Level", 1 },
-          { "Sub Octave", 1 }, { "Cutoff", 400 }, { "Voice Mode", 1 } });
+          { "Sub Octave", 1 }, { "Sub Wave", 2 }, { "Cutoff", 400 }, { "Voice Mode", 1 } });
     s.addPreset("Stress: FM at full depth", "Six operators at full level and full feedback, high on the keyboard: a harsh, noisy tone by design. Switch Oversampling from 1x to 4x: what goes away is the aliasing.",
         { { "Volume", -4.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 1 }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },
           { "Op 3 Ratio", 2 }, { "Op 4 Level", 1 }, { "Op 4 Ratio", 5 }, { "Op 5 Level", 1 }, { "Op 5 Ratio", 7 }, { "Op 6 Level", 1 },
@@ -291,8 +291,8 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Pattern", 1 }, { "Root Note", 36 } });
 
     // --- Six operators ----------------------------------------------------------------
-    s.addPreset("FM 6 brass", "A stack of four (algorithm 1) with feedback on the top operator, the modulators opening with the attack.",
-        { { "Volume", -11.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 1 Level", 0.8f }, { "Op 2 Level", 0.3f }, { "Op 2 Attack", 80 },
+    s.addPreset("FM 6 brass", "A stack of four (algorithm 1) with feedback on the top operator, the modulators opening with the attack. At 2x Oversampling: at 1x its highest sidebands fold back, 42 dB down.",
+        { { "Volume", -11.6f }, { "Engine", 3 }, { "Oversampling", 1 }, { "FM 6 Algorithm", 0 }, { "Op 1 Level", 0.8f }, { "Op 2 Level", 0.3f }, { "Op 2 Attack", 80 },
           { "Op 3 Level", 0.8f }, { "Op 4 Level", 0.35f }, { "Op 4 Attack", 120 }, { "Op 5 Level", 0.3f }, { "Op 5 Attack", 160 },
           { "Op 6 Level", 0.3f }, { "FM Feedback", 0.4f }, { "Filter Type", 0 } });
 

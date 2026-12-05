@@ -69,8 +69,18 @@ All notable user-facing changes to DSPark are documented here.
     Limiter (on by default, ceiling -1 dBFS) holds what the controls can
     reach from there, and the status line shows the peak before the limiter
     and the gain the limiter applies.
+  - A change of preset fades the sound out over 5 ms with its own values and
+    starts the synthesizer afresh with the new ones: the new notes no longer
+    start at the last preset's volume on its way to their own (up to 27 dB
+    over for some 40 ms), nor the old notes go on with the new values. The
+    slot's first sound takes its values whole (its first 50 ms came 1.7 dB
+    over the rest). The two FM presets play at 2x oversampling (at 1x their
+    highest sidebands fold back, 42 and 55 dB down), and the bottom octave's
+    sub is a sine (a square at 8 Hz is a train of clicks).
   - `DSParkLab/CheckSynthesizerPresets.cpp` renders every preset and fails
-    when one names a control the slot does not have or leaves that level; a
+    when one names a control the slot does not have or leaves that level, when
+    the slot's first sound is not at the level of its values, or when a change
+    of preset made while the audio runs passes the level of either preset; a
     build check compiles the laboratory and runs it on every push.
 - `Oscillator::setTriangleShape()` and the synthesizer's `osc.triangleShape`
   (Triangle Shape: Analog, Linear): the triangle as straight segments from

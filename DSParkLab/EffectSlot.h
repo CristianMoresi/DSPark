@@ -131,6 +131,12 @@ public:
     std::function<void()>                                resetFn;
     std::function<void(int, float)>                      setParamFn;
 
+    // Optional: called before a preset's values go in and once they all are.
+    // A slot that makes its own sound fades out in the first and starts the
+    // preset afresh in the second (see makeSynthesizer()).
+    std::function<void()> beforePresetFn;
+    std::function<void()> presetFn;
+
     // Optional metering getter - returns the gain change in dB (negative: the
     // processor is attenuating the signal by that amount); the interface shows
     // its history under the display. Leave empty if the processor has none.
@@ -340,8 +346,10 @@ public:
     void applyPreset(int index)
     {
         if (index < 0 || index >= static_cast<int>(presets.size())) return;
+        if (beforePresetFn) beforePresetFn();
         applyAllDefaults();
         applyPresetValues(index);
+        if (presetFn) presetFn();
         currentPreset = index;
         // A processor that loads a set of its own when a mode changes (a reverb
         // type) does so a moment later, on the audio thread: the preset's

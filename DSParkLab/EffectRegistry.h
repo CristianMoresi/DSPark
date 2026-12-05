@@ -10,12 +10,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdio>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,6 +68,10 @@ struct SynthesizerPlayer
     /// The ceiling of the output limiter, dBFS.
     static constexpr float kCeilingDb = -1.0f;
 
+    /// How long the sound playing takes to fade out when the synthesizer
+    /// starts afresh (a new preset), in samples: 5 ms at 48 kHz.
+    static constexpr int kFadeSamples = 240;
+
     /// The expression channel of the chord's root, the one the Root controls
     /// reach; every other note plays on kOtherChannel.
     static constexpr int kRootChannel = 1;
@@ -85,6 +91,43 @@ struct SynthesizerPlayer
     std::atomic<float> rootTimbre { 0.0f };    // per-note timbre of the root, 0..1
     std::atomic<bool>  limiterOn { true };     // the output limiter
     std::atomic<bool>  resetWanted { false };  // adopted by the audio thread
+
+    // A change of preset (beforePreset(), then the values, then
+    // afterPreset()): the sound playing fades out while it still has its own
+    // values, and the synthesizer starts afresh with the new ones, every
+    // voice and every smoothed value (the master volume among them) at the
+    // preset's own. Before, the new notes started at the last preset's
+    // volume on its way to the new one, up to 27 dB over their level for
+    // some 40 ms, and the old notes went on with the new values.
+    std::atomic<bool>     fadeWanted { false };     // fade out and hold silence
+    std::atomic<bool>     restartWanted { false };  // start afresh with the values now set
+    std::atomic<bool>     silent { false };         // the fade is done (audio thread to interface)
+    std::atomic<unsigned> blocks { 0 };             // blocks processed (audio thread to interface)
+
+    /// Interface thread, before a preset's values go in: asks the audio
+    /// thread to fade the sound out and waits until it has (a block, about
+    /// 11 ms). It stops waiting when no block comes for 25 ms (the slot is
+    /// off or the chain bypassed: nothing sounds), and after 100 ms at most.
+    void beforePreset()
+    {
+        using Clock = std::chrono::steady_clock;
+        silent.store(false, std::memory_order_relaxed);
+        fadeWanted.store(true, std::memory_order_release);
+        const auto begin = Clock::now();
+        auto moved = begin;
+        unsigned seen = blocks.load(std::memory_order_acquire);
+        while (!silent.load(std::memory_order_acquire))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const auto now = Clock::now();
+            const unsigned count = blocks.load(std::memory_order_acquire);
+            if (count != seen) { seen = count; moved = now; }
+            if (now - moved > std::chrono::milliseconds(25) || now - begin > std::chrono::milliseconds(100)) break;
+        }
+    }
+
+    /// Interface thread, once every value of a preset is in.
+    void afterPreset() { restartWanted.store(true, std::memory_order_release); }
 
     // --- Readouts: audio thread to interface thread ------------------------------
 
@@ -111,7 +154,16 @@ struct SynthesizerPlayer
         holdPeak_ = 0.0f;
         holdLeft_ = 0;
         peakHeld.store(0.0f, std::memory_order_relaxed);
+        fadeDone_ = -1;
+        holding_ = false;
+        afterFade_ = false;
+        fadeWanted.store(false, std::memory_order_relaxed);
         restart();
+        // The values the interface sets after this (the defaults, a preset)
+        // are taken whole by the first block, not reached by smoothing from
+        // the ones before: the first 50 ms at the default Volume came 1.7 dB
+        // over the rest, the synthesizer's own volume moving to the slot's.
+        restartWanted.store(true, std::memory_order_release);
     }
 
     /// Audio thread. Renders the synthesizer for the block and writes it over
@@ -127,9 +179,29 @@ struct SynthesizerPlayer
 
         if (resetWanted.exchange(false, std::memory_order_relaxed))
         {
-            synth.reset();
             limiter_.reset();
-            restart();
+            startAfresh(synth);
+        }
+
+        // A change of preset: the sound fades out (at once silent when
+        // nothing sounds), then the synthesizer starts afresh, after the
+        // fade if one is running. A change that comes before the last one
+        // has started playing ends that fade in silence too, and a silence
+        // already held is reported at once.
+        if (fadeWanted.exchange(false, std::memory_order_acquire))
+        {
+            afterFade_ = false;
+            if (holding_) silent.store(true, std::memory_order_release);
+            else if (fadeDone_ < 0)
+            {
+                if (synth.getActiveVoiceCount() == 0) hold(synth);
+                else fadeDone_ = 0;
+            }
+        }
+        if (restartWanted.exchange(false, std::memory_order_acquire))
+        {
+            if (fadeDone_ >= 0) afterFade_ = true;
+            else startAfresh(synth);
         }
 
         // Each setting is read once: the block plays with one value of each.
@@ -168,9 +240,28 @@ struct SynthesizerPlayer
         int done = 0;
         while (done < total)
         {
-            const int len = std::min(maxPiece, total - done);
-            schedule(synth, len, root, chordIndex, bpm, length, vel);
-            synth.processBlock(scratch_.toView().getSubView(0, len));
+            int len = std::min(maxPiece, total - done);
+            if (fadeDone_ >= 0) len = std::min(len, kFadeSamples - fadeDone_);
+            if (holding_)
+            {
+                // Silent until the new values are all in.
+                for (int ch = 0; ch < 2; ++ch) std::fill_n(scratch_.getChannel(ch), len, 0.0f);
+            }
+            else
+            {
+                schedule(synth, len, root, chordIndex, bpm, length, vel);
+                synth.processBlock(scratch_.toView().getSubView(0, len));
+            }
+            if (fadeDone_ >= 0)
+            {
+                // A straight line to silence: no step is heard.
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    float* x = scratch_.getChannel(ch);
+                    for (int i = 0; i < len; ++i)
+                        x[i] *= 1.0f - static_cast<float>(fadeDone_ + i + 1) / static_cast<float>(kFadeSamples);
+                }
+            }
 
             const float* left = scratch_.getChannel(0);
             const float* right = scratch_.getChannel(1);
@@ -196,8 +287,18 @@ struct SynthesizerPlayer
             }
             mixNow_ += mixStep * static_cast<float>(len);
             done += len;
+            if (fadeDone_ >= 0)
+            {
+                fadeDone_ += len;
+                if (fadeDone_ >= kFadeSamples)
+                {
+                    if (afterFade_) startAfresh(synth);
+                    else hold(synth);
+                }
+            }
         }
         mixNow_ = mixTarget;
+        blocks.fetch_add(1, std::memory_order_release);
 
         // The level reached, before the limiter: the highest sample of the
         // last two seconds, for the status line.
@@ -220,6 +321,27 @@ struct SynthesizerPlayer
 
 private:
     static constexpr int kMaxHeld = 4;   // the notes of the largest chord
+
+    /// Every voice and smoothed value of the synthesizer at the values now
+    /// set, and the pattern from its start (struck by the next block).
+    void startAfresh(Synth& synth) noexcept
+    {
+        synth.reset();
+        restart();
+        fadeDone_ = -1;
+        holding_ = false;
+        afterFade_ = false;
+    }
+
+    /// The fade is done: nothing sounds until the new values are in.
+    void hold(Synth& synth) noexcept
+    {
+        synth.reset();
+        restart();
+        fadeDone_ = -1;
+        holding_ = true;
+        silent.store(true, std::memory_order_release);
+    }
 
     /// The player back at the start of its pattern, with nothing held.
     void restart() noexcept
@@ -331,6 +453,9 @@ private:
     dspark::Limiter<float> limiter_;       // the output limiter (its readout is read by any thread)
     float holdPeak_ = 0.0f;                // the peak peakHeld publishes
     int   holdLeft_ = 0;                   // samples until that peak is let go
+    int   fadeDone_ = -1;                  // samples of the fade done (-1: none running)
+    bool  holding_ = false;                // faded out, silent until afterPreset()
+    bool  afterFade_ = false;              // afterPreset() came during the fade
     double sampleRate_ = 48000.0;
     double stepLeft_ = 0.0;                // samples until the next step starts
     double gateLeft_ = 0.0;                // samples until the notes sounding end
@@ -504,6 +629,10 @@ inline EffectSlot makeSynthesizer()
     // The synthesizer's reset() belongs to the audio thread: asked for here,
     // done at the start of the next block.
     s.resetFn   = [player]() { player->resetWanted.store(true, std::memory_order_relaxed); };
+    // A preset starts afresh: the sound before it fades out with its own
+    // values, and its first notes come at its own level.
+    s.beforePresetFn = [player]() { player->beforePreset(); };
+    s.presetFn = [player]() { player->afterPreset(); };
     s.setParamFn = [synth, player, first](int index, float value) {
         switch (index)
         {

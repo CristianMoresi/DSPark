@@ -871,7 +871,8 @@ jobs:
   # ---------------------------------------------------------------------------
   # The laboratory stays buildable, and the presets of its synthesizer slot
   # stay at the level they are set to: the synthesizer limits nothing, so a
-  # preset out of place would reach the converter over full scale.
+  # preset out of place would reach the converter over full scale. The slot's
+  # first sound and a change of preset while the audio runs are checked too.
   # ---------------------------------------------------------------------------
   laboratory:
     name: Laboratory (build + synthesizer preset levels)

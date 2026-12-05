@@ -2517,7 +2517,9 @@ template <typename T>
                             bad += oscillatorBlockMismatches<T>(wave, mode, rate, f, width, 0.0, true, TS::Linear);
                         }
                     }
-    // Hard sync goes through the per-sample path inside processBlock().
+    // Hard sync runs a loop of its own for each waveform inside processBlock()
+    // (see Oscillator_hard_sync_blocks_match_getNextSample_bit_for_bit for
+    // its range).
     for (const WF wave : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
         bad += oscillatorBlockMismatches<T>(wave, AA::MinBLEP, 48000.0, 330.0, 0.3, 2.7, true);
     bad += oscillatorBlockMismatches<T>(WF::Triangle, AA::MinBLEP, 48000.0, 330.0, 0.3, 2.7, true, TS::Linear);
@@ -4139,6 +4141,220 @@ DSPARK_TEST(Oscillator_synced_sine_and_linear_triangle_are_read_late_as_they_wer
         // wrong increment puts on a sample (0.05 and more).
         EXPECT_LT(beyond, 1e-13);
         EXPECT_LT(allowed, 1e-7);
+    }
+}
+
+namespace {
+
+// Mismatches of the blocks against the samples under hard sync for the
+// waveform `kind` (0 the sine, 1 the saw, 2 the pulse, 3 the triangle's
+// curve, 4 its straight segments) from the pitch `frequency` and the ratio
+// `ratio`: processBlock() against getNextSample() in one round, and
+// processBlock() with a frequency for each sample against setFrequency() and
+// getNextSample() in the next, with the pitch, the ratio, the pulse width and
+// the waveform itself changed between blocks, and among the frequencies of a
+// block a pitch of zero (the sync ends there and comes back), one beyond
+// Nyquist and one that is not a number. With `leaves`, every other change of
+// the ratio takes it below one: the sync ends for some blocks, which the
+// waveform then plays by itself, and comes back. The state they leave is
+// compared after every block.
+template <typename T>
+[[nodiscard]] long syncBlockMismatches(int kind, typename Oscillator<T>::AntiAliasing mode, double frequency,
+                                       double ratio, double width, bool leaves)
+{
+    using Osc = Oscillator<T>;
+    using WF = typename Osc::Waveform;
+    using TS = typename Osc::TriangleShape;
+    static constexpr WF kWaves[] = { WF::Sine, WF::Saw, WF::Square, WF::Triangle, WF::Triangle };
+    const auto play = [](Osc& o, int which) {
+        o.setWaveform(kWaves[which]);
+        o.setTriangleShape(which == 4 ? TS::Linear : TS::Analog);
+    };
+    Osc single, blocked;
+    for (Osc* o : { &single, &blocked })
+    {
+        o->prepare(48000.0);
+        play(*o, kind);
+        o->setAntiAliasing(mode);
+        o->setPulseWidth(static_cast<T>(width));
+        o->setFrequency(static_cast<T>(frequency));
+        o->setSyncRatio(static_cast<T>(ratio));
+        o->reset();
+    }
+    static constexpr int kLengths[] = { 1, 2, 3, 16, 17, 64, 129, 300, 5, 1000, 31, 32, 33 };
+    std::vector<T> a, b, hz;
+    long bad = 0;
+    int step = 0, playing = kind;
+    for (int round = 0; round < 4; ++round)
+        for (const int n : kLengths)
+        {
+            ++step;
+            for (Osc* o : { &single, &blocked })
+            {
+                if (step % 4 == 2) o->setFrequency(static_cast<T>(frequency * (1.0 + 0.2 * std::sin(0.9 * step))));
+                // The ratio moves and stays above the least one that syncs.
+                if (step % 5 == 1)
+                    o->setSyncRatio((leaves && step % 10 == 1)
+                                        ? T(0.5)
+                                        : static_cast<T>(1.05 + (ratio - 1.05) * (1.0 + 0.37 * std::sin(1.1 * step))));
+                if (step % 7 == 3)
+                    o->setPulseWidth(static_cast<T>(std::clamp(width + 0.3 * std::sin(1.3 * step), 0.02, 0.98)));
+                if (step % 9 == 4) play(*o, (playing + 1) % 5);
+            }
+            if (step % 9 == 4) playing = (playing + 1) % 5;
+            const auto size = static_cast<size_t>(n);
+            a.assign(size, T(0));
+            b.assign(size, T(0));
+            if ((round & 1) == 0)
+            {
+                for (auto& v : a) v = single.getNextSample();
+                blocked.processBlock(b.data(), b.size());
+            }
+            else
+            {
+                hz.assign(size, T(0));
+                for (size_t j = 0; j < size; ++j)
+                {
+                    const double at = static_cast<double>(step) * 37.0 + static_cast<double>(j);
+                    double f = frequency * (1.0 + 0.05 * std::sin(0.11 * at)) * (1.0 + 0.0002 * static_cast<double>(j));
+                    if (j % 71 == 29) f = 48000.0;
+                    if (step % 3 == 0 && j == size / 2) f = 0.0;
+                    hz[j] = (j % 53 == 11) ? std::numeric_limits<T>::quiet_NaN() : static_cast<T>(f);
+                }
+                for (size_t j = 0; j < size; ++j)
+                {
+                    single.setFrequency(hz[j]);
+                    a[j] = single.getNextSample();
+                }
+                blocked.processBlock(b.data(), b.size(), hz.data());
+            }
+            for (size_t j = 0; j < size; ++j)
+                if (sampleBits(a[j]) != sampleBits(b[j])) ++bad;
+            if (sampleBits(single.getPhase()) != sampleBits(blocked.getPhase())) ++bad;
+            if (sampleBits(single.getFrequency()) != sampleBits(blocked.getFrequency())) ++bad;
+            if (sampleBits(single.getNextSample()) != sampleBits(blocked.getNextSample())) ++bad;
+        }
+    if (bad != 0)
+        std::cout << "  synced block differs: kind " << kind << " mode " << static_cast<int>(mode) << " f " << frequency
+                  << " ratio " << ratio << " width " << width << " leaves " << leaves << " bytes " << sizeof(T) << ": "
+                  << bad << "\n";
+    return bad;
+}
+
+template <typename T>
+[[nodiscard]] long syncBlockMismatchesOverTheRange(bool leaves)
+{
+    using AA = typename Oscillator<T>::AntiAliasing;
+    // A slow master under a fast slave, the usual ratios, a slave held at
+    // Nyquist and a master near it.
+    static constexpr double kNotes[][2] = { { 20.0, 30.0 },  { 110.0, 1.5 },   { 330.0, 2.7 },  { 1760.0, 4.3 },
+                                            { 3520.0, 6.5 }, { 9000.0, 2.2 },  { 15000.0, 3.0 } };
+    long bad = 0;
+    for (int kind = 0; kind < 5; ++kind)
+        for (const AA mode : { AA::MinBLEP, AA::PolyBLEP })
+            for (const auto& note : kNotes)
+                for (const double width : { 0.5, 0.12 })
+                {
+                    if (width != 0.5 && kind != 2) continue;
+                    bad += syncBlockMismatches<T>(kind, mode, note[0], note[1], width, leaves);
+                }
+    return bad;
+}
+
+} // namespace
+
+// Under hard sync processBlock() runs the slave's step in a loop of its own
+// for each waveform, with the two phases, the triangle's integrator and the
+// place in the correction store in registers, and processBlock() with
+// frequencies takes each sample's increments without a call of
+// setFrequency(). Both must give what getNextSample() gives (after
+// setFrequency() for the second), bit for bit, and leave the same state:
+// every waveform and both corrections, slow and fast masters, a slave held
+// at Nyquist, parameters and the waveform changed between blocks, a pitch of
+// zero, one beyond Nyquist and one that is not a number inside a block; on
+// both kernel sets, each compared with its own per-sample path.
+DSPARK_TEST(Oscillator_hard_sync_blocks_match_getNextSample_bit_for_bit)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        bad += syncBlockMismatchesOverTheRange<float>(false);
+        bad += syncBlockMismatchesOverTheRange<double>(false);
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
+
+// The same streams with the ratio taken below one on every other change of
+// it: hard sync ends, the waveform plays by itself for some blocks from the
+// state the sync left (the corrections still pending in the store, the
+// triangle's integrator, the phases read late) and the sync comes back.
+// processBlock() and processBlock() with frequencies must go on giving what
+// getNextSample() gives, bit for bit, across both changes.
+DSPARK_TEST(Oscillator_blocks_match_getNextSample_when_hard_sync_ends_and_comes_back)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        bad += syncBlockMismatchesOverTheRange<float>(true);
+        bad += syncBlockMismatchesOverTheRange<double>(true);
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
+
+// The synced square's duty-cycle DC, which the triangle's integrator takes
+// out of its drive, is kept current for the Triangle alone: a pitch and a
+// ratio that moved while another waveform played under hard sync must not
+// leave the Triangle that comes in afterwards with the DC of the ratio
+// before (0.11 at 2.7 against 0.33 at 1.5: an offset of most of full scale
+// on the triangle). Moved by the setters and inside processBlock() with
+// frequencies.
+DSPARK_TEST(Oscillator_sync_triangle_coming_in_after_a_moved_ratio_is_dc_free)
+{
+    using Osc = Oscillator<float>;
+    for (const bool blocks : { false, true })
+    {
+        Osc osc;
+        osc.prepare(48000.0);
+        osc.setWaveform(Osc::Waveform::Saw);
+        osc.setFrequency(440.0f);
+        osc.setSyncRatio(2.7f);
+        osc.reset();
+        std::vector<float> out(512, 0.0f), hz(512, 300.0f);
+        for (auto& v : out) v = osc.getNextSample();
+        // The saw goes on while the ratio and the pitch move.
+        osc.setSyncRatio(1.5f);
+        if (blocks)
+        {
+            osc.processBlock(out.data(), out.size(), hz.data());
+        }
+        else
+        {
+            osc.setFrequency(300.0f);
+            for (auto& v : out) v = osc.getNextSample();
+        }
+        osc.setWaveform(Osc::Waveform::Triangle);
+        // The integrator settles from the saw's last value, then 300 whole
+        // cycles of the master.
+        for (int i = 0; i < 9600; ++i) (void) osc.getNextSample();
+        double dc = 0.0;
+        bool finite = true;
+        constexpr int kN = 48000;
+        for (int i = 0; i < kN; ++i)
+        {
+            const float v = osc.getNextSample();
+            if (!std::isfinite(v)) finite = false;
+            dc += v;
+        }
+        std::cout << "  triangle coming in under sync, pitch and ratio moved by " << (blocks ? "a block" : "the setters")
+                  << ": mean " << dc / kN << "\n";
+        EXPECT_TRUE(finite);
+        EXPECT_LT(std::abs(dc / kN), 0.01);
     }
 }
 

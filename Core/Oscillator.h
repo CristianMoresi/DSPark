@@ -630,6 +630,9 @@ public:
         // and its integrator goes on from its last value.
         if (w == Waveform::Triangle)
         {
+            // Under hard sync the square's DC is only kept current while
+            // the Triangle plays (see updateSync()).
+            if (syncOn_) syncSquareDc_ = syncSquareDc(phaseInc_, slaveInc_);
             updateTriNorm();
             tri_.align(syncOn_ ? slaveInc_ : phaseInc_);
         }
@@ -683,7 +686,7 @@ public:
      * the segments read dcDelay() samples late as the synced sine reads its
      * waveform (see MinBlepTable::addDelayedRampAt()), from the phases the
      * oscillator went through, so that a pitch or a sync ratio that moves is
-     * read late as it was played (see lineLatePhase() and nextSyncSample()).
+     * read late as it was played (see lineLatePhase() and syncStep()).
      * The linear triangle keeps no integrator: processBlock() writes its
      * segments as ramps.
      * Under PolyBLEP both shapes are their ideal waveform smoothed by a
@@ -2434,8 +2437,10 @@ public:
      * and added first and its samples written across them, and a note that
      * has held its pitch and width is written as the sum of its harmonics
      * where that costs less (see enterHarmonic()). The sine runs in a loop
-     * of its own, its phase in a register. Hard sync is rendered sample by
-     * sample. A PolyBLEP block is written by stretches: those clear of every
+     * of its own, its phase in a register. Under hard sync each waveform
+     * runs the slave's step in a loop of its own, the two phases and the
+     * place in the correction store in registers (see syncStep()). A
+     * PolyBLEP block is written by stretches: those clear of every
      * correction in closed form, the samples next to each edge by the
      * per-sample formula, the edges found by integer sums on the phase grid;
      * or, at high pitches and in short blocks where a call of them repays
@@ -2513,9 +2518,12 @@ public:
      * waveforms write the samples between two discontinuities the same way,
      * the corrections pending read from their store, and take each sample
      * whose interval holds a discontinuity through their per-sample step,
-     * which queues its corrections. Under hard sync, and while the sum of
-     * harmonics holds a steady note, the samples go through setFrequency()
-     * and getNextSample() as they are. Under PolyBLEP a sample just past an
+     * which queues its corrections. Under hard sync each sample takes the
+     * master's and the slave's increments as setFrequency() leaves them and
+     * the slave's step in the loop of its waveform, with no call of either
+     * (see renderMovingSync()). While the sum of harmonics holds a steady
+     * note the samples go through setFrequency() and getNextSample() as
+     * they are. Under PolyBLEP a sample just past an
      * edge takes its residual from the step into it, as setFrequency()
      * leaves it (one quotient for both samples of an edge).
      *
@@ -2548,7 +2556,8 @@ public:
 
 private:
     /** @brief processBlock() with frequencies through setFrequency() and
-     *         getNextSample() themselves. */
+     *         getNextSample() themselves; hard sync that goes on by the loop
+     *         of its waveform (see renderMovingSync()). */
     DSPARK_NOINLINE void renderMovingSamples(T* out, size_t n, const T* frequencies) noexcept
     {
         // A step held for the first sample (see holdStep()): that sample,
@@ -2566,10 +2575,20 @@ private:
             renderMovingLine(out, n, frequencies);
             return;
         }
-        for (size_t i = 0; i < n; ++i)
+        size_t i = 0;
+        while (i < n)
         {
+            // Hard sync that goes on: the waveform's own loop, up to a pitch
+            // of zero, which ends the sync. That sample and those up to the
+            // one that engages it again, here.
+            if (syncOn_ && !harmonic_ && syncRatio_ > T(1.001))
+            {
+                i += renderMovingSyncBlock(out + i, n - i, frequencies + i);
+                if (i >= n) break;
+            }
             setFrequency(frequencies[i]);
             out[i] = getNextSample();
+            ++i;
         }
     }
 
@@ -3794,7 +3813,8 @@ private:
     /// kPolyGuard in units of the phase grid, rounded up.
     static constexpr std::uint64_t kPolyGuardUnits = 4503600;
 
-    /** @brief The per-sample loop of processBlock(), out of line. */
+    /** @brief The per-sample loop of processBlock(), out of line; hard
+     *         sync goes on to the loop of its waveform (see renderSync()). */
     DSPARK_NOINLINE void renderSamples(T* out, size_t n) noexcept
     {
         // A step held for the first sample (see holdStep()): that sample,
@@ -3804,6 +3824,11 @@ private:
             if (n == 0) return;
             out[0] = nextStepSample();
             processBlock(out + 1, n - 1);
+            return;
+        }
+        if (syncOn_ && !harmonic_)
+        {
+            renderSyncBlock(out, n);
             return;
         }
         if (lineOn() && !syncOn_ && !harmonic_)
@@ -6242,97 +6267,271 @@ private:
         markPrimed();
     }
 
-    /**
-     * @brief The synced linear triangle's corners inside the slave's step
-     *        from @p slaveOld that come before the master's reset (at
-     *        @p alphaSync of the step; 2 for none): its slope falls by 8
-     *        increments a sample at half the cycle and rises by as much at
-     *        the wrap (one of them at most: the increment is at most half a
-     *        cycle). Out of line, so that nextSyncSample() keeps its size for
-     *        the other waveforms.
-     */
-    DSPARK_NOINLINE void lineSyncCorners(Phase slaveOld, Phase alphaSync) noexcept
+    /// The waveform a run of hard-synced samples plays (see syncStep()): its
+    /// Waveform's own number, and one more for the linear triangle.
+    static constexpr int kSyncSine = 0;
+    static constexpr int kSyncSaw = 1;
+    static constexpr int kSyncSquare = 2;
+    static constexpr int kSyncTriangle = 3;
+    static constexpr int kSyncLine = 4;
+
+    /** @brief The waveform hard sync plays as set (see kSyncSine). */
+    [[nodiscard]] int syncKind() const noexcept
     {
-        const auto& table = MinBlepTable<T>::instance();
-        const auto corner = [&](Phase at, T slopeJump) noexcept {
-            const Phase alphaEdge = (at - slaveOld) / slaveInc_;
-            if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
-            {
-                table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, 1.0 - alphaEdge);
-                corrEnd_ = corrHead_ + kCorrLen;
-            }
-        };
-        if (slaveOld < 0.5 && slavePhase_ >= 0.5) corner(0.5, static_cast<T>(-8.0 * slaveInc_));
-        if (slavePhase_ >= 1.0) corner(1.0, static_cast<T>(8.0 * slaveInc_));
+        static_assert(static_cast<int>(Waveform::Sine) == kSyncSine && static_cast<int>(Waveform::Saw) == kSyncSaw
+                      && static_cast<int>(Waveform::Square) == kSyncSquare
+                      && static_cast<int>(Waveform::Triangle) == kSyncTriangle, "a kind is its waveform's number");
+        return lineOn() ? kSyncLine : static_cast<int>(waveform_);
+    }
+
+    /// What a run of hard-synced samples keeps in registers from one sample
+    /// to the next: the two phases and their increments, the analog
+    /// triangle's integrator, the correction store's head and end and the
+    /// place in the late history. A block copies it from the object once and
+    /// back once; getNextSample() does for its one sample.
+    struct SyncRun
+    {
+        Phase phase;      ///< The master's phase.
+        Phase slave;      ///< The slave's.
+        Phase inc;        ///< The master's increment.
+        Phase slaveInc;   ///< The slave's.
+        double last;      ///< The analog triangle's integrator (tri_.last).
+        int head;         ///< corrHead_.
+        int end;          ///< corrEnd_.
+        int lateAt;       ///< lateAt_.
+    };
+
+    /** @brief The state of a run of the waveform @p Kind, from the object. */
+    template <int Kind>
+    [[nodiscard]] DSPARK_OSC_INLINE SyncRun beginSyncRun() const noexcept
+    {
+        SyncRun s;
+        s.phase = phase_;
+        s.slave = slavePhase_;
+        s.inc = phaseInc_;
+        s.slaveInc = slaveInc_;
+        s.last = 0.0;
+        if constexpr (Kind == kSyncTriangle) s.last = tri_.last;
+        s.head = corrHead_;
+        s.end = corrEnd_;
+        s.lateAt = static_cast<int>(lateAt_);
+        return s;
+    }
+
+    /** @brief The state of a run of the waveform @p Kind, back to the
+     *         object (the increments are the setters' to keep). */
+    template <int Kind>
+    DSPARK_OSC_INLINE void endSyncRun(const SyncRun& s) noexcept
+    {
+        phase_ = s.phase;
+        slavePhase_ = s.slave;
+        if constexpr (Kind == kSyncTriangle) tri_.last = s.last;
+        corrHead_ = s.head;
+        corrEnd_ = s.end;
+        if constexpr (Kind == kSyncSine || Kind == kSyncLine) lateAt_ = static_cast<std::uint8_t>(s.lateAt);
     }
 
     /**
-     * @brief One sample of the hard-synced slave with table-minBLEP correction.
+     * @brief A natural edge of the slave, a jump of 2 Sign at the phase
+     *        @p at inside the step from @p slaveOld at the increment
+     *        @p slaveInc: its correction from store slot @p slot on, when
+     *        the edge comes before the master's reset (at @p alphaSync of
+     *        the step; 2 for none). On an exact tie the edge wins and the
+     *        reset's jump measures zero. A rise and a fall each by a path
+     *        of its own (see MinBlepTable::addEdgeAt()).
+     * @return The store's end: @p end, or the correction's.
+     */
+    template <int Sign>
+    DSPARK_NOINLINE int syncEdge(int slot, int end, Phase at, Phase slaveOld, Phase slaveInc, Phase alphaSync) noexcept
+    {
+        const Phase alphaEdge = (at - slaveOld) / slaveInc;
+        if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
+        {
+            // The triangle integrates its discontinuities, so their
+            // corrections add up to their totals exactly (see
+            // MinBlepTable::addStepAt()).
+            MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, 1.0 - alphaEdge,
+                                                                 waveform_ == Waveform::Triangle);
+            return slot + kCorrLen;
+        }
+        return end;
+    }
+
+    /**
+     * @brief The synced linear triangle's corners inside the slave's step
+     *        from @p slaveOld to @p slaveNow (not yet wrapped) that come
+     *        before the master's reset (at @p alphaSync of the step; 2 for
+     *        none): its slope falls by 8 increments a sample at half the
+     *        cycle and rises by as much at the wrap (one of them at most:
+     *        the increment is at most half a cycle). Their corrections go
+     *        from store slot @p slot on.
+     * @return The store's end: @p end, or a correction's.
+     */
+    DSPARK_NOINLINE int lineSyncCorners(int slot, int end, Phase slaveOld, Phase slaveNow, Phase slaveInc,
+                                        Phase alphaSync) noexcept
+    {
+        const auto& table = MinBlepTable<T>::instance();
+        const auto corner = [&](Phase at, T slopeJump) noexcept {
+            const Phase alphaEdge = (at - slaveOld) / slaveInc;
+            if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
+            {
+                table.addDelayedRampAt(corrBase(), slot, slopeJump, 1.0 - alphaEdge);
+                end = slot + kCorrLen;
+            }
+        };
+        if (slaveOld < 0.5 && slaveNow >= 0.5) corner(0.5, static_cast<T>(-8.0 * slaveInc));
+        if (slaveNow >= 1.0) corner(1.0, static_cast<T>(8.0 * slaveInc));
+        return end;
+    }
+
+    /**
+     * @brief The master's reset inside the slave's step from @p slaveOld at
+     *        the increment @p slaveInc, at @p alphaSync of the step: the
+     *        jump from the slave's value the instant before it (the wrap
+     *        folded in) to the freshly seeded phase-0 value, and for the
+     *        waveforms read late the kink there too, from store slot
+     *        @p slot on.
+     * @return The store's end: @p end, or the correction's.
+     */
+    DSPARK_NOINLINE int syncReset(int slot, int end, Phase slaveOld, Phase slaveInc, Phase alphaSync) noexcept
+    {
+        Phase atJump = slaveOld + alphaSync * slaveInc;
+        atJump -= std::floor(atJump);
+        const bool line = lineOn();
+        if (waveform_ == Waveform::Sine || line)
+        {
+            // Jump and kink, against the delayed naive waveform: the
+            // sine's slope per sample goes from 2 pi inc cos(2 pi atJump)
+            // to 2 pi inc; the linear triangle's to 4 inc from 4 inc
+            // (rising) or -4 inc (falling, from half the cycle on).
+            const auto& table = MinBlepTable<T>::instance();
+            const Phase age = 1.0 - alphaSync;
+            T jump, slopeJump;
+            if (line)
+            {
+                jump = static_cast<T>(lineNaive(0.0) - lineNaive(atJump));
+                slopeJump = static_cast<T>((atJump < 0.5) ? 0.0 : 8.0 * slaveInc);
+            }
+            else
+            {
+                jump = rawSlaveValue(0.0) - rawSlaveValue(atJump);
+                slopeJump = static_cast<T>(twoPi<Phase> * slaveInc * (1.0 - std::cos(twoPi<Phase> * atJump)));
+            }
+            table.addDelayedStepAt(corrBase(), slot, jump, age);
+            table.addDelayedRampAt(corrBase(), slot, slopeJump, age);
+            return slot + kCorrLen;
+        }
+        const T jump = rawSlaveValue(0.0) - rawSlaveValue(atJump);
+        if (jump != T(0))
+        {
+            MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, 1.0 - alphaSync,
+                                                  waveform_ == Waveform::Triangle);
+            return slot + kCorrLen;
+        }
+        return end;
+    }
+
+    /**
+     * @brief One sample of the hard-synced slave with table-minBLEP
+     *        correction, for the waveform @p Kind, on the run's state @p s.
      *
      * The minBLEP kernel is causal (minimum phase): every correction lands at
-     * or after its discontinuity, queued into a small ring buffer. That makes
-     * event handling purely chronological -- within one sample interval, a
-     * natural slave edge happens only if it precedes the master reset, and the
-     * reset jump is measured from the slave value at the exact reset instant
-     * (which already includes any earlier edge). Nothing has to be predicted
-     * before an event or un-queued after one, the failure modes that made the
-     * 2-point kernel's bookkeeping delicate.
+     * or after its discontinuity, queued into the correction store. That
+     * makes event handling purely chronological -- within one sample
+     * interval, a natural slave edge happens only if it precedes the master
+     * reset, and the reset jump is measured from the slave value at the
+     * exact reset instant (which already includes any earlier edge). Nothing
+     * has to be predicted before an event or un-queued after one, the
+     * failure modes that made the 2-point kernel's bookkeeping delicate.
+     *
+     * One function to a waveform, with no test of the settings in it, in
+     * line in getNextSample()'s sample (syncSample()) and in the loops of
+     * the blocks (renderSync(), renderMovingSync()), which keep the state in
+     * registers from one sample to the next. What a discontinuity adds lies
+     * behind calls that take the values they need: the state's address
+     * handed to one would keep the state in memory. A product a loop can
+     * work out once is marked as rounded (DSPARK_OSC_ROUNDED) before the sum
+     * that takes it, so that the sample and the blocks round alike where a
+     * compiler fuses products with sums.
      */
-    [[nodiscard]] T nextSyncSample() noexcept
+    template <int Kind>
+    [[nodiscard]] DSPARK_OSC_INLINE T syncStep(SyncRun& s) noexcept
     {
-        // The special way without sync: the linear triangle (see
-        // nextSpecialSample()).
-        if (!syncOn_) [[unlikely]] return nextLineSample();
-        const bool line = lineOn();
-        const bool squareLike =
-            waveform_ == Waveform::Square || (waveform_ == Waveform::Triangle && !line);
         // The sine and the linear triangle are read dcDelay() samples late,
         // at the phase the slave had then (see past_), and both their jumps
         // and their kinks are corrected against that.
-        const bool late = waveform_ == Waveform::Sine || line;
+        constexpr bool late = Kind == kSyncSine || Kind == kSyncLine;
 
         // --- emit: raw value plus the pending band-limiting correction ------
         T naive;
-        if (late)
+        if constexpr (Kind == kSyncSine)
+            naive = static_cast<T>(fastSin(past_[static_cast<size_t>(s.lateAt)] * twoPi<Phase>));
+        else if constexpr (Kind == kSyncLine)
+            naive = static_cast<T>(lineNaive(past_[static_cast<size_t>(s.lateAt)]));
+        else if constexpr (Kind == kSyncSaw)
+            naive = static_cast<T>(2.0 * s.slave - 1.0);
+        else if constexpr (Kind == kSyncSquare)
+            naive = (s.slave < pulseWidth_) ? T(1) : T(-1);
+        else
+            naive = (s.slave < 0.5) ? T(1) : T(-1);
+
+        // The correction pending for this sample, its slot zeroed as it is
+        // read (see takeCorrection()).
+        T pending = T(0);
+        if (s.end != 0)
         {
-            const Phase ph = past_[lateAt_];
-            naive = static_cast<T>(line ? lineNaive(ph) : fastSin(ph * twoPi<Phase>));
+            const auto slot = static_cast<size_t>(s.head);
+            pending = corr_[slot];
+            corr_[slot] = T(0);
+            s.head += 1;
+            if (s.head >= std::min(s.end, kCorrHeadEnd)) [[unlikely]]
+            {
+                corrHead_ = s.head;
+                corrEnd_ = s.end;
+                settleCorrections();
+                s.head = corrHead_;
+                s.end = corrEnd_;
+            }
         }
-        else naive = rawSlaveValue(slavePhase_);
-        T raw = naive + takeCorrection();
+        const T raw = naive + pending;
 
         T out = raw;
-        if (waveform_ == Waveform::Saw)
+        if constexpr (Kind == kSyncSaw)
         {
             // Ramp aligned with the minBLEP delay (see nextMinBlepSample()).
-            out -= static_cast<T>(2.0 * slaveInc_ * blepDelay_);
+            Phase ramp = 2.0 * s.slaveInc * blepDelay_;
+            DSPARK_OSC_ROUNDED(ramp);
+            out -= static_cast<T>(ramp);
         }
-        else if (waveform_ == Waveform::Square)
+        else if constexpr (Kind == kSyncSquare)
         {
             out -= pulseDc_;   // the free-running pulse's DC (see setPulseWidth())
         }
-        else if (waveform_ == Waveform::Triangle && !line)
+        else if constexpr (Kind == kSyncTriangle)
         {
             // Feed the integrator with the duty-compensated square: the synced
             // square has inherent DC (see updatePhaseInc) and the integrator's
             // unity DC gain times triNorm_ would turn it into a large offset
-            // (+0.45 measured at ratio 2.7 without compensation).
-            const double inc = static_cast<double>(slaveInc_);
-            tri_.last = inc * (static_cast<double>(raw) - static_cast<double>(syncSquareDc_))
-                      + (1.0 - inc) * tri_.last;
-            out = static_cast<T>(tri_.last) * triNorm_;
+            // (+0.45 measured at ratio 2.7 without compensation). What the
+            // integrator keeps is rounded before the sum: the drive's
+            // product alone may be fused with it.
+            const double inc = static_cast<double>(s.slaveInc);
+            double kept = (1.0 - inc) * s.last;
+            DSPARK_OSC_ROUNDED(kept);
+            s.last = inc * (static_cast<double>(raw) - static_cast<double>(syncSquareDc_)) + kept;
+            out = static_cast<T>(s.last) * triNorm_;
         }
 
         // --- advance both phases; schedule corrections in time order --------
-        const Phase masterOld = phase_;
-        const Phase slaveOld  = slavePhase_;
-        phase_      += phaseInc_;
-        slavePhase_ += slaveInc_;
+        const Phase masterOld = s.phase;
+        const Phase slaveOld = s.slave;
+        s.phase += s.inc;
+        s.slave += s.slaveInc;
 
-        const bool masterWrap = phase_ >= 1.0;
-        const Phase alphaSync = masterWrap ? (1.0 - masterOld) / phaseInc_ : 2.0;
+        const bool masterWrap = s.phase >= 1.0;
+        const Phase alphaSync = masterWrap ? (1.0 - masterOld) / s.inc : 2.0;
 
-        if (late)
+        if constexpr (late)
         {
             // The slave lateSpot() of the way through this step, which the
             // sample kLineLateWhole + 1 from this one reads: before the
@@ -6340,87 +6539,183 @@ private:
             // reset on from its zero, at this step's increment either way.
             // A pitch or a ratio that moves is read late as it was played.
             const Phase spot = lateSpot();
-            Phase at = (spot < alphaSync) ? slaveOld + spot * slaveInc_ : (spot - alphaSync) * slaveInc_;
+            Phase ahead = spot * s.slaveInc;
+            DSPARK_OSC_ROUNDED(ahead);
+            Phase at = (spot < alphaSync) ? slaveOld + ahead : (spot - alphaSync) * s.slaveInc;
             if (at >= 1.0) at -= 1.0;
-            past_[lateAt_] = at;
-            lateAt_ = static_cast<std::uint8_t>((lateAt_ + 1) & kLineLateWhole);
+            past_[static_cast<size_t>(s.lateAt)] = at;
+            s.lateAt = (s.lateAt + 1) & kLineLateWhole;
         }
 
-        // Natural slave edge inside this interval (at most one: slaveInc_ is
-        // clamped to 0.5). It only happens if the reset does not pre-empt it;
-        // on an exact tie the edge wins and the reset jump measures zero.
-        if (waveform_ != Waveform::Sine)
+        // Natural slave edge inside this interval (at most one: the slave's
+        // increment is clamped to 0.5). It only happens if the reset does
+        // not pre-empt it; on an exact tie the edge wins and the reset jump
+        // measures zero.
+        if constexpr (Kind == kSyncLine)
         {
-            const auto naturalEdge = [&](Phase at, T jump) noexcept {
-                const Phase alphaEdge = (at - slaveOld) / slaveInc_;
-                if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
-                    scheduleMinBlep(jump, 1.0 - alphaEdge);
-            };
-            if (line) [[unlikely]]
+            if ((slaveOld < 0.5 && s.slave >= 0.5) || s.slave >= 1.0)
+                s.end = lineSyncCorners(s.head, s.end, slaveOld, s.slave, s.slaveInc, alphaSync);
+        }
+        else if constexpr (Kind == kSyncSquare || Kind == kSyncTriangle)
+        {
+            // Falling edge, wrap, and (narrow pulse) the next falling edge,
+            // in time order; the symmetric square crosses at most one.
+            const Phase edge = (Kind == kSyncSquare) ? static_cast<Phase>(pulseWidth_) : 0.5;
+            if (slaveOld < edge && s.slave >= edge)
+                s.end = syncEdge<-1>(s.head, s.end, edge, slaveOld, s.slaveInc, alphaSync);
+            if (s.slave >= 1.0)
             {
-                lineSyncCorners(slaveOld, alphaSync);
-            }
-            else if (squareLike)
-            {
-                // Falling edge, wrap, and (narrow pulse) the next falling edge,
-                // in time order; the symmetric square crosses at most one.
-                const Phase edge = fallingEdge();
-                if (slaveOld < edge && slavePhase_ >= edge)
-                    naturalEdge(edge, T(-2));
-                if (slavePhase_ >= 1.0)
-                {
-                    naturalEdge(1.0, T(2));
-                    if (slavePhase_ >= 1.0 + edge)
-                        naturalEdge(1.0 + edge, T(-2));
-                }
-            }
-            else if (slavePhase_ >= 1.0)
-            {
-                naturalEdge(1.0, T(-2));   // the saw falls by 2 at its wrap
+                s.end = syncEdge<1>(s.head, s.end, 1.0, slaveOld, s.slaveInc, alphaSync);
+                if (s.slave >= 1.0 + edge)
+                    s.end = syncEdge<-1>(s.head, s.end, 1.0 + edge, slaveOld, s.slaveInc, alphaSync);
             }
         }
-        if (slavePhase_ >= 1.0) slavePhase_ -= 1.0;
+        else if constexpr (Kind == kSyncSaw)
+        {
+            // The saw falls by 2 at its wrap.
+            if (s.slave >= 1.0) s.end = syncEdge<-1>(s.head, s.end, 1.0, slaveOld, s.slaveInc, alphaSync);
+        }
+        if (s.slave >= 1.0) s.slave -= 1.0;
 
         if (masterWrap)
         {
-            // Slave value the instant before the reset (wrap folded in); the
-            // jump lands on the freshly seeded phase-0 value.
-            Phase atJump = slaveOld + alphaSync * slaveInc_;
-            atJump -= std::floor(atJump);
-            if (late)
-            {
-                // Jump and kink, against the delayed naive waveform: the
-                // sine's slope per sample goes from 2 pi inc cos(2 pi atJump)
-                // to 2 pi inc; the linear triangle's to 4 inc from 4 inc
-                // (rising) or -4 inc (falling, from half the cycle on).
-                const auto& table = MinBlepTable<T>::instance();
-                const Phase age = 1.0 - alphaSync;
-                T jump, slopeJump;
-                if (line)
-                {
-                    jump = static_cast<T>(lineNaive(0.0) - lineNaive(atJump));
-                    slopeJump = static_cast<T>((atJump < 0.5) ? 0.0 : 8.0 * slaveInc_);
-                }
-                else
-                {
-                    jump = rawSlaveValue(0.0) - rawSlaveValue(atJump);
-                    slopeJump = static_cast<T>(twoPi<Phase> * slaveInc_ * (1.0 - std::cos(twoPi<Phase> * atJump)));
-                }
-                table.addDelayedStepAt(corrBase(), corrHead_, jump, age);
-                table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age);
-                corrEnd_ = corrHead_ + kCorrLen;
-            }
-            else
-            {
-                const T jump = rawSlaveValue(0.0) - rawSlaveValue(atJump);
-                if (jump != T(0)) scheduleMinBlep(jump, 1.0 - alphaSync);
-            }
-
-            phase_ -= 1.0;
-            slavePhase_ = (phase_ / std::max(phaseInc_, 1e-12)) * slaveInc_;
-            slavePhase_ -= std::floor(slavePhase_);
+            s.end = syncReset(s.head, s.end, slaveOld, s.slaveInc, alphaSync);
+            s.phase -= 1.0;
+            s.slave = (s.phase / std::max(s.inc, 1e-12)) * s.slaveInc;
+            s.slave -= std::floor(s.slave);
         }
         return out;
+    }
+
+    /** @brief getNextSample() under hard sync for the waveform @p Kind: one
+     *         step on the object's state. */
+    template <int Kind>
+    [[nodiscard]] DSPARK_NOINLINE T syncSample() noexcept
+    {
+        SyncRun s = beginSyncRun<Kind>();
+        const T value = syncStep<Kind>(s);
+        endSyncRun<Kind>(s);
+        return value;
+    }
+
+    /** @brief getNextSample() under hard sync, and for the linear triangle
+     *         without it (see nextSpecialSample()): out of line, one call in
+     *         getNextSample()'s loop that goes on to the waveform's own
+     *         function. */
+    [[nodiscard]] DSPARK_NOINLINE T nextSyncSample() noexcept
+    {
+        // The special way without sync: the linear triangle (see
+        // nextSpecialSample()).
+        if (!syncOn_) [[unlikely]] return nextLineSample();
+        switch (syncKind())
+        {
+            case kSyncSaw:      return syncSample<kSyncSaw>();
+            case kSyncSquare:   return syncSample<kSyncSquare>();
+            case kSyncTriangle: return syncSample<kSyncTriangle>();
+            case kSyncLine:     return syncSample<kSyncLine>();
+            default:            return syncSample<kSyncSine>();
+        }
+    }
+
+    /** @brief processBlock() under hard sync for the waveform @p Kind: what
+     *         getNextSample() returns for each sample, bit for bit, the
+     *         run's state in registers throughout. */
+    template <int Kind>
+    DSPARK_NOINLINE void renderSync(T* out, size_t n) noexcept
+    {
+        SyncRun s = beginSyncRun<Kind>();
+        for (size_t i = 0; i < n; ++i)
+            out[i] = syncStep<Kind>(s);
+        endSyncRun<Kind>(s);
+    }
+
+    /** @brief processBlock() under hard sync (see renderSync()). */
+    void renderSyncBlock(T* out, size_t n) noexcept
+    {
+        switch (syncKind())
+        {
+            case kSyncSaw:      renderSync<kSyncSaw>(out, n); return;
+            case kSyncSquare:   renderSync<kSyncSquare>(out, n); return;
+            case kSyncTriangle: renderSync<kSyncTriangle>(out, n); return;
+            case kSyncLine:     renderSync<kSyncLine>(out, n); return;
+            default:            renderSync<kSyncSine>(out, n); return;
+        }
+    }
+
+    /**
+     * @brief processBlock() with frequencies under hard sync for the
+     *        waveform @p Kind: what setFrequency(frequencies[i]) followed by
+     *        getNextSample() returns for each sample, bit for bit, and the
+     *        state they leave, the run's state in registers throughout.
+     *
+     * Each sample takes its increments as setFrequency() works them out
+     * (see updatePhaseInc() and updateSync()); what only the object's later
+     * use reads of them is written once, after the last sample. A pitch of
+     * zero ends the sync: the run stops before that sample, which
+     * setFrequency() and getNextSample() then take.
+     * @return The samples written: @p n, or those before a pitch of zero.
+     */
+    template <int Kind>
+    [[nodiscard]] DSPARK_NOINLINE size_t renderMovingSync(T* out, size_t n, const T* frequencies) noexcept
+    {
+        SyncRun s = beginSyncRun<Kind>();
+        const Phase ratio = static_cast<Phase>(syncRatio_);
+        T frequency = frequency_;
+        size_t i = 0;
+        for (; i < n; ++i)
+        {
+            const T asked = frequencies[i];
+            // A NaN keeps the frequency before it, as setFrequency() does.
+            if (asked == asked)
+            {
+                const T clamped = std::clamp(asked, T(0), nyquist_);
+                const Phase inc = toGrid(std::min(static_cast<Phase>(clamped) * invSampleRate_, 0.5));
+                if (!(inc > 0.0)) [[unlikely]] break;
+                [[maybe_unused]] const Phase held = s.inc;
+                frequency = clamped;
+                s.inc = inc;
+                s.slaveInc = std::min(inc * ratio, 0.5);
+                if constexpr (Kind == kSyncTriangle || Kind == kSyncLine)
+                {
+                    // The Triangle's part of a change of pitch (see
+                    // updateSync() and moveTriangle()): the synced square's
+                    // DC for the integrator, the normalization at the
+                    // slave's increment and the state ready for two chains.
+                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);
+                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);
+                    if (triangleSingle(held, antiAliasing_) && !triangleSingle(inc, antiAliasing_)) [[unlikely]]
+                    {
+                        if constexpr (Kind == kSyncTriangle) tri_.last = s.last;
+                        tri_.align(inc);
+                    }
+                }
+            }
+            out[i] = syncStep<Kind>(s);
+        }
+        endSyncRun<Kind>(s);
+        // What setFrequency() leaves besides: pure functions of the last
+        // frequency taken (the linear triangle keeps the square's DC
+        // current without reading it).
+        frequency_ = frequency;
+        phaseInc_ = s.inc;
+        slaveInc_ = s.slaveInc;
+        sawDelay_ = static_cast<T>(2.0 * s.inc * blepDelay_);
+        if constexpr (Kind == kSyncLine) syncSquareDc_ = syncSquareDc(s.inc, s.slaveInc);
+        return i;
+    }
+
+    /** @brief processBlock() with frequencies under hard sync (see
+     *         renderMovingSync()). */
+    [[nodiscard]] size_t renderMovingSyncBlock(T* out, size_t n, const T* frequencies) noexcept
+    {
+        switch (syncKind())
+        {
+            case kSyncSaw:      return renderMovingSync<kSyncSaw>(out, n, frequencies);
+            case kSyncSquare:   return renderMovingSync<kSyncSquare>(out, n, frequencies);
+            case kSyncTriangle: return renderMovingSync<kSyncTriangle>(out, n, frequencies);
+            case kSyncLine:     return renderMovingSync<kSyncLine>(out, n, frequencies);
+            default:            return renderMovingSync<kSyncSine>(out, n, frequencies);
+        }
     }
 
     /**
@@ -6570,7 +6865,7 @@ private:
     }
 
     /** @brief Whether hard sync reads the waveform dcDelay() samples late:
-     *         the sine and the linear triangle (see nextSyncSample()). */
+     *         the sine and the linear triangle (see syncStep()). */
     [[nodiscard]] bool lateOnSync() const noexcept { return waveform_ == Waveform::Sine || lineOn(); }
 
     /**
@@ -6583,7 +6878,7 @@ private:
      * the phase the slave had at that instant. Every step works the phase of
      * its own instant out, with its own increment and on its own side of the
      * master's reset, and keeps it in past_ for the sample that reads it
-     * (see nextSyncSample()): no late sample takes the increment or the
+     * (see syncStep()): no late sample takes the increment or the
      * ratio of a later one. An oscillator that was never prepared has no
      * delay yet and reads the end of the step.
      */
@@ -6771,29 +7066,45 @@ private:
         }
     }
 
+    /**
+     * @brief The DC of the hard-synced square (it feeds the triangle's
+     *        integrator) for the master's increment @p inc, above zero, and
+     *        the slave's @p slaveInc. The slave always restarts in its +1
+     *        half, so its duty cycle is asymmetric by construction: for an
+     *        effective ratio r with fractional part f, the +1 time per
+     *        master cycle exceeds the -1 time by min(f, 0.5) - max(f - 0.5,
+     *        0) slave cycles.
+     */
+    [[nodiscard]] static Phase syncSquareDc(Phase inc, Phase slaveInc) noexcept
+    {
+        const Phase r = slaveInc / inc;   // effective (clamped) ratio
+        const Phase f = r - std::floor(r);
+        return (std::min(f, 0.5) - std::max(f - 0.5, 0.0)) / r;
+    }
+
     /** @brief The slave's increment, the synced square's DC and the sync state
      *         for the current increment and ratio (see setSyncRatio()). */
     DSPARK_NOINLINE void updateSync() noexcept
     {
+        // Sync that goes on, its pitch or its ratio moved: the slave's
+        // increment alone changes, and the square's DC, which only the
+        // Triangle reads and keeps current (setWaveform() works it out when
+        // the Triangle comes in). Nothing of the paths changes then (see
+        // refreshBlockPath()), and a pitch moved every sample pays for no
+        // more than this.
+        if (syncOn_ && phaseInc_ > 0.0) [[likely]]
+        {
+            slaveInc_ = std::min(phaseInc_ * static_cast<Phase>(syncRatio_), 0.5);
+            if (waveform_ == Waveform::Triangle) syncSquareDc_ = syncSquareDc(phaseInc_, slaveInc_);
+            return;
+        }
         const bool wasOn = syncOn_;
         syncOn_ = phaseInc_ > 0.0;
         special_ = syncOn_;
         refreshBlockPath();
         // Clamp the slave below Nyquist like any oscillator frequency.
         slaveInc_ = std::min(phaseInc_ * static_cast<Phase>(syncRatio_), 0.5);
-
-        // DC of the hard-synced square (feeds the triangle integrator). The
-        // slave always restarts in its +1 half, so its duty cycle is
-        // asymmetric by construction: for an effective ratio r with
-        // fractional part f, the +1 time per master cycle exceeds the -1
-        // time by min(f, 0.5) - max(f - 0.5, 0) slave cycles.
-        syncSquareDc_ = 0.0;
-        if (syncOn_)
-        {
-            const Phase r = slaveInc_ / phaseInc_;   // effective (clamped) ratio
-            const Phase f = r - std::floor(r);
-            syncSquareDc_ = (std::min(f, 0.5) - std::max(f - 0.5, 0.0)) / r;
-        }
+        syncSquareDc_ = syncOn_ ? syncSquareDc(phaseInc_, slaveInc_) : 0.0;
 
         // Sync just (re-)engaged: the store may hold corrections from a
         // previous sync run and the slave phase is stale -- re-seed both.
@@ -7114,7 +7425,7 @@ private:
     T        syncRatio_  = T(0);
     Phase    slavePhase_ = 0.0;
     Phase    slaveInc_   = 0.0;
-    Phase    syncSquareDc_ = 0.0;      ///< Analytic duty-cycle DC of the synced square.
+    Phase    syncSquareDc_ = 0.0;      ///< Analytic duty-cycle DC of the synced square, current while the Triangle plays (see updateSync()).
     /// What a waveform read dcDelay() samples late keeps of its past.
     /// Under hard sync, for the synced sine and linear triangle: the phase
     /// the slave had at the instant each of the next four samples reads, a

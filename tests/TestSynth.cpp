@@ -1376,6 +1376,49 @@ DSPARK_TEST(Synth_zero_sample_block_keeps_its_events)
     EXPECT_EQ(s.getActiveVoiceCount(), 0);
 }
 
+// reset() read the parameters of the last block: a volume set just before it
+// came in from the old one, so a note after it started at -6 dB on its way to
+// -30 dB (up to 24 dB over in its first milliseconds). After a reset the
+// synthesizer must play as one prepared with those parameters.
+DSPARK_TEST(Synth_reset_takes_the_parameters_set_now)
+{
+    const auto firstBlock = [](Synth& s) {
+        std::vector<double> l(512), r(512);
+        double* ch[2] = { l.data(), r.data() };
+        s.noteOn(60, 1.0);
+        s.processBlock(AudioBufferView<double>(ch, 2, 512));
+        return l;
+    };
+    Synth moved;
+    moved.setParameter(P::Env1Attack, 0.5f);
+    moved.prepare({ kFs, 512, 2 }, 4);
+    {
+        std::vector<double> l(512), r(512);
+        double* ch[2] = { l.data(), r.data() };
+        moved.noteOn(64, 1.0);
+        moved.processBlock(AudioBufferView<double>(ch, 2, 512));
+    }
+    moved.setParameter(P::MasterVolume, -30.0f);
+    moved.reset();
+    const auto afterReset = firstBlock(moved);
+
+    Synth fresh;
+    fresh.setParameter(P::Env1Attack, 0.5f);
+    fresh.setParameter(P::MasterVolume, -30.0f);
+    fresh.prepare({ kFs, 512, 2 }, 4);
+    const auto reference = firstBlock(fresh);
+
+    double most = 0.0, worst = 0.0;
+    for (size_t i = 0; i < reference.size(); ++i)
+    {
+        most = std::max(most, std::abs(reference[i]));
+        worst = std::max(worst, std::abs(afterReset[i] - reference[i]));
+    }
+    std::cout << "  after a reset: worst difference " << worst << " against a peak of " << most << "\n";
+    EXPECT_GT(most, 1.0e-3);
+    EXPECT_TRUE(worst <= 1.0e-9 * most);
+}
+
 // A mono move kept the reader of the note before it. A finished one-shot stayed
 // silent after a retrigger (rms 0.00000 against 0.35), and a move kept the old
 // zone (its 1 kHz at 0.5, the new zone's 3 kHz at 0.0001).

@@ -512,6 +512,13 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `Synthesizer::reset()` took the parameters of the last block, not those
+  set since: a volume set just before a reset came in from the old one, so
+  the notes after it started at the old level on their way to the new (a
+  host that sets every parameter after `prepare()` heard its first chord
+  1.7 dB over in its first 50 ms, and a change of patch from -6 to -30 dB
+  started the new one's first note 24 dB over). `reset()` now reads the
+  parameters first; a reset with nothing changed is as before.
 - `WavetableBank::readBlock()`: the last samples of a block, fewer than a
   group of its kernels, went to `read()`, whose multiply-adds a build may
   fuse (GCC with FMA enabled at compile time, Clang on arm64) while the

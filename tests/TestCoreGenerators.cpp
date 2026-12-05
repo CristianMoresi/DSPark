@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -4923,6 +4924,91 @@ DSPARK_TEST(WavetableBank_readBlock_resumes_after_out_of_range_phases)
             }
         }
         EXPECT_LT(worst, 1e-6);
+    }
+    simd::setRuntimeDispatch(dispatch);
+}
+
+namespace {
+
+/// How many samples readBlock() returns differently when a block is read in
+/// pieces of random lengths: random pitches, levels and frame positions (one
+/// for the block, and one per sample), every phase in [0, 1).
+template <typename T>
+int wavetableSplitDifferences(const WavetableBank& bank)
+{
+    uint64_t state = 0xD1B54A32D192ED03ull;
+    const auto uniform = [&state] {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return static_cast<double>(state >> 11) * 0x1.0p-53;
+    };
+    constexpr int n = 67;
+    std::vector<double> phases(n), positions(n);
+    std::vector<T> wholeFixed(n), wholeMoving(n), partFixed(n), partMoving(n);
+    const double frames = static_cast<double>(bank.getNumFrames() - 1);
+    int differing = 0;
+    for (int rep = 0; rep < 300; ++rep)
+    {
+        const double hz = 20.0 * std::pow(1000.0, uniform());
+        WavetableBank::Mip mip = bank.selectMip(hz, 48000.0);
+        if (rep % 11 == 0) mip.weight = 1.0f;
+        if (rep % 13 == 0) mip.weight = 0.0f;
+        const double fixedPos = (rep % 3 == 0) ? std::floor(uniform() * (frames + 1.0)) : uniform() * frames;
+        const double p0 = uniform() * frames, step = (uniform() - 0.5) * 0.3;
+        double ph = uniform();
+        for (int j = 0; j < n; ++j)
+        {
+            phases[static_cast<size_t>(j)] = ph;
+            ph += hz / 48000.0;
+            if (ph >= 1.0) ph -= 1.0;
+            positions[static_cast<size_t>(j)] = p0 + step * j;
+        }
+        bank.readBlock<T>(phases.data(), fixedPos, mip, wholeFixed.data(), n);
+        bank.readBlock<T>(phases.data(), positions.data(), mip, wholeMoving.data(), n);
+        for (int j = 0; j < n;)
+        {
+            const int piece = std::min(n - j, 1 + static_cast<int>(uniform() * 11.0));
+            bank.readBlock<T>(phases.data() + j, fixedPos, mip, partFixed.data() + j, piece);
+            bank.readBlock<T>(phases.data() + j, positions.data() + j, mip, partMoving.data() + j, piece);
+            j += piece;
+        }
+        for (int j = 0; j < n; ++j)
+        {
+            const auto i = static_cast<size_t>(j);
+            if (std::memcmp(&wholeFixed[i], &partFixed[i], sizeof(T)) != 0) ++differing;
+            if (std::memcmp(&wholeMoving[i], &partMoving[i], sizeof(T)) != 0) ++differing;
+        }
+    }
+    return differing;
+}
+
+} // namespace
+
+// A sample read in a block has the same value whatever the block: its length
+// and the sample's place in it. readBlock() used to pass the short end of a
+// block (what its kernels' groups left) to read(), whose multiply-adds a
+// build may fuse and the kernels do not: there the same phase gave a value
+// one bit away at the end of a block, and a synthesizer playing the bank
+// changed its output with the host's block size. The widest kernel in use
+// now reads the short end too, on both kernel sets.
+DSPARK_TEST(WavetableBank_readBlock_value_ignores_the_block)
+{
+    const auto& basic = WavetableBank::builtin(WavetableBank::Builtin::Basic);
+    WavetableBank one;   // a single frame, few harmonics: the one-level layout
+    EXPECT_TRUE(one.buildFromHarmonics(1, 40, [](int, int h) {
+        return WavetableBank::Harmonic { 0.0, 1.0 / h };
+    }));
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    for (const bool vectorWide : { true, false })
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        const int inFloat = wavetableSplitDifferences<float>(basic) + wavetableSplitDifferences<float>(one);
+        const int inDouble = wavetableSplitDifferences<double>(basic) + wavetableSplitDifferences<double>(one);
+        std::cout << "  [wavetable] blocks read in pieces, run-time dispatch " << (vectorWide && dispatch ? "on" : "off")
+                  << ": " << inFloat << " float and " << inDouble << " double samples differ\n";
+        EXPECT_EQ(inFloat, 0);
+        EXPECT_EQ(inDouble, 0);
     }
     simd::setRuntimeDispatch(dispatch);
 }

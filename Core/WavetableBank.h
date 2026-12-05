@@ -44,7 +44,9 @@
  * frame position for it, or one per sample), interpolated four float or two
  * double samples at a time on SSE2 and NEON and eight or four with AVX2
  * (chosen at run time on x86-64). It returns read()'s values, operation for
- * operation. Measured on x86-64 at 440 Hz with the level crossfade active,
+ * operation, and a sample's value does not depend on the block it is read
+ * in (its length, or the sample's place in it) while the block's phases lie
+ * in [0, 1). Measured on x86-64 at 440 Hz with the level crossfade active,
  * float: read() 14 ns per sample, readBlock() 1.8 ns with AVX2 and 2.4 ns
  * with SSE2, phase accumulation included, against 2.45 ns for a 4-point
  * cubic reader of one table (no crossfade) in the same loop, and the same
@@ -1258,9 +1260,11 @@ private:
     static constexpr size_t kTailPad = 2;
 
     /**
-     * Block reader: the level and frame setup once, then the widest kernels
-     * the CPU runs, the narrow ones for what they leave, and read() for a
-     * group holding an out-of-range phase and for the tail.
+     * Block reader: the level and frame setup once, then the widest kernel
+     * the CPU runs, for every whole group and, from a filled-up copy, for
+     * the block's short end: a sample's value does not depend on where the
+     * sample sits in its block. The narrow kernel and read() take over only
+     * around a group holding an out-of-range phase.
      */
     template <FloatType T>
     void readBlockImpl(const double* phases, const double* positions, double position,
@@ -1282,21 +1286,49 @@ private:
         const bool wide = simd::isRuntimeDispatchActive();
     #elif defined(DSPARK_SIMD_EXACT_AVX2)
         constexpr bool wide = true;
+    #else
+        constexpr bool wide = false;
     #endif
         // One narrow group: the most read() may have to take over at once.
         constexpr int kGroup = std::is_same_v<T, float> ? 4 : 2;
+        // The widest kernel's group is twice that.
+        constexpr int kMaxLanes = 2 * kGroup;
+        const int lanes = blockLanes(wide, kGroup);
         int j = 0;
         while (j < n)
         {
             const double* pos = positions != nullptr ? positions + j : nullptr;
+            j += blockKernel<T>(wide, s, layout, phases + j, pos, f, w, out + j, n - j);
+            if (j >= n) break;
+            if (const int left = n - j; left < lanes)
+            {
+                // The short end goes through the same kernel, on a copy
+                // filled up with its last sample: read() and the narrow
+                // kernel round differently where a build fuses their
+                // multiply-adds.
+                double ph[kMaxLanes], ps[kMaxLanes];
+                T end[kMaxLanes];
+                for (int i = 0; i < kMaxLanes; ++i)
+                {
+                    const int from = j + std::min(i, left - 1);
+                    ph[i] = phases[from];
+                    ps[i] = positions != nullptr ? positions[from] : 0.0;
+                }
+                if (blockKernel<T>(wide, s, layout, ph, positions != nullptr ? ps : nullptr, f, w, end, lanes) == lanes)
+                {
+                    std::copy_n(end, left, out + j);
+                    break;
+                }
+            }
+            // A phase out of range is near: the narrow kernel up to its
+            // group, read() for that group.
     #if defined(DSPARK_SIMD_EXACT_AVX2)
             if (wide)
             {
-                j += detail::wavetable_avx2::readBlockKernel(s, layout, phases + j, pos, f, w, out + j, n - j);
                 pos = positions != nullptr ? positions + j : nullptr;
+                j += detail::wavetable_narrow::readBlockKernel(s, layout, phases + j, pos, f, w, out + j, n - j);
             }
     #endif
-            j += detail::wavetable_narrow::readBlockKernel(s, layout, phases + j, pos, f, w, out + j, n - j);
             for (const int stop = std::min(n, j + kGroup); j < stop; ++j)
                 out[j] = read<T>(phases[j], positions != nullptr ? positions[j] : position, mip);
         }
@@ -1307,6 +1339,24 @@ private:
     }
 
 #if defined(DSPARK_WAVETABLE_NARROW)
+    /** @brief Lanes of the widest block kernel in use: twice the narrow group with AVX2. */
+    [[nodiscard]] static constexpr int blockLanes(bool wide, int narrow) noexcept
+    {
+        return wide ? 2 * narrow : narrow;
+    }
+
+    /** @brief The widest block kernel in use on `n` samples; returns how many it wrote. */
+    template <FloatType T>
+    static int blockKernel([[maybe_unused]] bool wide, const detail::WavetableRows& s, int layout,
+                           const double* phases, const double* positions,
+                           const detail::WavetableFrame& f, T w, T* out, int n) noexcept
+    {
+    #if defined(DSPARK_SIMD_EXACT_AVX2)
+        if (wide) return detail::wavetable_avx2::readBlockKernel(s, layout, phases, positions, f, w, out, n);
+    #endif
+        return detail::wavetable_narrow::readBlockKernel(s, layout, phases, positions, f, w, out, n);
+    }
+
     /** @brief The block's level pair as the kernels see it. */
     template <FloatType T>
     [[nodiscard]] detail::WavetableRows blockSetup(const Mip& mip, T w) const noexcept

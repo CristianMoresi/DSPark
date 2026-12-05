@@ -192,6 +192,15 @@
 #else
   #define DSPARK_OSC_TRIANGLE_APART 0
 #endif
+// getNextSample()'s PolyBLEP triangle works the sample next to an edge out
+// in a function of its own on MSVC (Oscillator::triangleEdgeSample()): the
+// kernel in line there took registers of the caller's per-sample loop, which
+// then loaded its constants again on every sample of every waveform.
+#if defined(_MSC_VER) && !defined(__clang__)
+  #define DSPARK_OSC_EDGE_APART 1
+#else
+  #define DSPARK_OSC_EDGE_APART 0
+#endif
 // Where the PolyBLEP block by the per-sample formula on the phase in units
 // goes (see polyLoopUnits()): in line in renderPolyOf(), except on MSVC,
 // where it ran faster in a function of its own (renderPolyUnits()) for every
@@ -861,7 +870,7 @@ public:
             case kSamplePlain + 0: return plainSample<Waveform::Sine>();
             case kSamplePlain + 1: return plainSample<Waveform::Saw>();
             case kSamplePlain + 2: return plainSample<Waveform::Square>();
-            case kSamplePlain + 3: return plainSample<Waveform::Triangle>();
+            case kSamplePlain + 3: return plainTriangle();
             default:               return nextSpecialSample();
         }
     }
@@ -888,6 +897,37 @@ private:
         else
             return plainValue<W>(ph, inc, pulseWidth_, pulseDc_);
     }
+
+    /** @brief getNextSample() for the PolyBLEP triangle: plainSample(), the
+     *         sample next to an edge in a function of its own where the
+     *         build asks for it (see DSPARK_OSC_EDGE_APART). */
+    [[nodiscard]] DSPARK_OSC_INLINE T plainTriangle() noexcept
+    {
+#if DSPARK_OSC_EDGE_APART
+        const Phase ph = phase_;
+        const Phase inc = phaseInc_;
+        Phase next = ph + inc;
+        if (next >= 1.0) [[unlikely]] next -= 1.0;
+        phase_ = next;
+        // triangleValue()'s own test and, clear of every edge, its own
+        // statement: the same sample bit for bit.
+        const bool high = ph < 0.5;
+        const Phase r = high ? ph : ph - 0.5;
+        if ((r < inc) | (r > 0.5 - inc)) [[unlikely]] return triangleEdgeSample(ph, inc);
+        return triangleOutOf(high ? 1.0 : -1.0, 0.0, inc, triNorm_, tri_);
+#else
+        return plainSample<Waveform::Triangle>();
+#endif
+    }
+
+#if DSPARK_OSC_EDGE_APART
+    /** @brief plainTriangle()'s sample next to an edge, at the phase @p ph
+     *         it had and the increment @p inc. */
+    [[nodiscard]] DSPARK_NOINLINE T triangleEdgeSample(Phase ph, Phase inc) noexcept
+    {
+        return triangleValue(ph, inc, inc, triEll_, triBlend_, triNorm_, tri_);
+    }
+#endif
 
     /**
      * @brief plainSample()'s sine, saw or pulse (W) at the phase @p ph and
@@ -5356,23 +5396,14 @@ private:
         {
             case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_);
             case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
-            case Waveform::Triangle: return triangleStep(ph, inc, in);
+            case Waveform::Triangle:
+                if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
+                // Placed by the step into it, with the decay and the kernel
+                // of its own increment (see triangleValue()).
+                return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
             case Waveform::Sine:   break;
         }
         return plainValue<Waveform::Sine>(ph, inc, pulseWidth_, pulseDc_);
-    }
-
-    /** @brief nextStepSample() for the Triangle at the phase @p ph and the
-     *         increment @p inc, past an edge the step of @p in crossed. In
-     *         line on GCC and Clang; a function of its own on MSVC, where
-     *         the curve in line gave nextStepSample() a larger frame for
-     *         every waveform. */
-    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T triangleStep(Phase ph, Phase inc, Phase in) noexcept
-    {
-        if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
-        // Placed by the step into it, with the decay and the kernel of its
-        // own increment (see triangleValue()).
-        return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
     }
 
     /**

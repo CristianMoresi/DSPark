@@ -3149,6 +3149,83 @@ DSPARK_TEST(Oscillator_triangle_normalization_follows_a_moving_pitch_closely)
     EXPECT_LT(worst, 1e-7);
 }
 
+// The curve's decay is worked out only where the curve plays under PolyBLEP:
+// on the correction table and for the linear triangle a change of pitch
+// keeps the normalization alone (on the table each change cost 2 ns more on
+// Neoverse N2 while it kept both). An oscillator whose pitch found a new
+// anchor and then moved within its window while it played another way gives,
+// once it plays the curve under PolyBLEP again, the samples of one that
+// never left it, bit for bit, one at a time and in blocks.
+DSPARK_TEST(Oscillator_triangle_decay_is_current_after_another_mode)
+{
+    using Osc = Oscillator<double>;
+    long differing = 0;
+    // 0: by way of the table, the pitch set twice; 1: by way of the linear
+    // triangle; 2: by way of the table, the pitch moved by a block.
+    for (const int way : { 0, 1, 2 })
+        for (const double hz : { 220.0, 3000.0, 9000.0, 15000.0 })
+            for (const bool blocks : { false, true })
+            {
+                // Away from the first anchor by 1 %, then on within the
+                // window of the new one.
+                std::vector<double> moved(64);
+                for (size_t i = 0; i < moved.size(); ++i)
+                    moved[i] = hz * (1.01 + 0.0004 * static_cast<double>(i) / static_cast<double>(moved.size() - 1));
+                Osc stayed, left;
+                for (Osc* o : { &stayed, &left })
+                {
+                    o->prepare(48000.0);
+                    o->setWaveform(Osc::Waveform::Triangle);
+                    o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                    o->setFrequency(hz);
+                    o->reset();
+                }
+                stayed.setFrequency(moved.front());
+                stayed.setFrequency(moved.back());
+                if (way == 1)
+                    left.setTriangleShape(Osc::TriangleShape::Linear);
+                else
+                    left.setAntiAliasing(Osc::AntiAliasing::MinBLEP);
+                if (way == 2)
+                {
+                    std::vector<double> played(moved.size());
+                    left.processBlock(played.data(), played.size(), moved.data());
+                }
+                else
+                {
+                    left.setFrequency(moved.front());
+                    left.setFrequency(moved.back());
+                }
+                if (way == 1)
+                    left.setTriangleShape(Osc::TriangleShape::Analog);
+                else
+                    left.setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                stayed.reset();
+                left.reset();
+                std::vector<double> a(2048), b(2048);
+                if (blocks)
+                {
+                    for (size_t at = 0; at < a.size(); at += 64)
+                    {
+                        stayed.processBlock(a.data() + at, 64);
+                        left.processBlock(b.data() + at, 64);
+                    }
+                }
+                else
+                {
+                    for (size_t n = 0; n < a.size(); ++n)
+                    {
+                        a[n] = stayed.getNextSample();
+                        b[n] = left.getNextSample();
+                    }
+                }
+                for (size_t n = 0; n < a.size(); ++n)
+                    if (a[n] != b[n]) ++differing;
+            }
+    std::cout << "  triangle decay after the table or the line, samples that differ: " << differing << "\n";
+    EXPECT_EQ(differing, 0L);
+}
+
 // getNextSample() takes its way from one byte kept with the settings (the
 // waveform, the correction, hard sync, the sum of harmonics). After any of
 // them changes and a reset(), it must give what an oscillator set that way

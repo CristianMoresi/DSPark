@@ -401,6 +401,23 @@ public:
         releaseLoop_ = false;
     }
 
+    /**
+     * @brief Starts reading a zone from `position`, in recording samples
+     *        (clamped to the recording), as start() does from the zone's
+     *        start offset. The zone's loop is not followed: the reader ends
+     *        at the end of the recording (a grain of a granular source).
+     */
+    void startAt(const SampleZoneData<T>& z, double ratio, double position) noexcept
+    {
+        start(z, ratio);
+        const double first = static_cast<double>(z.start);
+        const double last = std::max(first, static_cast<double>(z.length - 1));
+        const double at = std::min(std::max(position, first), last);
+        pos_ = at;
+        jIn_ = static_cast<int64_t>(at);
+        loopEngaged_ = false;
+    }
+
     /** @brief The key is released: a Sustain loop plays on past its end. */
     void release() noexcept
     {

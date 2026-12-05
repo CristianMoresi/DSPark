@@ -5,9 +5,11 @@
 
 /**
  * @file Synthesizer.h
- * @brief Polyphonic synthesizer: analog-style, FM and wavetable engines, a
- *        sample source, per-voice filter, envelopes, LFOs and a modulation
- *        matrix, with sample-accurate events and block-size invariant output.
+ * @brief Polyphonic synthesizer: analog-style, FM, wavetable, string, modal,
+ *        additive and granular engines, a sample source, two filters per
+ *        voice, envelopes, LFOs, drawn envelopes, a step sequencer and a
+ *        modulation matrix, with per-note expression, tuning tables,
+ *        sample-accurate events and block-size invariant output.
  *
  * One voice plays one note. Its sources are summed, filtered and amplified:
  *
@@ -15,10 +17,30 @@
  *   band-limited oscillators (Oscillator: sine, triangle, saw, pulse with
  *   width modulation, hard sync to the voice pitch; `osc.triangleShape`
  *   picks the triangle of these and of the sub-oscillator: the analog-style
- *   curve, the default, or straight segments); FM - four sine
- *   operators in the eight classic four-operator algorithms, feedback on
- *   operator 4, an ADSR per operator; Wavetable - two oscillators morphing
- *   across a WavetableBank (four built-in banks or a user bank).
+ *   curve, the default, or straight segments); oscillator 2 can move the
+ *   frequency of oscillator 1 through zero (`osc.fm`, in units of
+ *   oscillator 1's own frequency) and multiply it (`osc.ring`). FM - four
+ *   sine operators in the eight classic four-operator algorithms, feedback
+ *   on operator 4, an ADSR per operator. FM 6 - six operators in the
+ *   thirty-two classic six-operator algorithms (`fm6.algorithm`), the
+ *   feedback where each algorithm has it. Wavetable - two oscillators
+ *   morphing across a WavetableBank (four built-in banks or a user bank),
+ *   each with a warp of its phase (`wt1.warp`, `wt2.warp`: bend, squeeze,
+ *   sync, soft sync, phase distortion, formant); table 2 can push the phase
+ *   of table 1 (`osc.fm`, in cycles) and multiply it (`osc.ring`). String -
+ *   a plucked string: a delay line read through a cubic and a damping
+ *   filter whose own delay is taken off the line, so the note is in tune
+ *   whatever the damping; `string.decay` is the time the fundamental takes
+ *   to fall 60 dB, as far as the damping allows (the loop never gains).
+ *   Modal - sixteen resonators on the modes of a string, a bar, a membrane
+ *   or a bell (`modal.material`), struck at `modal.strike`. Additive - up
+ *   to 64 partials summed one by one, with a tilt, an odd/even balance and
+ *   the stretch of a stiff string; a partial fades out before it reaches
+ *   the Nyquist frequency. Granular - grains of the note's sample zone
+ *   under a raised cosine (`grain.size`, `grain.density`, `grain.position`,
+ *   `grain.spray`); without a zone for the note it is silent. The Engine
+ *   Color destination of the matrix moves the timbre of the string, modal
+ *   and additive engines.
  * - **Sources common to every engine**: a sub-oscillator one or two octaves
  *   down, white noise, and a sample source that plays the first loaded zone
  *   answering the key and velocity, through the same band-limited reader as
@@ -28,15 +50,33 @@
  *   source) per note, detuned symmetrically and spread across the stereo
  *   field, normalised by 1/sqrt(count).
  * - **Filter per voice**: ladder (LP24, LP12, BP12, HP24; saturating
- *   feedback, so resonance 1 self-oscillates at a bounded level) or state
- *   variable (LP, HP, BP at unit peak gain, notch; Q 0.5..50), with key
- *   tracking, an envelope amount in octaves scaled by velocity, and the
- *   cutoff interpolated every sample through the shared zero-delay-feedback
- *   kernels (detail/LadderZdf.h, detail/TptSvf.h).
+ *   feedback, so resonance 1 self-oscillates at a bounded level), state
+ *   variable (LP, HP, BP at unit peak gain, notch; Q 0.5..50), a diode
+ *   ladder and a K35 low-pass and high-pass (each self-oscillates at the
+ *   cutoff at resonance 1, at a bounded level), a two-pole filter of gentle
+ *   resonance that `filter.morph` takes from low-pass through a notch to
+ *   high-pass, a comb (the cutoff is its pitch, the resonance its feedback,
+ *   `filter.morph` its damping) and a formant filter (three band-passes on
+ *   the vowels A E I O U along `filter.morph`; the cutoff shifts them, 1000
+ *   Hz leaving them in place). All with key tracking, an envelope amount in
+ *   octaves scaled by velocity, and the cutoff interpolated every sample;
+ *   the ladder and the state-variable filters run on the shared
+ *   zero-delay-feedback kernels (detail/LadderZdf.h, detail/TptSvf.h).
+ *   `filter.fm` moves the cutoff at audio rate (a sine at `filter.fmRatio`
+ *   times the note's frequency, the depth in octaves), `filter.saturation`
+ *   drives the sources into a saturator ahead of the filter, and a second
+ *   state-variable filter (`filter2.type`) follows the first or runs beside
+ *   it (`filter.routing`).
  * - **Modulation**: envelope 1 drives the amplifier, envelope 2 the filter
- *   (filter.envAmount), envelope 3 is free; two LFOs (Lfo: seven shapes, Hz
- *   or tempo divisions, delay, fade-in, free-running or restarted per note);
- *   an eight-slot matrix (source x via x amount -> destination; amounts are
+ *   (filter.envAmount), envelope 3 is free; a pitch envelope
+ *   (`pitchEnv.amount` semitones, rising in its attack and falling back to
+ *   the note in its decay); four LFOs (Lfo: seven shapes, Hz or tempo
+ *   divisions, delay, fade-in, free-running or restarted per note); two
+ *   drawn envelopes of up to eight points (`mseg1`, `mseg2`), each point
+ *   reached in its time with its curve, with a loop between two points
+ *   while the key is held; a step sequencer of up to sixteen steps per
+ *   voice (`seq`), paced in Hz or tempo divisions, with glide;
+ *   a sixteen-slot matrix (source x via x amount -> destination; amounts are
  *   in the destination's unit: semitones for pitch, octaves for cutoff and
  *   LFO rate, linear units for levels, width, position, resonance, pan and
  *   the amplifier's gain factor).
@@ -47,6 +87,13 @@
  *   that retriggers or changes sample zone restarts the sample source through
  *   the same fade; sustain pedal; analog drift (AnalogRandom) of pitch and
  *   cutoff.
+ * - **Expression and tuning**: a note started with noteOnChannel() takes
+ *   the pitch bend, the pressure and the timbre of its channel alone
+ *   (setNotePitchBend() scaled by `mpe.bendRange`, setNotePressure(),
+ *   setNoteTimbre(): the member channels of MIDI polyphonic expression);
+ *   pressure and timbre are matrix sources. setTuning() retunes the
+ *   keyboard from a synthesizer::Tuning, which reads Scala scale and
+ *   keyboard mapping text.
  *
  * Timing and determinism: events carry a sample offset into the next block
  * and apply at that sample. Modulation is evaluated every kControlPeriod
@@ -67,14 +114,20 @@
  * reported latency (getLatency()) is an integer: 64 samples at 2x and 68 at
  * 4x. Changing the factor stops the sounding voices.
  *
+ * Memory: prepare() reserves, besides the voices and their sample readers,
+ * three delay lines per voice for the string engine and the comb filter,
+ * each the power of two that holds four times the sample rate over 27.5 Hz
+ * (8192 samples at 48 kHz).
+ *
  * Output: stereo on the first two channels of the view (a single channel
  * receives the mean); further channels are silent. No limiting is applied:
  * leave headroom for chords (master.volume, default -6 dB).
  *
  * Threading:
  * - prepare(): setup thread (allocates; not concurrent with anything else).
- * - setParameter() / setTempo(): any thread, lock free (relaxed atomics read
- *   at the start of every block).
+ * - setParameter() / setTempo() / setTuning() / clearTuning(): any thread,
+ *   lock free (relaxed atomics; the parameters are read at the start of
+ *   every block, the tuning by each note as it starts).
  * - setSampleZones() / loadSample() / clearSampleZones() /
  *   loadUserWavetable(): control thread, one at a time. They build the new
  *   content off the audio thread and hand it over through a lock-free
@@ -129,25 +182,36 @@ namespace dspark {
  */
 namespace synthesizer {
 
-enum class Engine { Analog, Fm, Wavetable };
+enum class Engine { Analog, Fm, Wavetable, Fm6, String, Modal, Additive, Granular };
 enum class VoiceMode { Poly, Mono, Legato };
 enum class GlideMode { Always, Legato };
 enum class PhaseMode { Reset, Random };
 enum class OscWave { Sine, Triangle, Saw, Pulse };
 enum class TriangleShape { Analog, Linear };
 enum class SubWave { Square, Triangle, Sine };
-enum class FilterType { Off, LadderLp24, LadderLp12, LadderBp12, LadderHp24, SvfLp, SvfHp, SvfBp, SvfNotch };
+enum class FilterType
+{
+    Off, LadderLp24, LadderLp12, LadderBp12, LadderHp24, SvfLp, SvfHp, SvfBp, SvfNotch,
+    DiodeLp, K35Lp, K35Hp, Sem, Comb, Formant
+};
+enum class Filter2Type { Off, Lp, Hp, Bp, Notch };
+enum class FilterRouting { Serial, Parallel };
+enum class WarpMode { Off, Bend, Squeeze, Sync, SoftSync, PhaseDistortion, Formant };
+enum class ModalMaterial { String, Bar, Membrane, Bell };
 enum class LfoMode { Free, Retrigger };
 
-/** @brief Modulation sources (values: velocity, pressure, wheel, expression
- *  and breath 0..1; key (key - 60) / 60; bend, LFOs and random -1..1;
- *  envelopes 0..1). */
+/** @brief Modulation sources (values: velocity, pressure, wheel, expression,
+ *  breath and timbre 0..1; key (key - 60) / 60; bend, note bend, LFOs, the
+ *  drawn envelopes, the sequencer and random -1..1; envelopes 0..1). Timbre
+ *  and Note Bend are the per-note controllers of setNoteTimbre() and
+ *  setNotePitchBend(). */
 enum class ModSource
 {
     None, Velocity, ReleaseVelocity, Key, ModWheel, Pressure, PitchBend,
-    Expression, Breath, Lfo1, Lfo2, Env1, Env2, Env3, Random
+    Expression, Breath, Lfo1, Lfo2, Env1, Env2, Env3, Random,
+    Lfo3, Lfo4, Mseg1, Mseg2, Sequencer, Timbre, NoteBend
 };
-inline constexpr int kNumModSources = 15;
+inline constexpr int kNumModSources = 22;
 
 /** @brief Modulation destinations. OscN Pitch and OscN Level reach analog
  *  oscillator N and wavetable oscillator N; FM operators have their own.
@@ -158,9 +222,11 @@ enum class ModDest
     None, Pitch, Osc1Pitch, Osc2Pitch, Osc3Pitch, Osc1Level, Osc2Level, Osc3Level,
     SubLevel, NoiseLevel, SampleLevel, PulseWidth, WtPosition, Wt1Position, Wt2Position,
     Op1Level, Op2Level, Op3Level, Op4Level, FmFeedback, Cutoff, Resonance, Amp, Pan,
-    Lfo1Rate, Lfo2Rate
+    Lfo1Rate, Lfo2Rate,
+    Op5Level, Op6Level, Lfo3Rate, Lfo4Rate, OscFm, RingLevel, WtWarp, FilterMorph,
+    Filter2Cutoff, FilterFm, EngineColor
 };
-inline constexpr int kNumModDests = 26;
+inline constexpr int kNumModDests = 37;
 
 /** @brief Every parameter, in the order of the parameter table. */
 enum class Param : int
@@ -199,6 +265,41 @@ enum class Param : int
     Mod6Source, Mod6Via, Mod6Destination, Mod6Amount,
     Mod7Source, Mod7Via, Mod7Destination, Mod7Amount,
     Mod8Source, Mod8Via, Mod8Destination, Mod8Amount,
+    FilterMorph, FilterFm, FilterFmRatio, FilterSaturation, FilterRouting,
+    Filter2Type, Filter2Cutoff, Filter2Resonance,
+    OscFm, OscRing, Wt1Warp, Wt1WarpAmount, Wt2Warp, Wt2WarpAmount,
+    Fm6Algorithm,
+    Op5Ratio, Op5Detune, Op5Fixed, Op5Frequency, Op5Level, Op5Velocity, Op5KeyScale,
+    Op5Attack, Op5Decay, Op5Sustain, Op5Release,
+    Op6Ratio, Op6Detune, Op6Fixed, Op6Frequency, Op6Level, Op6Velocity, Op6KeyScale,
+    Op6Attack, Op6Decay, Op6Sustain, Op6Release,
+    PitchEnvAmount, PitchEnvAttack, PitchEnvDecay,
+    Lfo3Shape, Lfo3Rate, Lfo3Sync, Lfo3Division, Lfo3Delay, Lfo3FadeIn, Lfo3Phase, Lfo3Mode,
+    Lfo4Shape, Lfo4Rate, Lfo4Sync, Lfo4Division, Lfo4Delay, Lfo4FadeIn, Lfo4Phase, Lfo4Mode,
+    Mod9Source, Mod9Via, Mod9Destination, Mod9Amount,
+    Mod10Source, Mod10Via, Mod10Destination, Mod10Amount,
+    Mod11Source, Mod11Via, Mod11Destination, Mod11Amount,
+    Mod12Source, Mod12Via, Mod12Destination, Mod12Amount,
+    Mod13Source, Mod13Via, Mod13Destination, Mod13Amount,
+    Mod14Source, Mod14Via, Mod14Destination, Mod14Amount,
+    Mod15Source, Mod15Via, Mod15Destination, Mod15Amount,
+    Mod16Source, Mod16Via, Mod16Destination, Mod16Amount,
+    Mseg1Points, Mseg1Loop, Mseg1LoopStart, Mseg1LoopEnd,
+    Mseg1Time1, Mseg1Time2, Mseg1Time3, Mseg1Time4, Mseg1Time5, Mseg1Time6, Mseg1Time7, Mseg1Time8,
+    Mseg1Level1, Mseg1Level2, Mseg1Level3, Mseg1Level4, Mseg1Level5, Mseg1Level6, Mseg1Level7, Mseg1Level8,
+    Mseg1Curve1, Mseg1Curve2, Mseg1Curve3, Mseg1Curve4, Mseg1Curve5, Mseg1Curve6, Mseg1Curve7, Mseg1Curve8,
+    Mseg2Points, Mseg2Loop, Mseg2LoopStart, Mseg2LoopEnd,
+    Mseg2Time1, Mseg2Time2, Mseg2Time3, Mseg2Time4, Mseg2Time5, Mseg2Time6, Mseg2Time7, Mseg2Time8,
+    Mseg2Level1, Mseg2Level2, Mseg2Level3, Mseg2Level4, Mseg2Level5, Mseg2Level6, Mseg2Level7, Mseg2Level8,
+    Mseg2Curve1, Mseg2Curve2, Mseg2Curve3, Mseg2Curve4, Mseg2Curve5, Mseg2Curve6, Mseg2Curve7, Mseg2Curve8,
+    SeqSteps, SeqRate, SeqSync, SeqDivision, SeqGlide,
+    SeqStep1, SeqStep2, SeqStep3, SeqStep4, SeqStep5, SeqStep6, SeqStep7, SeqStep8,
+    SeqStep9, SeqStep10, SeqStep11, SeqStep12, SeqStep13, SeqStep14, SeqStep15, SeqStep16,
+    MpeBendRange,
+    StringDamping, StringBrightness, StringPick, StringDecay,
+    ModalMaterial, ModalDecay, ModalBrightness, ModalStrike,
+    AdditivePartials, AdditiveTilt, AdditiveOddEven, AdditiveStretch,
+    GrainSize, GrainDensity, GrainPosition, GrainSpray,
     Count
 };
 inline constexpr int kNumParams = static_cast<int>(Param::Count);
@@ -225,10 +326,18 @@ struct ParamInfo
 };
 
 inline constexpr int kMaxUnison = 8;
-inline constexpr int kModSlots = 8;
+inline constexpr int kModSlots = 16;
+inline constexpr int kNumLfos = 4;
+inline constexpr int kNumOperators = 6;
+inline constexpr int kNumMsegs = 2;
+inline constexpr int kMsegPoints = 8;
+inline constexpr int kSeqSteps = 16;
+inline constexpr int kMaxPartials = 64;
+inline constexpr int kNumModes = 16;
 inline constexpr int kMaxPolyphony = 64;
 
-inline constexpr const char* kEngineLabels[] = { "Analog", "FM", "Wavetable" };
+inline constexpr const char* kEngineLabels[] = {
+    "Analog", "FM", "Wavetable", "FM 6", "String", "Modal", "Additive", "Granular" };
 inline constexpr const char* kVoiceModeLabels[] = { "Poly", "Mono", "Legato" };
 inline constexpr const char* kGlideModeLabels[] = { "Always", "Legato" };
 inline constexpr const char* kPhaseLabels[] = { "Reset", "Random" };
@@ -243,7 +352,16 @@ inline constexpr const char* kAlgorithmLabels[] = {
 inline constexpr const char* kBankLabels[] = { "Basic", "Harmonic", "Formant", "FM", "User" };
 inline constexpr const char* kFilterLabels[] = {
     "Off", "Ladder LP24", "Ladder LP12", "Ladder BP12", "Ladder HP24",
-    "SVF LP", "SVF HP", "SVF BP", "SVF Notch" };
+    "SVF LP", "SVF HP", "SVF BP", "SVF Notch",
+    "Diode Ladder", "K35 LP", "K35 HP", "SEM", "Comb", "Formant" };
+inline constexpr const char* kFilter2Labels[] = { "Off", "LP", "HP", "BP", "Notch" };
+inline constexpr const char* kRoutingLabels[] = { "Serial", "Parallel" };
+inline constexpr const char* kWarpLabels[] = {
+    "Off", "Bend", "Squeeze", "Sync", "Soft Sync", "Phase Distortion", "Formant" };
+inline constexpr const char* kMaterialLabels[] = { "String", "Bar", "Membrane", "Bell" };
+inline constexpr const char* kAlgorithm6Labels[] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32" };
 inline constexpr const char* kLfoShapeLabels[] = {
     "Sine", "Triangle", "Saw Up", "Saw Down", "Square", "Sample and Hold", "Smooth Random" };
 inline constexpr const char* kDivisionLabels[] = {
@@ -252,13 +370,16 @@ inline constexpr const char* kDivisionLabels[] = {
 inline constexpr const char* kLfoModeLabels[] = { "Free", "Retrigger" };
 inline constexpr const char* kModSourceLabels[] = {
     "None", "Velocity", "Release Velocity", "Key", "Mod Wheel", "Pressure", "Pitch Bend",
-    "Expression", "Breath", "LFO 1", "LFO 2", "Env 1", "Env 2", "Env 3", "Random" };
+    "Expression", "Breath", "LFO 1", "LFO 2", "Env 1", "Env 2", "Env 3", "Random",
+    "LFO 3", "LFO 4", "MSEG 1", "MSEG 2", "Sequencer", "Timbre", "Note Bend" };
 inline constexpr const char* kModDestLabels[] = {
     "None", "Pitch", "Osc 1 Pitch", "Osc 2 Pitch", "Osc 3 Pitch", "Osc 1 Level",
     "Osc 2 Level", "Osc 3 Level", "Sub Level", "Noise Level", "Sample Level",
     "Pulse Width", "WT Position", "WT 1 Position", "WT 2 Position", "Op 1 Level",
     "Op 2 Level", "Op 3 Level", "Op 4 Level", "FM Feedback", "Cutoff", "Resonance",
-    "Amp", "Pan", "LFO 1 Rate", "LFO 2 Rate" };
+    "Amp", "Pan", "LFO 1 Rate", "LFO 2 Rate",
+    "Op 5 Level", "Op 6 Level", "LFO 3 Rate", "LFO 4 Rate", "Osc FM", "Ring Level",
+    "WT Warp", "Filter Morph", "Filter 2 Cutoff", "Filter FM", "Engine Color" };
 
 namespace table {
 constexpr ParamInfo cont(Param p, const char* id, const char* name, float lo, float hi,
@@ -471,6 +592,196 @@ inline constexpr std::array<ParamInfo, kNumParams> kParams = {{
     table::choice(Param::Mod8Via, "mod8.via", "Mod 8 Via", kModSourceLabels, 0),
     table::choice(Param::Mod8Destination, "mod8.destination", "Mod 8 Destination", kModDestLabels, 0),
     table::cont(Param::Mod8Amount, "mod8.amount", "Mod 8 Amount", -48.0f, 48.0f, 0.0f, ""),
+
+    table::cont(Param::FilterMorph, "filter.morph", "Filter Morph", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::FilterFm, "filter.fm", "Filter FM", 0.0f, 4.0f, 0.0f, "oct"),
+    table::cont(Param::FilterFmRatio, "filter.fmRatio", "Filter FM Ratio", 0.25f, 16.0f, 1.0f, ""),
+    table::cont(Param::FilterSaturation, "filter.saturation", "Filter Saturation", 0.0f, 1.0f, 0.0f, ""),
+    table::choice(Param::FilterRouting, "filter.routing", "Filter Routing", kRoutingLabels, 0),
+    table::choice(Param::Filter2Type, "filter2.type", "Filter 2 Type", kFilter2Labels, 0),
+    table::cont(Param::Filter2Cutoff, "filter2.cutoff", "Filter 2 Cutoff", 20.0f, 20000.0f, 20000.0f, "Hz"),
+    table::cont(Param::Filter2Resonance, "filter2.resonance", "Filter 2 Resonance", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::OscFm, "osc.fm", "Osc 2 to 1 FM", 0.0f, 4.0f, 0.0f, ""),
+    table::cont(Param::OscRing, "osc.ring", "Ring Level", 0.0f, 1.0f, 0.0f, ""),
+    table::choice(Param::Wt1Warp, "wt1.warp", "WT 1 Warp", kWarpLabels, 0),
+    table::cont(Param::Wt1WarpAmount, "wt1.warpAmount", "WT 1 Warp Amount", 0.0f, 1.0f, 0.0f, ""),
+    table::choice(Param::Wt2Warp, "wt2.warp", "WT 2 Warp", kWarpLabels, 0),
+    table::cont(Param::Wt2WarpAmount, "wt2.warpAmount", "WT 2 Warp Amount", 0.0f, 1.0f, 0.0f, ""),
+
+    table::choice(Param::Fm6Algorithm, "fm6.algorithm", "FM 6 Algorithm", kAlgorithm6Labels, 0),
+    table::cont(Param::Op5Ratio, "op5.ratio", "Op 5 Ratio", 0.25f, 32.0f, 1.0f, ""),
+    table::cont(Param::Op5Detune, "op5.detune", "Op 5 Detune", -100.0f, 100.0f, 0.0f, "cents"),
+    table::toggle(Param::Op5Fixed, "op5.fixed", "Op 5 Fixed", false),
+    table::cont(Param::Op5Frequency, "op5.frequency", "Op 5 Frequency", 1.0f, 20000.0f, 440.0f, "Hz"),
+    table::cont(Param::Op5Level, "op5.level", "Op 5 Level", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Op5Velocity, "op5.velocity", "Op 5 Velocity", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Op5KeyScale, "op5.keyScale", "Op 5 Key Scale", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Op5Attack, "op5.attack", "Op 5 Attack", 0.0f, 20000.0f, 1.0f, "ms"),
+    table::cont(Param::Op5Decay, "op5.decay", "Op 5 Decay", 0.0f, 20000.0f, 500.0f, "ms"),
+    table::cont(Param::Op5Sustain, "op5.sustain", "Op 5 Sustain", 0.0f, 1.0f, 1.0f, ""),
+    table::cont(Param::Op5Release, "op5.release", "Op 5 Release", 0.0f, 20000.0f, 300.0f, "ms"),
+    table::cont(Param::Op6Ratio, "op6.ratio", "Op 6 Ratio", 0.25f, 32.0f, 1.0f, ""),
+    table::cont(Param::Op6Detune, "op6.detune", "Op 6 Detune", -100.0f, 100.0f, 0.0f, "cents"),
+    table::toggle(Param::Op6Fixed, "op6.fixed", "Op 6 Fixed", false),
+    table::cont(Param::Op6Frequency, "op6.frequency", "Op 6 Frequency", 1.0f, 20000.0f, 440.0f, "Hz"),
+    table::cont(Param::Op6Level, "op6.level", "Op 6 Level", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Op6Velocity, "op6.velocity", "Op 6 Velocity", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Op6KeyScale, "op6.keyScale", "Op 6 Key Scale", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Op6Attack, "op6.attack", "Op 6 Attack", 0.0f, 20000.0f, 1.0f, "ms"),
+    table::cont(Param::Op6Decay, "op6.decay", "Op 6 Decay", 0.0f, 20000.0f, 500.0f, "ms"),
+    table::cont(Param::Op6Sustain, "op6.sustain", "Op 6 Sustain", 0.0f, 1.0f, 1.0f, ""),
+    table::cont(Param::Op6Release, "op6.release", "Op 6 Release", 0.0f, 20000.0f, 300.0f, "ms"),
+    table::cont(Param::PitchEnvAmount, "pitchEnv.amount", "Pitch Env Amount", -48.0f, 48.0f, 0.0f, "st"),
+    table::cont(Param::PitchEnvAttack, "pitchEnv.attack", "Pitch Env Attack", 0.0f, 20000.0f, 0.0f, "ms"),
+    table::cont(Param::PitchEnvDecay, "pitchEnv.decay", "Pitch Env Decay", 0.0f, 20000.0f, 200.0f, "ms"),
+
+    table::choice(Param::Lfo3Shape, "lfo3.shape", "LFO 3 Shape", kLfoShapeLabels, 0),
+    table::cont(Param::Lfo3Rate, "lfo3.rate", "LFO 3 Rate", 0.01f, 100.0f, 5.0f, "Hz"),
+    table::toggle(Param::Lfo3Sync, "lfo3.sync", "LFO 3 Tempo Sync", false),
+    table::choice(Param::Lfo3Division, "lfo3.division", "LFO 3 Division", kDivisionLabels, 8),
+    table::cont(Param::Lfo3Delay, "lfo3.delay", "LFO 3 Delay", 0.0f, 10000.0f, 0.0f, "ms"),
+    table::cont(Param::Lfo3FadeIn, "lfo3.fadeIn", "LFO 3 Fade In", 0.0f, 10000.0f, 0.0f, "ms"),
+    table::cont(Param::Lfo3Phase, "lfo3.phase", "LFO 3 Phase", 0.0f, 1.0f, 0.0f, ""),
+    table::choice(Param::Lfo3Mode, "lfo3.mode", "LFO 3 Mode", kLfoModeLabels, 1),
+    table::choice(Param::Lfo4Shape, "lfo4.shape", "LFO 4 Shape", kLfoShapeLabels, 0),
+    table::cont(Param::Lfo4Rate, "lfo4.rate", "LFO 4 Rate", 0.01f, 100.0f, 5.0f, "Hz"),
+    table::toggle(Param::Lfo4Sync, "lfo4.sync", "LFO 4 Tempo Sync", false),
+    table::choice(Param::Lfo4Division, "lfo4.division", "LFO 4 Division", kDivisionLabels, 8),
+    table::cont(Param::Lfo4Delay, "lfo4.delay", "LFO 4 Delay", 0.0f, 10000.0f, 0.0f, "ms"),
+    table::cont(Param::Lfo4FadeIn, "lfo4.fadeIn", "LFO 4 Fade In", 0.0f, 10000.0f, 0.0f, "ms"),
+    table::cont(Param::Lfo4Phase, "lfo4.phase", "LFO 4 Phase", 0.0f, 1.0f, 0.0f, ""),
+    table::choice(Param::Lfo4Mode, "lfo4.mode", "LFO 4 Mode", kLfoModeLabels, 1),
+
+    table::choice(Param::Mod9Source, "mod9.source", "Mod 9 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod9Via, "mod9.via", "Mod 9 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod9Destination, "mod9.destination", "Mod 9 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod9Amount, "mod9.amount", "Mod 9 Amount", -48.0f, 48.0f, 0.0f, ""),
+    table::choice(Param::Mod10Source, "mod10.source", "Mod 10 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod10Via, "mod10.via", "Mod 10 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod10Destination, "mod10.destination", "Mod 10 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod10Amount, "mod10.amount", "Mod 10 Amount", -48.0f, 48.0f, 0.0f, ""),
+    table::choice(Param::Mod11Source, "mod11.source", "Mod 11 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod11Via, "mod11.via", "Mod 11 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod11Destination, "mod11.destination", "Mod 11 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod11Amount, "mod11.amount", "Mod 11 Amount", -48.0f, 48.0f, 0.0f, ""),
+    table::choice(Param::Mod12Source, "mod12.source", "Mod 12 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod12Via, "mod12.via", "Mod 12 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod12Destination, "mod12.destination", "Mod 12 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod12Amount, "mod12.amount", "Mod 12 Amount", -48.0f, 48.0f, 0.0f, ""),
+    table::choice(Param::Mod13Source, "mod13.source", "Mod 13 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod13Via, "mod13.via", "Mod 13 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod13Destination, "mod13.destination", "Mod 13 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod13Amount, "mod13.amount", "Mod 13 Amount", -48.0f, 48.0f, 0.0f, ""),
+    table::choice(Param::Mod14Source, "mod14.source", "Mod 14 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod14Via, "mod14.via", "Mod 14 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod14Destination, "mod14.destination", "Mod 14 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod14Amount, "mod14.amount", "Mod 14 Amount", -48.0f, 48.0f, 0.0f, ""),
+    table::choice(Param::Mod15Source, "mod15.source", "Mod 15 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod15Via, "mod15.via", "Mod 15 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod15Destination, "mod15.destination", "Mod 15 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod15Amount, "mod15.amount", "Mod 15 Amount", -48.0f, 48.0f, 0.0f, ""),
+    table::choice(Param::Mod16Source, "mod16.source", "Mod 16 Source", kModSourceLabels, 0),
+    table::choice(Param::Mod16Via, "mod16.via", "Mod 16 Via", kModSourceLabels, 0),
+    table::choice(Param::Mod16Destination, "mod16.destination", "Mod 16 Destination", kModDestLabels, 0),
+    table::cont(Param::Mod16Amount, "mod16.amount", "Mod 16 Amount", -48.0f, 48.0f, 0.0f, ""),
+
+    table::integer(Param::Mseg1Points, "mseg1.points", "MSEG 1 Points", 1, 8, 2, ""),
+    table::toggle(Param::Mseg1Loop, "mseg1.loop", "MSEG 1 Loop", false),
+    table::integer(Param::Mseg1LoopStart, "mseg1.loopStart", "MSEG 1 Loop Start", 1, 8, 1, ""),
+    table::integer(Param::Mseg1LoopEnd, "mseg1.loopEnd", "MSEG 1 Loop End", 1, 8, 2, ""),
+    table::cont(Param::Mseg1Time1, "mseg1.time1", "MSEG 1 Time 1", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Time2, "mseg1.time2", "MSEG 1 Time 2", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Time3, "mseg1.time3", "MSEG 1 Time 3", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Time4, "mseg1.time4", "MSEG 1 Time 4", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Time5, "mseg1.time5", "MSEG 1 Time 5", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Time6, "mseg1.time6", "MSEG 1 Time 6", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Time7, "mseg1.time7", "MSEG 1 Time 7", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Time8, "mseg1.time8", "MSEG 1 Time 8", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg1Level1, "mseg1.level1", "MSEG 1 Level 1", -1.0f, 1.0f, 1.0f, ""),
+    table::cont(Param::Mseg1Level2, "mseg1.level2", "MSEG 1 Level 2", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Level3, "mseg1.level3", "MSEG 1 Level 3", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Level4, "mseg1.level4", "MSEG 1 Level 4", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Level5, "mseg1.level5", "MSEG 1 Level 5", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Level6, "mseg1.level6", "MSEG 1 Level 6", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Level7, "mseg1.level7", "MSEG 1 Level 7", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Level8, "mseg1.level8", "MSEG 1 Level 8", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve1, "mseg1.curve1", "MSEG 1 Curve 1", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve2, "mseg1.curve2", "MSEG 1 Curve 2", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve3, "mseg1.curve3", "MSEG 1 Curve 3", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve4, "mseg1.curve4", "MSEG 1 Curve 4", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve5, "mseg1.curve5", "MSEG 1 Curve 5", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve6, "mseg1.curve6", "MSEG 1 Curve 6", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve7, "mseg1.curve7", "MSEG 1 Curve 7", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg1Curve8, "mseg1.curve8", "MSEG 1 Curve 8", -1.0f, 1.0f, 0.0f, ""),
+    table::integer(Param::Mseg2Points, "mseg2.points", "MSEG 2 Points", 1, 8, 2, ""),
+    table::toggle(Param::Mseg2Loop, "mseg2.loop", "MSEG 2 Loop", false),
+    table::integer(Param::Mseg2LoopStart, "mseg2.loopStart", "MSEG 2 Loop Start", 1, 8, 1, ""),
+    table::integer(Param::Mseg2LoopEnd, "mseg2.loopEnd", "MSEG 2 Loop End", 1, 8, 2, ""),
+    table::cont(Param::Mseg2Time1, "mseg2.time1", "MSEG 2 Time 1", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Time2, "mseg2.time2", "MSEG 2 Time 2", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Time3, "mseg2.time3", "MSEG 2 Time 3", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Time4, "mseg2.time4", "MSEG 2 Time 4", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Time5, "mseg2.time5", "MSEG 2 Time 5", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Time6, "mseg2.time6", "MSEG 2 Time 6", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Time7, "mseg2.time7", "MSEG 2 Time 7", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Time8, "mseg2.time8", "MSEG 2 Time 8", 0.0f, 20000.0f, 100.0f, "ms"),
+    table::cont(Param::Mseg2Level1, "mseg2.level1", "MSEG 2 Level 1", -1.0f, 1.0f, 1.0f, ""),
+    table::cont(Param::Mseg2Level2, "mseg2.level2", "MSEG 2 Level 2", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Level3, "mseg2.level3", "MSEG 2 Level 3", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Level4, "mseg2.level4", "MSEG 2 Level 4", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Level5, "mseg2.level5", "MSEG 2 Level 5", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Level6, "mseg2.level6", "MSEG 2 Level 6", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Level7, "mseg2.level7", "MSEG 2 Level 7", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Level8, "mseg2.level8", "MSEG 2 Level 8", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve1, "mseg2.curve1", "MSEG 2 Curve 1", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve2, "mseg2.curve2", "MSEG 2 Curve 2", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve3, "mseg2.curve3", "MSEG 2 Curve 3", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve4, "mseg2.curve4", "MSEG 2 Curve 4", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve5, "mseg2.curve5", "MSEG 2 Curve 5", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve6, "mseg2.curve6", "MSEG 2 Curve 6", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve7, "mseg2.curve7", "MSEG 2 Curve 7", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::Mseg2Curve8, "mseg2.curve8", "MSEG 2 Curve 8", -1.0f, 1.0f, 0.0f, ""),
+
+    table::integer(Param::SeqSteps, "seq.steps", "Sequencer Steps", 1, 16, 8, ""),
+    table::cont(Param::SeqRate, "seq.rate", "Sequencer Rate", 0.01f, 100.0f, 2.0f, "Hz"),
+    table::toggle(Param::SeqSync, "seq.sync", "Sequencer Tempo Sync", false),
+    table::choice(Param::SeqDivision, "seq.division", "Sequencer Division", kDivisionLabels, 8),
+    table::cont(Param::SeqGlide, "seq.glide", "Sequencer Glide", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep1, "seq.step1", "Sequencer Step 1", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep2, "seq.step2", "Sequencer Step 2", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep3, "seq.step3", "Sequencer Step 3", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep4, "seq.step4", "Sequencer Step 4", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep5, "seq.step5", "Sequencer Step 5", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep6, "seq.step6", "Sequencer Step 6", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep7, "seq.step7", "Sequencer Step 7", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep8, "seq.step8", "Sequencer Step 8", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep9, "seq.step9", "Sequencer Step 9", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep10, "seq.step10", "Sequencer Step 10", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep11, "seq.step11", "Sequencer Step 11", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep12, "seq.step12", "Sequencer Step 12", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep13, "seq.step13", "Sequencer Step 13", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep14, "seq.step14", "Sequencer Step 14", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep15, "seq.step15", "Sequencer Step 15", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::SeqStep16, "seq.step16", "Sequencer Step 16", -1.0f, 1.0f, 0.0f, ""),
+
+    table::integer(Param::MpeBendRange, "mpe.bendRange", "Note Bend Range", 0, 96, 48, "st"),
+
+    table::cont(Param::StringDamping, "string.damping", "String Damping", 0.0f, 1.0f, 0.3f, ""),
+    table::cont(Param::StringBrightness, "string.brightness", "String Brightness", 0.0f, 1.0f, 0.7f, ""),
+    table::cont(Param::StringPick, "string.pick", "String Pick Position", 0.02f, 0.5f, 0.2f, ""),
+    table::cont(Param::StringDecay, "string.decay", "String Decay", 50.0f, 20000.0f, 3000.0f, "ms"),
+    table::choice(Param::ModalMaterial, "modal.material", "Modal Material", kMaterialLabels, 1),
+    table::cont(Param::ModalDecay, "modal.decay", "Modal Decay", 50.0f, 20000.0f, 2000.0f, "ms"),
+    table::cont(Param::ModalBrightness, "modal.brightness", "Modal Brightness", 0.0f, 1.0f, 0.5f, ""),
+    table::cont(Param::ModalStrike, "modal.strike", "Modal Strike Position", 0.02f, 0.5f, 0.2f, ""),
+    table::integer(Param::AdditivePartials, "additive.partials", "Additive Partials", 1, 64, 32, ""),
+    table::cont(Param::AdditiveTilt, "additive.tilt", "Additive Tilt", 0.0f, 3.0f, 1.0f, ""),
+    table::cont(Param::AdditiveOddEven, "additive.oddEven", "Additive Odd Even", -1.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::AdditiveStretch, "additive.stretch", "Additive Stretch", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::GrainSize, "grain.size", "Grain Size", 5.0f, 500.0f, 80.0f, "ms"),
+    table::cont(Param::GrainDensity, "grain.density", "Grain Density", 1.0f, 200.0f, 25.0f, "Hz"),
+    table::cont(Param::GrainPosition, "grain.position", "Grain Position", 0.0f, 1.0f, 0.0f, ""),
+    table::cont(Param::GrainSpray, "grain.spray", "Grain Spray", 0.0f, 1.0f, 0.1f, ""),
 }};
 
 /** @brief True when the table is in Param order, ids are unique and every
@@ -500,12 +811,549 @@ static_assert(tableIsConsistent(), "Synthesizer parameter table out of order, du
     return -1;
 }
 
+/**
+ * @brief Keyboard tuning: the pitch of each of the 128 MIDI keys, from a
+ *        scale and a keyboard mapping in the Scala text formats.
+ *
+ * A new Tuning is twelve-tone equal temperament with key 69 at 440 Hz.
+ * loadScale() replaces the scale and loadKeyboardMapping() the way its
+ * degrees lie on the keys; each can be loaded, replaced or dropped without
+ * the other.
+ *
+ * **Scale (.scl text).** Lines whose first non-blank character is `!` are
+ * comments. The first other line is a description (any text, it may be
+ * empty), the next one the number of notes N (1 to 4096), and then come N
+ * pitches, one per line: a value written with a point is in cents and may
+ * be negative (`701.955`), any other is a ratio of positive integers
+ * (`3/2`, or `2` for 2/1). Text after the value is ignored. Degree 0 is 1/1
+ * and is not listed; the last pitch is the period the scale repeats at,
+ * which need not be an octave.
+ *
+ * **Keyboard mapping (.kbm text).** Comments as above, then one value per
+ * line, in this order: the size M of the map (0 to 1024; 0 is a linear
+ * mapping), the first and the last key to tune, the middle key (where scale
+ * degree 0, the first entry of the map, sits), the reference key, the
+ * frequency of the reference key in Hz, the formal octave (the scale degree
+ * that one repetition of the map spans) and up to M entries: the scale
+ * degree of each key of the pattern, or `x` for a key that does not sound.
+ * Entries left out at the end are `x`.
+ *
+ * Both texts may end their lines with LF, CR LF or CR. Blank lines are
+ * skipped (the description aside), and a line left over after the last
+ * pitch or the last entry makes the text malformed: its count does not
+ * describe it.
+ *
+ * Pitch of a key: with a linear mapping, key k plays the scale degree
+ * (k - middle) and the formal octave is not used: the scale repeats at its
+ * own size. With a map, it plays the entry at (k - middle) modulo M plus the
+ * formal octave for every whole repetition of the map between the two keys,
+ * and the pattern continues below the middle key. Degree d of a scale of N
+ * notes lies floor(d / N) periods, plus its own pitch inside the period,
+ * above degree 0. The frequency of a key is the reference frequency times
+ * 2^(c / 1200), where c is the cents from the reference key's degree up to
+ * its own. A reference key that the map leaves out takes the degree a
+ * linear mapping would give it (reference - middle), so that its frequency
+ * still places the scale; the key itself stays silent. Keys outside the
+ * first and last key and keys on an `x` are unmapped: they have no
+ * frequency, and a note should not start on them.
+ *
+ * Integers beyond a million in magnitude (a degree, a formal octave) are
+ * refused as malformed. A tuned pitch is kept within twenty octaves of
+ * 440 Hz, MIDI pitch -171 to 309, so every mapped key has a finite, positive
+ * frequency whatever the text holds.
+ *
+ * Threading: a plain value type without synchronization. loadScale() and
+ * loadKeyboardMapping() allocate and belong on a control thread; reset(),
+ * clearKeyboardMapping() and the queries do not allocate. The queries read
+ * tables that the other calls rewrite, so a Tuning shared between threads
+ * needs the caller's own hand-over; keyPitches() returns a copy for that.
+ */
+class Tuning
+{
+public:
+    /** @brief Twelve-tone equal temperament with key 69 at 440 Hz. */
+    Tuning() noexcept { rebuild(); }
+
+    /**
+     * @brief Returns to twelve-tone equal temperament with key 69 at 440 Hz:
+     *        the scale and the keyboard mapping are dropped. Does not
+     *        allocate.
+     */
+    void reset() noexcept
+    {
+        scaleCents_.clear();
+        clearKeyboardMapping();
+    }
+
+    /**
+     * @brief Replaces the scale with the one a Scala .scl text describes
+     *        (format in the class notes). The keyboard mapping stays.
+     *        Allocates: control thread.
+     * @param scl  The whole text of the file.
+     * @return False, the tuning unchanged, when the text is malformed: no
+     *         note count, a count outside 1 to 4096 or different from the
+     *         number of pitch lines, a ratio that is zero or negative, a
+     *         pitch further than a thousand octaves from 1/1, or a line that
+     *         is not a pitch.
+     */
+    [[nodiscard]] bool loadScale(std::string_view scl)
+    {
+        std::string_view rest = withoutByteOrderMark(scl);
+        std::string_view line;
+        if (!nextLine(rest, line, true)) return false;   // the description: any text
+        int notes = 0;
+        if (!nextLine(rest, line, false) || !parseInteger(line, notes)) return false;
+        if ((notes < 1) || (notes > kMaxScaleSize)) return false;
+
+        std::vector<double> parsed;
+        parsed.reserve(static_cast<size_t>(notes));
+        for (int i = 0; i < notes; ++i)
+        {
+            double pitchCents = 0.0;
+            if (!nextLine(rest, line, false) || !parsePitch(line, pitchCents)) return false;
+            parsed.push_back(pitchCents);
+        }
+        if (nextLine(rest, line, false)) return false;   // more pitches than the count
+
+        scaleCents_.swap(parsed);
+        rebuild();
+        return true;
+    }
+
+    /**
+     * @brief Replaces the keyboard mapping with the one a Scala .kbm text
+     *        describes (format in the class notes). The scale stays.
+     *        Allocates: control thread.
+     * @param kbm  The whole text of the file.
+     * @return False, the tuning unchanged, when the text is malformed: a
+     *         value missing or not a number, a map size outside 0 to 1024, a
+     *         key outside 0 to 127, a first key above the last, a reference
+     *         frequency that is not positive and finite, an entry that is
+     *         neither an integer nor `x`, or more entries than the map size.
+     */
+    [[nodiscard]] bool loadKeyboardMapping(std::string_view kbm)
+    {
+        std::string_view rest = withoutByteOrderMark(kbm);
+        std::string_view line;
+        const auto integer = [&rest, &line](int& out) noexcept {
+            return nextLine(rest, line, false) && parseInteger(line, out);
+        };
+        int mapSize = 0;
+        int firstKey = 0;
+        int lastKey = 0;
+        int middleKey = 0;
+        int referenceKey = 0;
+        int formalOctave = 0;
+        double referenceHz = 0.0;
+        if (!integer(mapSize) || !integer(firstKey) || !integer(lastKey)) return false;
+        if (!integer(middleKey) || !integer(referenceKey)) return false;
+        if (!nextLine(rest, line, false) || !parseFrequency(line, referenceHz)) return false;
+        if (!integer(formalOctave)) return false;
+
+        if ((mapSize < 0) || (mapSize > kMaxMapSize)) return false;
+        if (!isKey(firstKey) || !isKey(lastKey) || !isKey(middleKey) || !isKey(referenceKey)) return false;
+        if (firstKey > lastKey) return false;
+
+        std::vector<int> parsed(static_cast<size_t>(mapSize), kUnmapped);
+        for (int& entry : parsed)
+        {
+            if (!nextLine(rest, line, false)) break;   // entries left out at the end stay unmapped
+            if (!parseMapEntry(line, entry)) return false;
+        }
+        if (nextLine(rest, line, false)) return false;   // more entries than the map size
+
+        map_.swap(parsed);
+        firstKey_ = firstKey;
+        lastKey_ = lastKey;
+        middleKey_ = middleKey;
+        referenceKey_ = referenceKey;
+        referenceHz_ = referenceHz;
+        formalOctave_ = formalOctave;
+        rebuild();
+        return true;
+    }
+
+    /**
+     * @brief Returns to the default keyboard mapping: linear over every key,
+     *        scale degree 0 on key 60, key 69 at 440 Hz. The scale stays.
+     *        Does not allocate.
+     */
+    void clearKeyboardMapping() noexcept
+    {
+        map_.clear();
+        firstKey_ = 0;
+        lastKey_ = 127;
+        middleKey_ = 60;
+        referenceKey_ = 69;
+        referenceHz_ = 440.0;
+        formalOctave_ = 0;
+        rebuild();
+    }
+
+    /**
+     * @brief Whether a key sounds.
+     * @param key  MIDI key, clamped to 0..127.
+     * @return False for a key the mapping leaves out (`x`) or that lies
+     *         outside its first and last key.
+     */
+    [[nodiscard]] bool isMapped(int key) const noexcept { return hertz_[slot(key)] > 0.0; }
+
+    /**
+     * @brief Frequency of a key.
+     * @param key  MIDI key, clamped to 0..127.
+     * @return Hz; 0 for an unmapped key.
+     */
+    [[nodiscard]] double keyFrequency(int key) const noexcept { return hertz_[slot(key)]; }
+
+    /**
+     * @brief Pitch of a key on the equal-tempered MIDI scale where key 69 is
+     *        440 Hz: 69 + 12 log2(frequency / 440).
+     * @param key  MIDI key, clamped to 0..127.
+     * @return Fractional MIDI pitch; the key itself for an unmapped key.
+     */
+    [[nodiscard]] double keyPitch(int key) const noexcept { return pitch_[slot(key)]; }
+
+    /**
+     * @brief Number of notes in one period of the scale.
+     * @return The note count of the loaded scale; 12 without one.
+     */
+    [[nodiscard]] int scaleSize() const noexcept
+    {
+        return scaleCents_.empty() ? 12 : static_cast<int>(scaleCents_.size());
+    }
+
+    /**
+     * @brief The pitch of every key, as a table to hand to the audio thread.
+     * @return keyPitch() of keys 0 to 127, in float.
+     */
+    [[nodiscard]] std::array<float, 128> keyPitches() const noexcept
+    {
+        std::array<float, 128> pitches {};
+        for (size_t k = 0; k < pitches.size(); ++k) pitches[k] = static_cast<float>(pitch_[k]);
+        return pitches;
+    }
+
+private:
+    static constexpr int kMaxScaleSize = 4096;
+    static constexpr int kMaxMapSize = 1024;
+    // Largest magnitude of an integer in a text (a count, a key, a degree):
+    // with it the degree of any key, and its cents, stay far inside an int
+    // and a double.
+    static constexpr double kMaxInteger = 1.0e6;
+    // Furthest a pitch of a scale may lie from 1/1: a thousand octaves.
+    static constexpr double kMaxCents = 1.2e6;
+    // Decimals read after a point. The ones beyond change nothing a double
+    // holds at these magnitudes, and the divisor stays an exact power of ten.
+    static constexpr int kMaxDecimals = 20;
+    // Twenty octaves either side of 440 Hz (about 0.0004 Hz to 460 MHz).
+    static constexpr double kMinPitch = 69.0 - 240.0;
+    static constexpr double kMaxPitch = 69.0 + 240.0;
+    // Map entry of a key that does not sound.
+    static constexpr int kUnmapped = std::numeric_limits<int>::min();
+
+    static constexpr bool isKey(int key) noexcept { return (key >= 0) && (key <= 127); }
+    static constexpr bool isDigit(char c) noexcept { return (c >= '0') && (c <= '9'); }
+    static constexpr bool isBlank(char c) noexcept { return c == ' ' || c == '\t'; }
+
+    static size_t slot(int key) noexcept { return static_cast<size_t>(std::clamp(key, 0, 127)); }
+
+    // Quotient rounded towards minus infinity (divisor above 0), so that keys
+    // and degrees below the origin continue the pattern above it.
+    static constexpr int floorDiv(int value, int divisor) noexcept
+    {
+        const int quotient = value / divisor;
+        return (value % divisor < 0) ? quotient - 1 : quotient;
+    }
+
+    // -- Text ------------------------------------------------------------------
+
+    // A text saved as UTF-8 by some editors starts with a byte order mark,
+    // which would turn a first comment line into data.
+    static std::string_view withoutByteOrderMark(std::string_view text) noexcept
+    {
+        if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+        return text;
+    }
+
+    static size_t skipBlanks(std::string_view text, size_t pos) noexcept
+    {
+        while (pos < text.size() && isBlank(text[pos])) ++pos;
+        return pos;
+    }
+
+    // Takes the next line that is not a comment off the front of `rest`; the
+    // line ends at LF, CR LF or CR. Blank lines are skipped too unless
+    // `keepBlank` (the description of a scale may be empty). False at the end
+    // of the text.
+    static bool nextLine(std::string_view& rest, std::string_view& line, bool keepBlank) noexcept
+    {
+        while (!rest.empty())
+        {
+            const size_t end = rest.find_first_of("\r\n");
+            if (end == std::string_view::npos)
+            {
+                line = rest;
+                rest = std::string_view {};
+            }
+            else
+            {
+                line = rest.substr(0, end);
+                const bool twoBytes = rest[end] == '\r' && end + 1 < rest.size() && rest[end + 1] == '\n';
+                rest.remove_prefix(end + (twoBytes ? size_t { 2 } : size_t { 1 }));
+            }
+            const size_t first = skipBlanks(line, 0);
+            if (first == line.size())
+            {
+                if (keepBlank) return true;
+            }
+            else if (line[first] != '!')
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Reads a run of decimal digits at `pos` into `value` (times ten plus
+    // the digit: exact up to 2^53, rounded beyond) and returns how many.
+    static size_t readDigits(std::string_view text, size_t& pos, double& value) noexcept
+    {
+        size_t digits = 0;
+        while (pos < text.size() && isDigit(text[pos]))
+        {
+            value = value * 10.0 + static_cast<double>(text[pos] - '0');
+            ++pos;
+            ++digits;
+        }
+        return digits;
+    }
+
+    // Ten to a whole power by repeated multiplication: exact up to 10^22,
+    // which a library's pow() does not promise.
+    static double powerOfTen(int exponent) noexcept
+    {
+        double power = 1.0;
+        for (int i = 0; i < exponent; ++i) power *= 10.0;
+        return power;
+    }
+
+    // Reads "digits", "digits.digits", "digits." or ".digits" at `pos` as one
+    // integer, `mantissa`, and the number of `decimals` it carries: the value
+    // is the mantissa over ten to the decimals. With up to 15 digits both are
+    // exact, so that one division gives the double nearest to the text.
+    // False without a digit.
+    static bool readDecimal(std::string_view text, size_t& pos, double& mantissa, int& decimals,
+                            bool& hasPoint) noexcept
+    {
+        mantissa = 0.0;
+        decimals = 0;
+        size_t digits = readDigits(text, pos, mantissa);
+        hasPoint = pos < text.size() && text[pos] == '.';
+        if (hasPoint)
+        {
+            ++pos;
+            while (pos < text.size() && isDigit(text[pos]))
+            {
+                if (decimals < kMaxDecimals)
+                {
+                    mantissa = mantissa * 10.0 + static_cast<double>(text[pos] - '0');
+                    ++decimals;
+                }
+                ++pos;
+                ++digits;
+            }
+        }
+        return digits > 0;
+    }
+
+    // An integer at the start of the line (blanks and a sign allowed before
+    // it) that a blank or the end of the line follows; the rest is ignored.
+    // "100.0" and "9/8" are therefore not integers.
+    static bool parseInteger(std::string_view line, int& out) noexcept
+    {
+        size_t pos = skipBlanks(line, 0);
+        const bool negative = pos < line.size() && line[pos] == '-';
+        if (pos < line.size() && (line[pos] == '-' || line[pos] == '+')) ++pos;
+        double magnitude = 0.0;
+        if (readDigits(line, pos, magnitude) == 0) return false;
+        if (pos < line.size() && !isBlank(line[pos])) return false;
+        if (!(magnitude <= kMaxInteger)) return false;
+        out = static_cast<int>(negative ? -magnitude : magnitude);
+        return true;
+    }
+
+    // One pitch of a scale, in cents above 1/1. A value with a point is in
+    // cents and may carry a sign; any other is a ratio "a/b" or "a" of
+    // positive integers, blanks allowed around the slash. What follows the
+    // value is ignored, a point in that text included.
+    static bool parsePitch(std::string_view line, double& cents) noexcept
+    {
+        size_t pos = skipBlanks(line, 0);
+        const bool negative = pos < line.size() && line[pos] == '-';
+        if (pos < line.size() && (line[pos] == '-' || line[pos] == '+')) ++pos;
+        double mantissa = 0.0;
+        int decimals = 0;
+        bool hasPoint = false;
+        if (!readDecimal(line, pos, mantissa, decimals, hasPoint)) return false;
+        double value = 0.0;
+        if (hasPoint)
+        {
+            value = mantissa / powerOfTen(decimals);
+            if (negative) value = -value;
+        }
+        else
+        {
+            if (negative) return false;
+            double denominator = 1.0;
+            const size_t slash = skipBlanks(line, pos);
+            if (slash < line.size() && line[slash] == '/')
+            {
+                size_t next = skipBlanks(line, slash + 1);
+                double below = 0.0;
+                if (readDigits(line, next, below) > 0) denominator = below;
+                else if (slash == pos) return false;   // "5/" or "5/x": a ratio cut short
+            }
+            if (!(mantissa > 0.0) || !(denominator > 0.0)) return false;
+            value = 1200.0 * std::log2(mantissa / denominator);
+        }
+        if (!std::isfinite(value) || std::abs(value) > kMaxCents) return false;
+        cents = value;
+        return true;
+    }
+
+    // The reference frequency: a positive decimal number, a power of ten
+    // allowed after it ("4.4e2"). What follows is ignored.
+    static bool parseFrequency(std::string_view line, double& hz) noexcept
+    {
+        size_t pos = skipBlanks(line, 0);
+        if (pos < line.size() && line[pos] == '+') ++pos;
+        double mantissa = 0.0;
+        int decimals = 0;
+        bool hasPoint = false;
+        if (!readDecimal(line, pos, mantissa, decimals, hasPoint)) return false;
+        int exponent = -decimals;
+        if (pos < line.size() && (line[pos] == 'e' || line[pos] == 'E'))
+        {
+            size_t next = pos + 1;
+            const bool negative = next < line.size() && line[next] == '-';
+            if (next < line.size() && (line[next] == '-' || line[next] == '+')) ++next;
+            double power = 0.0;
+            if (readDigits(line, next, power) > 0)
+            {
+                // A power beyond 400 is kept at 400: the result is 0 or
+                // infinite either way, and both are refused below.
+                const int whole = static_cast<int>(std::min(power, 400.0));
+                exponent += negative ? -whole : whole;
+            }
+        }
+        // One multiplication or one division by a power of ten.
+        const double value = (exponent < 0) ? mantissa / powerOfTen(-exponent) : mantissa * powerOfTen(exponent);
+        if (!std::isfinite(value) || !(value > 0.0)) return false;
+        hz = value;
+        return true;
+    }
+
+    // One entry of the map: a scale degree, or "x" for a key left out.
+    static bool parseMapEntry(std::string_view line, int& entry) noexcept
+    {
+        const size_t pos = skipBlanks(line, 0);
+        if (pos < line.size() && (line[pos] == 'x' || line[pos] == 'X'))
+        {
+            entry = kUnmapped;
+            return true;
+        }
+        return parseInteger(line, entry);
+    }
+
+    // -- Pitch -----------------------------------------------------------------
+
+    // Cents of any scale degree above degree 0: whole periods plus the pitch
+    // of its step inside the period.
+    [[nodiscard]] double degreeCents(int degree) const noexcept
+    {
+        if (scaleCents_.empty()) return 100.0 * static_cast<double>(degree);
+        const int size = static_cast<int>(scaleCents_.size());
+        const int periods = floorDiv(degree, size);
+        const int step = degree - periods * size;
+        const double inside = (step == 0) ? 0.0 : scaleCents_[static_cast<size_t>(step - 1)];
+        return static_cast<double>(periods) * scaleCents_.back() + inside;
+    }
+
+    // Scale degree the mapping puts on a key, the first and last key not
+    // considered. False when the key's entry is "x".
+    [[nodiscard]] bool keyDegree(int key, int& degree) const noexcept
+    {
+        const int offset = key - middleKey_;
+        if (map_.empty())
+        {
+            degree = offset;
+            return true;
+        }
+        const int size = static_cast<int>(map_.size());
+        const int repetition = floorDiv(offset, size);
+        const int entry = map_[static_cast<size_t>(offset - repetition * size)];
+        if (entry == kUnmapped) return false;
+        degree = entry + repetition * formalOctave_;
+        return true;
+    }
+
+    // Works the two tables out from the scale and the mapping.
+    void rebuild() noexcept
+    {
+        // A reference key that the map leaves out still needs a degree for
+        // its frequency to place the scale: it takes the one a linear mapping
+        // from the middle key would give it, and nothing else of the map
+        // changes. The key itself stays unmapped. The reference key need not
+        // lie between the first and the last key either.
+        int referenceDegree = 0;
+        if (!keyDegree(referenceKey_, referenceDegree)) referenceDegree = referenceKey_ - middleKey_;
+        const double referenceCents = degreeCents(referenceDegree);
+        const double referencePitch = 69.0 + 12.0 * std::log2(referenceHz_ / 440.0);
+
+        for (int key = 0; key < 128; ++key)
+        {
+            const size_t k = static_cast<size_t>(key);
+            int degree = 0;
+            if ((key < firstKey_) || (key > lastKey_) || !keyDegree(key, degree))
+            {
+                pitch_[k] = static_cast<double>(key);
+                hertz_[k] = 0.0;
+                continue;
+            }
+            // Cents above the reference key: exactly 0 on its own degree, so
+            // that such a key sounds the reference frequency to the last bit.
+            const double cents = (degree == referenceDegree) ? 0.0 : degreeCents(degree) - referenceCents;
+            const double exact = referencePitch + cents / 100.0;
+            const double pitch = std::clamp(exact, kMinPitch, kMaxPitch);
+            double hz = referenceHz_ * std::exp2(cents / 1200.0);
+            // A pitch that had to be brought into the range, or factors that
+            // left the range of a double on the way: the frequency is that
+            // of the pitch kept.
+            if (pitch != exact || !std::isfinite(hz) || !(hz > 0.0))
+                hz = 440.0 * std::exp2((pitch - 69.0) / 12.0);
+            pitch_[k] = pitch;
+            hertz_[k] = hz;
+        }
+    }
+
+    std::vector<double> scaleCents_;     // Cents of degrees 1..N above degree 0; empty: twelve equal steps.
+    std::vector<int> map_;               // Degree of each key of the pattern, kUnmapped for "x"; empty: linear.
+    int firstKey_ = 0;                   // Keys outside first..last are unmapped.
+    int lastKey_ = 127;
+    int middleKey_ = 60;                 // Where degree 0, the first entry of the map, sits.
+    int referenceKey_ = 69;
+    int formalOctave_ = 0;               // Degrees one repetition of the map spans; unused while linear.
+    double referenceHz_ = 440.0;
+    std::array<double, 128> pitch_ {};   // MIDI pitch of each key; the key itself when unmapped.
+    std::array<double, 128> hertz_ {};   // Frequency of each key; 0 when unmapped, above 0 otherwise.
+};
+
 } // namespace synthesizer
 
 /**
  * @class Synthesizer
- * @brief Polyphonic synthesizer with analog, FM and wavetable engines and a
- *        sample source.
+ * @brief Polyphonic synthesizer with analog, FM, wavetable, string, modal,
+ *        additive and granular engines and a sample source.
  *
  * @code
  *   dspark::Synthesizer<float> synth;
@@ -539,6 +1387,11 @@ public:
     using SubWave = synthesizer::SubWave;
     using FilterType = synthesizer::FilterType;
     using LfoMode = synthesizer::LfoMode;
+    using Filter2Type = synthesizer::Filter2Type;
+    using FilterRouting = synthesizer::FilterRouting;
+    using WarpMode = synthesizer::WarpMode;
+    using ModalMaterial = synthesizer::ModalMaterial;
+    using Tuning = synthesizer::Tuning;
     using ModSource = synthesizer::ModSource;
     using ModDest = synthesizer::ModDest;
     using Param = synthesizer::Param;
@@ -548,6 +1401,16 @@ public:
     static constexpr int kMaxUnison = synthesizer::kMaxUnison;
     static constexpr int kModSlots = synthesizer::kModSlots;
     static constexpr int kMaxPolyphony = synthesizer::kMaxPolyphony;
+    static constexpr int kNumLfos = synthesizer::kNumLfos;
+    static constexpr int kNumOperators = synthesizer::kNumOperators;
+    static constexpr int kNumMsegs = synthesizer::kNumMsegs;
+    static constexpr int kMsegPoints = synthesizer::kMsegPoints;
+    static constexpr int kSeqSteps = synthesizer::kSeqSteps;
+    static constexpr int kMaxPartials = synthesizer::kMaxPartials;
+    static constexpr int kNumModes = synthesizer::kNumModes;
+    /// Lowest pitch of the comb filter and of the string engine: the period
+    /// their delay lines hold.
+    static constexpr double kLowestDelayHz = 27.5;
     /// Base-rate samples between modulation evaluations (interpolated between).
     static constexpr int kControlPeriod = 16;
 
@@ -569,6 +1432,7 @@ public:
             values_[static_cast<size_t>(i)].store(info(i).defValue, std::memory_order_relaxed);
             params_[static_cast<size_t>(i)] = info(i).defValue;
         }
+        for (auto& t : tuning_) t.store(0.0f, std::memory_order_relaxed);
     }
 
     ~Synthesizer()
@@ -604,6 +1468,18 @@ public:
         for (auto& v : voices_)
             for (auto& u : v.uni) u.reader.allocate();
         weights_.assign(static_cast<size_t>(Reader::kWeightsLength), T(0));
+        // Delay lines of the comb filter and of the string engine: the
+        // longest period they play, at four times the base rate.
+        int lineLength = 64;
+        while (lineLength < (1 << 22)
+               && static_cast<double>(lineLength) < 4.0 * baseRate_ / kLowestDelayHz + 8.0)
+            lineLength *= 2;
+        lineMask_ = lineLength - 1;
+        for (auto& v : voices_)
+        {
+            v.stringLine.assign(static_cast<size_t>(lineLength), T(0));
+            for (auto& line : v.combLine) line.assign(static_cast<size_t>(lineLength), T(0));
+        }
         for (auto& b : mix_) b.assign(static_cast<size_t>(maxBlock_), T(0));
         const AudioSpec osSpec { baseRate_, maxBlock_, 2 };
         os2_.prepare(osSpec);
@@ -615,6 +1491,8 @@ public:
         (void)MinBlepTable<T>::instance();
 
         snapshotParameters(true);
+        refreshMatrix();
+        refreshPartials();
         configureRate(oversamplingFactor());
         reset();
         prepared_ = true;
@@ -638,7 +1516,10 @@ public:
         heldCount_ = 0;
         lastPitch_ = -1.0;
         haveLastPitch_ = false;
-        for (int k = 0; k < 2; ++k)
+        noteBend_.fill(0.0);
+        notePressure_.fill(0.0);
+        noteTimbre_.fill(0.0);
+        for (int k = 0; k < kNumLfos; ++k)
         {
             freeLfo_[static_cast<size_t>(k)].anchorCycles = p(lfoParam(k, 6));
             freeLfo_[static_cast<size_t>(k)].anchorTime = 0;
@@ -696,6 +1577,35 @@ public:
     {
         if (!(bpm >= 1.0) || !(bpm <= 999.0)) return;
         tempo_.store(static_cast<float>(bpm), std::memory_order_relaxed);
+    }
+
+    // -- Tuning (any thread) ------------------------------------------------------------
+
+    /**
+     * @brief Retunes the keyboard: every key takes the pitch `tuning` gives
+     *        it (a Scala scale and keyboard mapping, see synthesizer::Tuning).
+     *
+     * A key the mapping leaves out stops answering noteOn(). The pitch of a
+     * key is read when its note starts (and when a mono voice moves to it),
+     * so sounding notes keep theirs. Key tracking, key scaling and sample
+     * zones still go by the key number. Lock free; the table is not part of
+     * getState().
+     */
+    void setTuning(const Tuning& tuning) noexcept
+    {
+        for (int k = 0; k < 128; ++k)
+        {
+            const float offset = tuning.isMapped(k)
+                ? static_cast<float>(tuning.keyPitch(k) - static_cast<double>(k))
+                : std::numeric_limits<float>::quiet_NaN();
+            tuning_[static_cast<size_t>(k)].store(offset, std::memory_order_relaxed);
+        }
+    }
+
+    /** @brief Back to twelve-tone equal temperament, key 69 at 440 Hz. */
+    void clearTuning() noexcept
+    {
+        for (auto& t : tuning_) t.store(0.0f, std::memory_order_relaxed);
     }
 
     // -- Samples and wavetables (control thread) ------------------------------------------
@@ -806,6 +1716,63 @@ public:
     void setPolyPressure(int key, T value, int offset = 0) noexcept
     {
         pushController(EventType::PolyPressure, std::clamp(key, 0, 127), value, offset);
+    }
+
+    /**
+     * @brief Starts a note on an expression channel, 1..16 (others count as
+     *        no channel): the per-note controllers setNotePitchBend(),
+     *        setNotePressure() and setNoteTimbre() of that channel reach the
+     *        notes started on it and no others (MIDI polyphonic expression's
+     *        member channels). Velocity as in noteOn().
+     */
+    void noteOnChannel(int channel, int key, T velocity, int offset = 0) noexcept
+    {
+        if (!std::isfinite(velocity)) return;
+        if (velocity <= T(0)) { noteOffChannel(channel, key, T(0), offset); return; }
+        Event e { EventType::NoteOn, std::clamp(key, 0, 127),
+                  std::clamp(static_cast<double>(velocity), 0.0, 1.0), offset };
+        e.channel = noteChannel(channel);
+        push(e);
+    }
+
+    /** @brief Releases the notes of a key started on an expression channel. */
+    void noteOffChannel(int channel, int key, T releaseVelocity = T(0), int offset = 0) noexcept
+    {
+        const double rv = std::isfinite(releaseVelocity) ? static_cast<double>(releaseVelocity) : 0.0;
+        Event e { EventType::NoteOff, std::clamp(key, 0, 127), std::clamp(rv, 0.0, 1.0), offset };
+        e.channel = noteChannel(channel);
+        push(e);
+    }
+
+    /** @brief Pitch bend of an expression channel's notes, -1..+1 (scaled by
+     *  mpe.bendRange semitones, added to the global bend). The pitch moves
+     *  to it without a step. Also the Note Bend modulation source. */
+    void setNotePitchBend(int channel, T bend, int offset = 0) noexcept
+    {
+        if (!std::isfinite(bend)) return;
+        Event e { EventType::NoteBend, 0, std::clamp(static_cast<double>(bend), -1.0, 1.0), offset };
+        e.channel = noteChannel(channel);
+        push(e);
+    }
+
+    /** @brief Pressure of an expression channel's notes, 0..1 (the Pressure
+     *  source takes the largest of it, the key's and the channel pressure). */
+    void setNotePressure(int channel, T value, int offset = 0) noexcept
+    {
+        if (!std::isfinite(value)) return;
+        Event e { EventType::NotePressure, 0, std::clamp(static_cast<double>(value), 0.0, 1.0), offset };
+        e.channel = noteChannel(channel);
+        push(e);
+    }
+
+    /** @brief Timbre of an expression channel's notes, 0..1 (MIDI controller
+     *  74 of a member channel): the Timbre modulation source. */
+    void setNoteTimbre(int channel, T value, int offset = 0) noexcept
+    {
+        if (!std::isfinite(value)) return;
+        Event e { EventType::NoteTimbre, 0, std::clamp(static_cast<double>(value), 0.0, 1.0), offset };
+        e.channel = noteChannel(channel);
+        push(e);
     }
 
     /** @brief Sustain pedal: while down, released keys keep sounding. */
@@ -935,13 +1902,18 @@ private:
     {
         std::array<Oscillator<T>, 3> osc;
         std::array<bool, 3> oscOn {};
-        std::array<Ramp, 3> freq;          ///< Hz: analog oscillators, wavetable 1 and 2.
+        std::array<Ramp, 3> freq;          ///< Hz: analog oscillators, wavetable 1 and 2, the engine's pitch.
         std::array<Ramp, 3> master;        ///< Hz: sync masters.
         std::array<double, 2> wtPhase {};
+        std::array<double, 2> warpPhase {};            ///< Soft sync: the slave's phase.
+        std::array<double, 2> warpDir {{ 1.0, 1.0 }};   ///< Soft sync: the slave's direction.
         std::array<WavetableBank::Mip, 2> mip {};
-        std::array<double, 4> opPhase {};
-        std::array<Ramp, 4> opFreq;        ///< Hz.
-        double fb1 = 0.0, fb2 = 0.0;       ///< Operator 4's last two outputs.
+        std::array<double, kNumOperators> opPhase {};
+        std::array<Ramp, kNumOperators> opFreq;        ///< Hz.
+        double fb1 = 0.0, fb2 = 0.0;       ///< The feedback operator's last two outputs.
+        int grainLeft = 0;                 ///< Granular engine: samples this grain still plays (0: free).
+        int grainLength = 1;
+        double grainGainL = 0.0, grainGainR = 0.0;
         Reader reader;
         bool readerOn = false;
         Ramp sampleRatio;
@@ -958,7 +1930,20 @@ private:
         kOsc1Level, kOsc2Level, kOsc3Level, kSubLevel, kNoiseLevel, kSampleLevel,
         kPw1, kPw2, kPw3, kWt1Pos, kWt2Pos, kWt1Level, kWt2Level,
         kOp1Level, kOp2Level, kOp3Level, kOp4Level, kFeedback,
-        kCutoff, kResonance, kDrive, kPan, kNumSmoothed
+        kCutoff, kResonance, kDrive, kPan,
+        kOp5Level, kOp6Level, kMorph, kFilterFm, kSaturation, kCutoff2, kResonance2,
+        kOscFm, kRing, kWarp1, kWarp2, kNumSmoothed
+    };
+
+    /** A drawn envelope's place: the point it moves to, how long it has
+     *  moved and the level it left. */
+    struct MsegState
+    {
+        int segment = 0;
+        double time = 0.0;      ///< Seconds into the segment.
+        double from = 0.0;
+        double value = 0.0;
+        bool released = false;
     };
 
     struct Voice
@@ -994,18 +1979,55 @@ private:
         uint32_t noise = 1;
         ADSREnvelope<double> amp;
         ADSREnvelope<double> env2, env3;   ///< Control rate.
-        std::array<ADSREnvelope<double>, 4> opEnv;
-        std::array<Lfo<double>, 2> lfo;
-        std::array<double, 2> lfoValue {};  ///< Last tick's outputs (LFO Rate sources).
+        ADSREnvelope<double> pitchEnv;     ///< Control rate.
+        std::array<ADSREnvelope<double>, kNumOperators> opEnv;
+        std::array<Lfo<double>, kNumLfos> lfo;
+        std::array<double, kNumLfos> lfoValue {};  ///< Last tick's outputs (LFO Rate sources).
+        Lfo<double> seq;                   ///< The step sequencer (Lfo's Steps shape).
+        std::array<MsegState, kNumMsegs> mseg {};
+        int channel = 0;                   ///< Expression channel (0: none).
         std::array<double, kNumSmoothed> smooth {};   ///< 10 ms smoothed parameters.
         std::array<Ramp, 3> oscLevel;
         Ramp subLevel, noiseLevel, sampleLevel;
         std::array<Ramp, 3> pulseWidth;
         std::array<Ramp, 2> wtPosition, wtLevel;
-        std::array<Ramp, 4> opLevel;
+        std::array<Ramp, kNumOperators> opLevel;
         Ramp feedback, g, resonance, svfK, drive, ampGain, panL, panR, subFreq;
-        std::array<std::array<T, 4>, 2> ladder {};
+        Ramp morph, filterFm, saturation, g2, k2, fmHz, combDelay, oscFm, ring;
+        std::array<Ramp, 2> warp;
+        std::array<Ramp, 3> formantG;      ///< Formant filter: each band's integrator gain.
+        std::array<Ramp, 2> formantA;      ///< Formant filter: the second and third bands' levels.
+        std::array<std::array<T, 4>, 2> ladder {};   ///< Also the diode ladder's and the K35's states.
         std::array<detail::TptSvfState<T>, 2> svf {};
+        std::array<detail::TptSvfState<T>, 2> svf2 {};
+        std::array<std::array<detail::TptSvfState<T>, 3>, 2> formant {};
+        std::array<double, 2> satIn {}, satArea {};   ///< Saturator: last input and its antiderivative.
+        double fmPhase = 0.0;              ///< Filter FM's sine.
+        std::array<std::vector<T>, 2> combLine;
+        std::array<T, 2> combLp {};
+        int combWrite = 0;
+        bool combDirty = false;
+        // String engine: a delay line with a damping filter in its loop.
+        std::vector<T> stringLine;
+        Ramp stringDelay;                  ///< Samples.
+        double stringGain = 0.0, stringCoef = 0.0, stringLp = 0.0;
+        double stringDc = 0.0;             ///< What the loop holds still, kept out of the output.
+        int stringWrite = 0;
+        bool stringDirty = false;
+        // Modal engine: one rotating resonator per mode.
+        std::array<double, kNumModes> modeC {}, modeS {}, modeCos {}, modeSin {};
+        double modalHz = -1.0;
+        uint32_t modalStamp = 0;
+        // Additive engine: one rotating phasor per partial.
+        std::array<double, kMaxPartials> addC {}, addS {}, addCos {}, addSin {}, addAmp {}, addStep {};
+        int addCount = 0;
+        double addHz = -1.0;
+        uint32_t addStamp = 0;
+        // Granular engine: the unison slots' readers play its grains.
+        double grainWait = 0.0;
+        uint32_t grainSeed = 1;
+        std::array<double, kNumModes> modeRadius {};   ///< Modal engine: each mode's decay per sample.
+        double engineColor = 0.0;          ///< The Engine Color modulation the engine last took.
         Oscillator<T> sub;
         AnalogRandom::Generator<double> cutoffDrift { 1 };
         std::array<UnisonVoice, kMaxUnison> uni;
@@ -1020,10 +2042,50 @@ private:
         int count = 0;   ///< Samples that reach the output.
         std::array<double, kChunk> l {}, r {}, gain {}, panL {}, panR {};
         std::array<T, kChunk> g {}, q {}, drive {};   ///< q: resonance (ladder) or k (SVF).
+        std::array<T, kChunk> g2 {}, k2 {}, morph {}, aux {}, aux2 {};   ///< Second filter; morph; comb delay.
+        Filter2Type second = Filter2Type::Off;
+        bool parallel = false;
     };
 
-    enum class EventType { NoteOn, NoteOff, Pedal, Bend, ModWheel, Pressure, PolyPressure, Expression, Breath, AllOff };
-    struct Event { EventType type; int key; double value; int offset; double tuningCents = 0.0; };
+    /// The most voices whose filters run interleaved, sample by sample. A filter
+    /// sample is a chain of dependent operations: how many chains a core
+    /// keeps in flight at a gain is a property of the core. Measured with 8
+    /// and 32 voices on every filter model, four chains cost less than two
+    /// only on Apple's arm64 cores (see flightOf() for the models).
+#if defined(__APPLE__) && defined(__aarch64__)
+    static constexpr int kFlight = 4;
+#else
+    static constexpr int kFlight = 2;
+#endif
+
+    /// Voices in flight for a filter model: kFlight for the ladders, the
+    /// diode ladder, the K35 and the state-variable models, two for the
+    /// two-pole, comb and formant models (four gained nothing on them).
+    [[nodiscard]] static constexpr int flightOf(FilterType type) noexcept
+    {
+        const bool two = type == FilterType::Sem || type == FilterType::Comb || type == FilterType::Formant;
+        return two ? 2 : kFlight;
+    }
+
+    enum class EventType
+    {
+        NoteOn, NoteOff, Pedal, Bend, ModWheel, Pressure, PolyPressure, Expression, Breath, AllOff,
+        NoteBend, NotePressure, NoteTimbre
+    };
+    struct Event
+    {
+        EventType type;
+        int key;
+        double value;
+        int offset;
+        double tuningCents = 0.0;
+        int channel = 0;
+    };
+
+    [[nodiscard]] static int noteChannel(int channel) noexcept
+    {
+        return (channel >= 1 && channel <= 16) ? channel : 0;
+    }
 
     struct FreeLfo
     {
@@ -1044,11 +2106,48 @@ private:
     }
     // Field offsets inside each repeated group of the table.
     [[nodiscard]] static Param oscParam(int k, int field) noexcept { return at(Param::Osc1Wave, 7 * k + field); }
-    [[nodiscard]] static Param opParam(int k, int field) noexcept { return at(Param::Op1Ratio, 11 * k + field); }
-    [[nodiscard]] static Param wtParam(int k, int field) noexcept { return at(Param::Wt1Bank, 6 * k + field); }
+    // Operators 5 and 6, LFOs 3 and 4, slots 9 to 16 and the wavetable
+    // warps sit in later groups of the table.
+    [[nodiscard]] static Param opParam(int k, int field) noexcept
+    {
+        return k < 4 ? at(Param::Op1Ratio, 11 * k + field) : at(Param::Op5Ratio, 11 * (k - 4) + field);
+    }
+    [[nodiscard]] static Param wtParam(int k, int field) noexcept
+    {
+        return field < 6 ? at(Param::Wt1Bank, 6 * k + field) : at(Param::Wt1Warp, 2 * k + field - 6);
+    }
     [[nodiscard]] static Param envParam(int k, int field) noexcept { return at(Param::Env1Attack, 5 * k + field); }
-    [[nodiscard]] static Param lfoParam(int k, int field) noexcept { return at(Param::Lfo1Shape, 8 * k + field); }
-    [[nodiscard]] static Param modParam(int k, int field) noexcept { return at(Param::Mod1Source, 4 * k + field); }
+    [[nodiscard]] static Param lfoParam(int k, int field) noexcept
+    {
+        return k < 2 ? at(Param::Lfo1Shape, 8 * k + field) : at(Param::Lfo3Shape, 8 * (k - 2) + field);
+    }
+    [[nodiscard]] static Param modParam(int k, int field) noexcept
+    {
+        return k < 8 ? at(Param::Mod1Source, 4 * k + field) : at(Param::Mod9Source, 4 * (k - 8) + field);
+    }
+    /// Fields of a drawn envelope: 0 points, 1 loop, 2 loop start, 3 loop
+    /// end, then eight times, eight levels and eight curves.
+    [[nodiscard]] static Param msegParam(int m, int field) noexcept { return at(Param::Mseg1Points, 28 * m + field); }
+    [[nodiscard]] static ModSource lfoSource(int k) noexcept
+    {
+        return k < 2 ? static_cast<ModSource>(static_cast<int>(ModSource::Lfo1) + k)
+                     : static_cast<ModSource>(static_cast<int>(ModSource::Lfo3) + k - 2);
+    }
+    [[nodiscard]] static ModDest lfoRateDest(int k) noexcept
+    {
+        return k < 2 ? static_cast<ModDest>(static_cast<int>(ModDest::Lfo1Rate) + k)
+                     : static_cast<ModDest>(static_cast<int>(ModDest::Lfo3Rate) + k - 2);
+    }
+    [[nodiscard]] static ModDest opLevelDest(int k) noexcept
+    {
+        return k < 4 ? static_cast<ModDest>(static_cast<int>(ModDest::Op1Level) + k)
+                     : static_cast<ModDest>(static_cast<int>(ModDest::Op5Level) + k - 4);
+    }
+    [[nodiscard]] static int opSmoothed(int k) noexcept { return k < 4 ? kOp1Level + k : kOp5Level + k - 4; }
+    [[nodiscard]] bool sourceInUse(ModSource s) const noexcept
+    {
+        return (sourceMask_ & (1u << static_cast<unsigned>(s))) != 0u;
+    }
     [[nodiscard]] static ModDest dest(ModDest first, int k) noexcept
     {
         return static_cast<ModDest>(static_cast<int>(first) + k);
@@ -1075,18 +2174,29 @@ private:
                 if (next[static_cast<size_t>(i)] != params_[static_cast<size_t>(i)]) return true;
             return false;
         };
-        const bool envs = changed(Param::Env1Attack, Param::Env3Curve);
-        const bool ops = changed(Param::Op1Ratio, Param::Op4Release);
-        const bool lfos = changed(Param::Lfo1Shape, Param::Lfo2Mode) || tempoChanged;
+        const bool envs = changed(Param::Env1Attack, Param::Env3Curve)
+                       || changed(Param::PitchEnvAmount, Param::PitchEnvDecay);
+        const bool ops = changed(Param::Op1Ratio, Param::Op4Release) || changed(Param::Op5Ratio, Param::Op6Release);
+        const bool lfos = changed(Param::Lfo1Shape, Param::Lfo2Mode) || changed(Param::Lfo3Shape, Param::Lfo4Mode)
+                       || changed(Param::SeqSteps, Param::SeqStep16) || tempoChanged;
+        const bool matrix = changed(Param::Mod1Source, Param::Mod8Amount)
+                         || changed(Param::Mod9Source, Param::Mod16Amount);
+        const bool engines = changed(Param::StringDamping, Param::GrainSpray);
         const bool rate = !force && next[static_cast<size_t>(Param::Oversampling)]
                                     != params_[static_cast<size_t>(Param::Oversampling)];
 
         // Free LFOs re-anchor where they are now, so a rate change keeps the
         // phase continuous.
-        std::array<double, 2> cyclesNow {};
-        for (int k = 0; k < 2; ++k) cyclesNow[static_cast<size_t>(k)] = freeCycles(k, timeHi_);
+        std::array<double, kNumLfos> cyclesNow {};
+        for (int k = 0; k < kNumLfos; ++k) cyclesNow[static_cast<size_t>(k)] = freeCycles(k, timeHi_);
         params_ = next;
         tempoApplied_ = tempo;
+        if (matrix) refreshMatrix();
+        if (engines)
+        {
+            refreshPartials();
+            ++engineStamp_;
+        }
 
         if (rate && prepared_) configureRate(oversamplingFactor());
         if (envs)
@@ -1095,7 +2205,7 @@ private:
             for (auto& v : voices_) applyOperatorEnvelopes(v);
         if (lfos)
         {
-            for (int k = 0; k < 2; ++k)
+            for (int k = 0; k < kNumLfos; ++k)
             {
                 auto& f = freeLfo_[static_cast<size_t>(k)];
                 f.anchorCycles = cyclesNow[static_cast<size_t>(k)];
@@ -1103,8 +2213,51 @@ private:
                 f.increment = lfoRateHz(k) / internalRate_;
             }
             for (auto& v : voices_)
-                for (int k = 0; k < 2; ++k) applyLfo(v, k);
+            {
+                for (int k = 0; k < kNumLfos; ++k) applyLfo(v, k);
+                applySequencer(v);
+            }
         }
+    }
+
+    /** The slots that do something, in their order, and the sources they read. */
+    void refreshMatrix() noexcept
+    {
+        slotCount_ = 0;
+        sourceMask_ = 0;
+        for (int s = 0; s < kModSlots; ++s)
+        {
+            const int d = ip(modParam(s, 2));
+            const int a = ip(modParam(s, 0));
+            if (d == 0 || a == 0 || p(modParam(s, 3)) == 0.0f) continue;
+            slots_[static_cast<size_t>(slotCount_++)] = s;
+            sourceMask_ |= (1u << static_cast<unsigned>(a)) | (1u << static_cast<unsigned>(ip(modParam(s, 1))));
+        }
+    }
+
+    /** Additive engine: each partial's level from the parameters, the sum
+     *  scaled to a root mean square of one half. */
+    void refreshPartials() noexcept
+    {
+        const int count = std::clamp(ip(Param::AdditivePartials), 1, kMaxPartials);
+        const double tilt = static_cast<double>(p(Param::AdditiveTilt));
+        const double oddEven = static_cast<double>(p(Param::AdditiveOddEven));
+        double power = 0.0;
+        for (int n = 1; n <= kMaxPartials; ++n)
+        {
+            double a = 0.0;
+            if (n <= count)
+            {
+                a = std::pow(static_cast<double>(n), -tilt);
+                const bool even = (n % 2) == 0;
+                if (even && oddEven > 0.0) a *= 1.0 - oddEven;
+                if (!even && oddEven < 0.0 && n > 1) a *= 1.0 + oddEven;
+            }
+            partialLevel_[static_cast<size_t>(n - 1)] = a;
+            power += a * a;
+        }
+        const double scale = power > 0.0 ? 0.7071067811865476 / std::sqrt(power) : 0.0;
+        for (auto& a : partialLevel_) a *= scale;
     }
 
     // ===================================================================================
@@ -1141,8 +2294,10 @@ private:
             v.amp.prepare(internalRate_);
             v.env2.prepare(controlRate);
             v.env3.prepare(controlRate);
+            v.pitchEnv.prepare(controlRate);
             for (auto& e : v.opEnv) e.prepare(internalRate_);
             for (auto& l : v.lfo) l.prepare(internalRate_);
+            v.seq.prepare(internalRate_);
             v.sub.prepare(internalRate_);
             v.cutoffDrift.setNoiseType(AnalogRandom::NoiseType::Pink);
             v.cutoffDrift.setRange(-1.0, 1.0);
@@ -1160,11 +2315,12 @@ private:
             }
             applyEnvelopes(v);
             applyOperatorEnvelopes(v);
-            for (int k = 0; k < 2; ++k) applyLfo(v, k);
+            for (int k = 0; k < kNumLfos; ++k) applyLfo(v, k);
+            applySequencer(v);
         }
         os2_.reset();
         os4_.reset();
-        for (int k = 0; k < 2; ++k)
+        for (int k = 0; k < kNumLfos; ++k)
             freeLfo_[static_cast<size_t>(k)].increment = lfoRateHz(k) / internalRate_;
     }
 
@@ -1226,8 +2382,19 @@ private:
     {
         switch (e.type)
         {
-            case EventType::NoteOn:     noteOnNow(e.key, e.value, e.tuningCents); break;
-            case EventType::NoteOff:    noteOffNow(e.key, e.value); break;
+            case EventType::NoteOn:
+            {
+                // The key's pitch in the tuning joins the note's own fine tuning.
+                const double retune = static_cast<double>(
+                    tuning_[static_cast<size_t>(e.key)].load(std::memory_order_relaxed));
+                if (retune != retune) break;   // a key the tuning leaves out
+                noteOnNow(e.key, e.value, e.tuningCents + 100.0 * retune, e.channel);
+                break;
+            }
+            case EventType::NoteOff:    noteOffNow(e.key, e.value, e.channel); break;
+            case EventType::NoteBend:     noteBend_[static_cast<size_t>(e.channel)] = e.channel > 0 ? e.value : 0.0; break;
+            case EventType::NotePressure: notePressure_[static_cast<size_t>(e.channel)] = e.channel > 0 ? e.value : 0.0; break;
+            case EventType::NoteTimbre:   noteTimbre_[static_cast<size_t>(e.channel)] = e.channel > 0 ? e.value : 0.0; break;
             case EventType::Bend:       bend_ = e.value; break;
             case EventType::ModWheel:   modWheel_ = e.value; break;
             case EventType::Pressure:   pressure_ = e.value; break;
@@ -1257,11 +2424,12 @@ private:
         return static_cast<VoiceMode>(ip(Param::VoiceMode)) != VoiceMode::Poly;
     }
 
-    void noteOnNow(int key, double velocity, double tuningCents) noexcept
+    void noteOnNow(int key, double velocity, double tuningCents, int channel) noexcept
     {
         const bool anyHeldBefore = heldCount_ > 0;
         pushHeld(key);
         heldTuning_[static_cast<size_t>(key)] = tuningCents;
+        startChannel_ = channel;
         if (monophonic())
         {
             for (auto& v : voices_)
@@ -1274,6 +2442,7 @@ private:
                         v.stealLeft = stealFade_;
                         break;
                     }
+                    v.channel = channel;
                     moveMonoVoice(v, key, velocity, tuningCents, retrigger, legato);
                     return;
                 }
@@ -1282,18 +2451,21 @@ private:
         {
             // A retriggered key releases what it was playing.
             for (auto& v : voices_)
-                if (v.active && v.key == key && v.stealLeft < 0 && (v.held || v.sustained))
+                if (v.active && v.key == key && v.stealLeft < 0 && (v.held || v.sustained)
+                    && (channel == 0 || v.channel == channel))
                     release(v);
         }
         if (Voice* v = freeVoice()) startVoice(*v, key, velocity, tuningCents, anyHeldBefore);
     }
 
-    void noteOffNow(int key, double releaseVelocity) noexcept
+    void noteOffNow(int key, double releaseVelocity, int channel) noexcept
     {
         removeHeld(key);
         for (auto& v : voices_)
         {
             if (!v.active || !v.held || v.key != key || v.stealLeft >= 0) continue;
+            if (channel > 0 && v.channel != channel) continue;
+            startChannel_ = v.channel;
             if (monophonic() && heldCount_ > 0)
             {
                 // Back to the most recent key still held: no retrigger.
@@ -1364,7 +2536,9 @@ private:
         v.amp.noteOff();
         v.env2.noteOff();
         v.env3.noteOff();
+        v.pitchEnv.noteOff();
         for (auto& e : v.opEnv) e.noteOff();
+        for (auto& m : v.mseg) m.released = true;
         for (int u = 0; u < v.unison; ++u) v.uni[static_cast<size_t>(u)].reader.release();
     }
 
@@ -1391,10 +2565,15 @@ private:
         v.amp.noteOn();
         v.env2.noteOn();
         v.env3.noteOn();
+        v.pitchEnv.noteOn();
         for (auto& e : v.opEnv) e.noteOn();
-        for (int k = 0; k < 2; ++k)
+        for (int k = 0; k < kNumLfos; ++k)
             if (static_cast<LfoMode>(ip(lfoParam(k, 7))) == LfoMode::Retrigger)
                 v.lfo[static_cast<size_t>(k)].reset();
+        v.seq.reset();
+        v.mseg = {};
+        if (v.engine == Engine::Modal) strikeModal(v);
+        if (v.engine == Engine::String) exciteString(v);
     }
 
     [[nodiscard]] double velocityGain(double velocity) const noexcept
@@ -1473,6 +2652,11 @@ private:
         v.random = voiceRandom(v.seed, 0);
         v.engine = static_cast<Engine>(ip(Param::Engine));
         v.unison = std::clamp(ip(Param::Unison), 1, kMaxUnison);
+        // One string, one resonator, one set of partials, one cloud of grains.
+        if (v.engine == Engine::String || v.engine == Engine::Modal || v.engine == Engine::Additive
+            || v.engine == Engine::Granular)
+            v.unison = 1;
+        v.channel = startChannel_;
         v.content = active_;
         v.ageHi = 0;
         v.noise = static_cast<uint32_t>(mix64(v.seed ^ 0x6E6F697365ull)) | 1u;
@@ -1508,7 +2692,9 @@ private:
         // A multichannel or panned zone is stereo whatever its level is now:
         // the level can arrive later, or from the matrix.
         v.stereo = (U > 1 && spread > 0.0)
-                || (v.zone != nullptr && (v.zone->channels > 1 || v.zone->pan != 0.0));
+                || (v.zone != nullptr && (v.zone->channels > 1 || v.zone->pan != 0.0))
+                || v.engine == Engine::Granular;
+        for (auto& uv : v.uni) uv.grainLeft = 0;
         for (int u = 0; u < U; ++u)
         {
             auto& uv = v.uni[static_cast<size_t>(u)];
@@ -1526,6 +2712,8 @@ private:
             uv.fb1 = uv.fb2 = 0.0;
             uv.readerOn = false;
             uv.oscOn = {};
+            uv.warpPhase = {};
+            uv.warpDir = {{ 1.0, 1.0 }};
         }
         v.cutoffDrift.reseed(mix64(v.seed + 77u) | 1u);
 
@@ -1538,8 +2726,14 @@ private:
         v.env2.noteOn();
         v.env3.reset();
         v.env3.noteOn();
+        v.pitchEnv.reset();
+        v.pitchEnv.noteOn();
         for (auto& e : v.opEnv) { e.reset(); e.noteOn(); }
-        for (int k = 0; k < 2; ++k)
+        applySequencer(v);
+        v.seq.setSeed(mix64(v.seed + 250u));
+        v.seq.reset();
+        v.mseg = {};
+        for (int k = 0; k < kNumLfos; ++k)
         {
             applyLfo(v, k);
             auto& l = v.lfo[static_cast<size_t>(k)];
@@ -1549,6 +2743,24 @@ private:
         }
         v.ladder = {};
         v.svf = {};
+        v.svf2 = {};
+        v.formant = {};
+        v.satIn = {};
+        v.satArea = {};
+        v.fmPhase = 0.0;
+        v.combLp = {};
+        v.combWrite = 0;
+        if (v.combDirty)
+        {
+            for (auto& line : v.combLine) std::fill(line.begin(), line.end(), T(0));
+            v.combDirty = false;
+        }
+        v.modalHz = -1.0;
+        v.addHz = -1.0;
+        v.modeC = {};
+        v.modeS = {};
+        v.grainWait = 0.0;
+        v.grainSeed = static_cast<uint32_t>(mix64(v.seed ^ 0x677261696Eull)) | 1u;
 
         // The first control tick sets every frequency and snaps every ramp;
         // the oscillators are phased after it, at their real frequencies.
@@ -1564,13 +2776,21 @@ private:
             }
             for (int k = 0; k < 2; ++k)
                 uv.wtPhase[static_cast<size_t>(k)] = randomPhase ? 0.5 + 0.5 * voiceRandom(v.seed, 70 + 2 * u + k) : 0.0;
-            for (int k = 0; k < 4; ++k)
-                uv.opPhase[static_cast<size_t>(k)] = randomPhase ? 0.5 + 0.5 * voiceRandom(v.seed, 90 + 4 * u + k) : 0.0;
-            if (v.zone != nullptr)
+            for (int k = 0; k < kNumOperators; ++k)
+                uv.opPhase[static_cast<size_t>(k)] = randomPhase
+                    ? 0.5 + 0.5 * voiceRandom(v.seed, k < 4 ? 90 + 4 * u + k : 130 + 2 * u + k - 4) : 0.0;
+            if (v.zone != nullptr && v.engine != Engine::Granular)
             {
                 uv.reader.start(*v.zone, uv.sampleRatio.target);
                 uv.readerOn = true;
             }
+        }
+        switch (v.engine)
+        {
+            case Engine::String:   exciteString(v); break;
+            case Engine::Modal:    strikeModal(v); break;
+            case Engine::Additive: startPartials(v, randomPhase); break;
+            default: break;
         }
         v.sub.reset();
         v.tickLeft = periodHi_;
@@ -1586,11 +2806,147 @@ private:
         set(v.amp, 0);
         set(v.env2, 1);
         set(v.env3, 2);
+        // The pitch envelope rises in its attack and falls back in its decay.
+        v.pitchEnv.setParameters(p(Param::PitchEnvAttack), p(Param::PitchEnvDecay), 0.0f,
+                                 p(Param::PitchEnvDecay));
+    }
+
+    /** The step sequencer is an Lfo of the Steps shape whose cycle is the
+     *  whole pattern: seq.rate (or the tempo division) is the pace of a step. */
+    void applySequencer(Voice& v) noexcept
+    {
+        auto& s = v.seq;
+        const int steps = std::clamp(ip(Param::SeqSteps), 1, kSeqSteps);
+        const double glide = static_cast<double>(p(Param::SeqGlide));
+        s.setShape(Lfo<double>::Shape::Steps);
+        s.setNumSteps(steps);
+        for (int k = 0; k < kSeqSteps; ++k)
+            s.setStep(k, static_cast<double>(p(at(Param::SeqStep1, k))), glide);
+        double stepsPerSecond = static_cast<double>(p(Param::SeqRate));
+        if (ip(Param::SeqSync) != 0)
+        {
+            const auto d = static_cast<typename Lfo<double>::Division>(ip(Param::SeqDivision));
+            stepsPerSecond = (static_cast<double>(tempoApplied_) / 60.0) / Lfo<double>::beatsPerCycle(d);
+        }
+        s.setTempoSync(false);
+        s.setRateHz(stepsPerSecond / static_cast<double>(steps));
+    }
+
+    // ===================================================================================
+    // Engines beyond the classic three: what a note start sets up
+    // ===================================================================================
+
+    /** A xorshift step: uniform in [-1, 1). */
+    [[nodiscard]] static double nextRandom(uint32_t& state) noexcept
+    {
+        uint32_t x = state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        state = x;
+        return static_cast<double>(x) * (2.0 / 4294967296.0) - 1.0;
+    }
+
+    /** String engine: fills the line with one period of filtered noise, as
+     *  a pluck at string.pick of the string's length leaves it. */
+    void exciteString(Voice& v) noexcept
+    {
+        T* line = v.stringLine.data();
+        const int size = lineMask_ + 1;
+        if (size < 64) return;
+        std::fill_n(line, size, T(0));
+        const double delay = std::clamp(v.stringDelay.target, 2.0, static_cast<double>(size - 8));
+        const int period = static_cast<int>(delay) + 3;
+        const int pick = std::max(1, static_cast<int>(std::lround(static_cast<double>(p(Param::StringPick)) * delay)));
+        const double bright = static_cast<double>(p(Param::StringBrightness));
+        const double coef = 0.02 + 0.98 * bright * bright;
+        uint32_t state = static_cast<uint32_t>(mix64(v.seed ^ 0x737472696E67ull)) | 1u;
+        double lp = 0.0, mean = 0.0;
+        for (int i = 0; i < period; ++i)
+        {
+            lp += (nextRandom(state) - lp) * coef;
+            line[i] = static_cast<T>(lp);
+            mean += lp;
+        }
+        mean /= static_cast<double>(period);
+        // The pick position: a comb whose notches fall on the harmonics that
+        // have a node there. Backwards, so each sample still reads the plain
+        // noise behind it.
+        double power = 0.0;
+        for (int i = period - 1; i >= 0; --i)
+        {
+            const double behind = i >= pick ? static_cast<double>(line[i - pick]) - mean : 0.0;
+            const double value = static_cast<double>(line[i]) - mean - behind;
+            line[i] = static_cast<T>(value);
+            power += value * value;
+        }
+        const double scale = power > 0.0 ? 0.35 / std::sqrt(power / static_cast<double>(period)) : 0.0;
+        for (int i = 0; i < period; ++i) line[i] = static_cast<T>(static_cast<double>(line[i]) * scale);
+        v.stringWrite = period & lineMask_;
+        v.stringLp = 0.0;
+        v.stringDc = 0.0;
+        v.stringDirty = true;
+    }
+
+    /** Ratio of a mode's frequency to the note's, by material. */
+    [[nodiscard]] static double modeRatio(ModalMaterial material, int k) noexcept
+    {
+        static constexpr double kMembrane[synthesizer::kNumModes] = {
+            1.0, 1.5933, 2.1355, 2.2954, 2.6531, 2.9173, 3.1555, 3.5001,
+            3.5985, 3.6475, 4.0589, 4.1317, 4.2304, 4.6010, 4.6099, 4.8319 };
+        static constexpr double kBell[synthesizer::kNumModes] = {
+            0.5, 1.0, 1.183, 1.506, 2.0, 2.514, 2.662, 3.011,
+            4.166, 5.433, 6.796, 8.215, 9.70, 11.24, 12.83, 14.47 };
+        const double n = static_cast<double>(k + 1);
+        switch (material)
+        {
+            case ModalMaterial::String:   return n * std::sqrt(1.0 + 0.0004 * n * n);
+            case ModalMaterial::Bar:
+                // A free bar: the first mode, then the squares of the odd
+                // numbers over the first mode's own factor.
+                return k == 0 ? 1.0 : (2.0 * n + 1.0) * (2.0 * n + 1.0) / (3.0112 * 3.0112);
+            case ModalMaterial::Membrane: return kMembrane[static_cast<size_t>(k)];
+            case ModalMaterial::Bell:     return kBell[static_cast<size_t>(k)];
+        }
+        return n;
+    }
+
+    /** Modal engine: a strike at modal.strike of the body's length adds its
+     *  share to every mode. */
+    void strikeModal(Voice& v) noexcept
+    {
+        const auto material = static_cast<ModalMaterial>(ip(Param::ModalMaterial));
+        const double position = static_cast<double>(p(Param::ModalStrike));
+        const double tilt = 1.0 - static_cast<double>(p(Param::ModalBrightness));
+        std::array<double, kNumModes> weight {};
+        double sum = 0.0;
+        for (int k = 0; k < kNumModes; ++k)
+        {
+            const double shape = std::sin(pi<double> * static_cast<double>(k + 1) * position);
+            const double w = shape * std::pow(modeRatio(material, k) / modeRatio(material, 0), -tilt);
+            weight[static_cast<size_t>(k)] = w;
+            sum += std::abs(w);
+        }
+        const double scale = sum > 0.0 ? 1.0 / sum : 0.0;
+        for (int k = 0; k < kNumModes; ++k)
+            v.modeC[static_cast<size_t>(k)] += weight[static_cast<size_t>(k)] * scale;
+    }
+
+    /** Additive engine: every partial at its start phase and level. */
+    void startPartials(Voice& v, bool randomPhase) noexcept
+    {
+        for (int n = 0; n < kMaxPartials; ++n)
+        {
+            const auto i = static_cast<size_t>(n);
+            const double phase = randomPhase ? pi<double> * (1.0 + voiceRandom(v.seed, 200 + n)) : 0.0;
+            v.addC[i] = std::cos(phase);
+            v.addS[i] = std::sin(phase);
+        }
     }
 
     void applyOperatorEnvelopes(Voice& v) noexcept
     {
-        for (int k = 0; k < 4; ++k)
+        for (int k = 0; k < kNumOperators; ++k)
             v.opEnv[static_cast<size_t>(k)].setParameters(p(opParam(k, 7)), p(opParam(k, 8)),
                                                           p(opParam(k, 9)), p(opParam(k, 10)));
     }
@@ -1660,7 +3016,10 @@ private:
         source(ModSource::ReleaseVelocity) = v.releaseVelocity;
         source(ModSource::Key) = (keyPitch - 60.0) / 60.0;
         source(ModSource::ModWheel) = modWheel_;
-        source(ModSource::Pressure) = std::max(pressure_, v.polyPressure);
+        const auto channel = static_cast<size_t>(v.channel);
+        source(ModSource::Pressure) = std::max(std::max(pressure_, v.polyPressure), notePressure_[channel]);
+        source(ModSource::Timbre) = noteTimbre_[channel];
+        source(ModSource::NoteBend) = noteBend_[channel];
         source(ModSource::PitchBend) = bend_;
         source(ModSource::Expression) = expression_;
         source(ModSource::Breath) = breath_;
@@ -1670,19 +3029,26 @@ private:
         source(ModSource::Random) = v.random;
         source(ModSource::Lfo1) = v.lfoValue[0];
         source(ModSource::Lfo2) = v.lfoValue[1];
+        source(ModSource::Lfo3) = v.lfoValue[2];
+        source(ModSource::Lfo4) = v.lfoValue[3];
+        // The drawn envelopes and the sequencer run when a slot reads them.
+        if (sourceInUse(ModSource::Mseg1)) source(ModSource::Mseg1) = advanceMseg(v, 0);
+        if (sourceInUse(ModSource::Mseg2)) source(ModSource::Mseg2) = advanceMseg(v, 1);
+        if (sourceInUse(ModSource::Sequencer)) source(ModSource::Sequencer) = v.seq.advance(periodHi_);
 
         // -- Matrix: the LFO rate destinations first, since they shape the
         //    LFOs' advance (an LFO source is last tick's value there), then
         //    everything else with this tick's LFOs as sources.
         std::array<double, synthesizer::kNumModDests> dst {};
         auto runMatrix = [&](bool rateOnly) noexcept {
-            for (int s = 0; s < kModSlots; ++s)
+            for (int i = 0; i < slotCount_; ++i)
             {
+                const int s = slots_[static_cast<size_t>(i)];
                 const auto d = static_cast<ModDest>(ip(modParam(s, 2)));
                 const auto a = static_cast<ModSource>(ip(modParam(s, 0)));
                 const double amount = static_cast<double>(p(modParam(s, 3)));
-                if (d == ModDest::None || a == ModSource::None || amount == 0.0) continue;
-                const bool isRate = d == ModDest::Lfo1Rate || d == ModDest::Lfo2Rate;
+                const bool isRate = d == ModDest::Lfo1Rate || d == ModDest::Lfo2Rate
+                                 || d == ModDest::Lfo3Rate || d == ModDest::Lfo4Rate;
                 if (isRate != rateOnly) continue;
                 const auto via = static_cast<ModSource>(ip(modParam(s, 1)));
                 const double scale = (via == ModSource::None) ? 1.0 : src[static_cast<size_t>(via)];
@@ -1691,13 +3057,15 @@ private:
         };
         auto mod = [&](ModDest d) noexcept { return dst[static_cast<size_t>(d)]; };
         runMatrix(true);
-        for (int k = 0; k < 2; ++k)
+        for (int k = 0; k < kNumLfos; ++k)
         {
+            // LFO 3 and 4 run when a slot reads them.
+            if (k >= 2 && !sourceInUse(lfoSource(k))) continue;
             auto& l = v.lfo[static_cast<size_t>(k)];
             double value;
             if (static_cast<LfoMode>(ip(lfoParam(k, 7))) == LfoMode::Retrigger)
             {
-                value = l.advanceScaled(periodHi_, std::exp2(mod(k == 0 ? ModDest::Lfo1Rate : ModDest::Lfo2Rate)));
+                value = l.advanceScaled(periodHi_, std::exp2(mod(lfoRateDest(k))));
             }
             else
             {
@@ -1705,7 +3073,7 @@ private:
                 const uint64_t seed = mix64(static_cast<uint64_t>(ip(Param::Seed)) + 300u + static_cast<uint64_t>(k));
                 value = Lfo<double>::valueAt(shape, freeCycles(k, now), seed) * l.depthAt(v.ageHi);
             }
-            source(k == 0 ? ModSource::Lfo1 : ModSource::Lfo2) = value;
+            source(lfoSource(k)) = value;
             v.lfoValue[static_cast<size_t>(k)] = value;
         }
         runMatrix(false);
@@ -1724,7 +3092,16 @@ private:
         base[kWt2Pos] = p(wtParam(1, 1));
         base[kWt1Level] = p(wtParam(0, 2));
         base[kWt2Level] = p(wtParam(1, 2));
-        for (int k = 0; k < 4; ++k) base[static_cast<size_t>(kOp1Level + k)] = p(opParam(k, 4));
+        for (int k = 0; k < kNumOperators; ++k) base[static_cast<size_t>(opSmoothed(k))] = p(opParam(k, 4));
+        base[kMorph] = p(Param::FilterMorph);
+        base[kFilterFm] = p(Param::FilterFm);
+        base[kSaturation] = p(Param::FilterSaturation);
+        base[kCutoff2] = std::log2(static_cast<double>(p(Param::Filter2Cutoff)));
+        base[kResonance2] = p(Param::Filter2Resonance);
+        base[kOscFm] = p(Param::OscFm);
+        base[kRing] = p(Param::OscRing);
+        base[kWarp1] = p(Param::Wt1WarpAmount);
+        base[kWarp2] = p(Param::Wt2WarpAmount);
         base[kFeedback] = p(Param::FmFeedback);
         base[kCutoff] = std::log2(static_cast<double>(p(Param::FilterCutoff)));
         base[kResonance] = p(Param::FilterResonance);
@@ -1744,8 +3121,12 @@ private:
 
         // -- Pitches.
         const double bendSt = bend_ * static_cast<double>(p(Param::BendRange));
+        // The note's own bend and the pitch envelope join it (zero at rest).
+        const double pitchEnvSt = p(Param::PitchEnvAmount) != 0.0f
+            ? static_cast<double>(p(Param::PitchEnvAmount)) * v.pitchEnv.getNextValue() : 0.0;
         const double notePitch = v.pitch + bendSt + static_cast<double>(p(Param::MasterTune)) / 100.0
-                               + mod(ModDest::Pitch);
+                               + mod(ModDest::Pitch)
+                               + (noteBend_[channel] * static_cast<double>(p(Param::MpeBendRange)) + pitchEnvSt);
         const double baseHz = noteHz(notePitch);
         const double limitHz = 0.499 * internalRate_;
         auto clampHz = [&](double hz) noexcept { return std::clamp(hz, 0.0, limitHz); };
@@ -1761,10 +3142,12 @@ private:
             for (int k = 0; k < 2; ++k)
                 wtRatio[static_cast<size_t>(k)] = std::exp2((12.0 * p(wtParam(k, 3)) + p(wtParam(k, 4))
                     + p(wtParam(k, 5)) / 100.0 + mod(dest(ModDest::Osc1Pitch, k))) / 12.0);
-        std::array<double, 4> opHz {};
-        std::array<bool, 4> opFixed {};
-        if (v.engine == Engine::Fm)
-            for (int k = 0; k < 4; ++k)
+        const bool fm = v.engine == Engine::Fm || v.engine == Engine::Fm6;
+        const int numOps = v.engine == Engine::Fm6 ? kNumOperators : 4;
+        std::array<double, kNumOperators> opHz {};
+        std::array<bool, kNumOperators> opFixed {};
+        if (fm)
+            for (int k = 0; k < numOps; ++k)
             {
                 opFixed[static_cast<size_t>(k)] = ip(opParam(k, 2)) != 0;
                 opHz[static_cast<size_t>(k)] = opFixed[static_cast<size_t>(k)]
@@ -1795,10 +3178,18 @@ private:
                                 clampHz(unisonHz * uv.spread[static_cast<size_t>(k)] * wtRatio[static_cast<size_t>(k)]));
                     break;
                 case Engine::Fm:
-                    for (int k = 0; k < 4; ++k)
+                case Engine::Fm6:
+                    for (int k = 0; k < numOps; ++k)
                         setRamp(uv.opFreq[static_cast<size_t>(k)],
                                 clampHz(opFixed[static_cast<size_t>(k)] ? opHz[static_cast<size_t>(k)]
                                                                         : unisonHz * opHz[static_cast<size_t>(k)]));
+                    break;
+                case Engine::String:
+                case Engine::Modal:
+                case Engine::Additive:
+                    setRamp(uv.freq[0], clampHz(unisonHz));
+                    break;
+                case Engine::Granular:
                     break;
             }
             if (v.zone != nullptr)
@@ -1834,16 +3225,20 @@ private:
             setRamp(v.wtLevel[static_cast<size_t>(k)], unit(sm(kWt1Level + k) + mod(dest(ModDest::Osc1Level, k))));
         }
         const double keyOctaves = (keyPitch - 60.0) / 12.0;
-        if (v.engine == Engine::Fm)
-            for (int k = 0; k < 4; ++k)
+        if (fm)
+            for (int k = 0; k < numOps; ++k)
             {
                 const double velSens = static_cast<double>(p(opParam(k, 5)));
                 const double keyDb = 6.0 * static_cast<double>(p(opParam(k, 6))) * keyOctaves;
-                const double level = unit(sm(kOp1Level + k) + mod(dest(ModDest::Op1Level, k)))
+                const double level = unit(sm(opSmoothed(k)) + mod(opLevelDest(k)))
                                    * (1.0 - velSens * (1.0 - v.velocity)) * std::pow(10.0, keyDb / 20.0);
                 setRamp(v.opLevel[static_cast<size_t>(k)], level);
             }
         setRamp(v.feedback, unit(sm(kFeedback) + mod(ModDest::FmFeedback)));
+        setRamp(v.oscFm, std::clamp(sm(kOscFm) + mod(ModDest::OscFm), 0.0, 8.0));
+        setRamp(v.ring, unit(sm(kRing) + mod(ModDest::RingLevel)));
+        setRamp(v.warp[0], unit(sm(kWarp1) + mod(ModDest::WtWarp)));
+        setRamp(v.warp[1], unit(sm(kWarp2) + mod(ModDest::WtWarp)));
 
         // -- Wavetable mip levels for this period's highest frequency.
         if (v.engine == Engine::Wavetable)
@@ -1852,7 +3247,13 @@ private:
                 {
                     auto& uv = v.uni[static_cast<size_t>(u)];
                     const auto& r = uv.freq[static_cast<size_t>(k)];
-                    uv.mip[static_cast<size_t>(k)] = bankFor(v, k).selectMip(std::max(r.start, r.target), internalRate_);
+                    double reach = 1.0;   // how far a warp and the FM stretch the spectrum
+                    const auto warp = static_cast<WarpMode>(ip(wtParam(k, 6)));
+                    const auto& wr = v.warp[static_cast<size_t>(k)];
+                    if (warp != WarpMode::Off) reach = warpReach(warp, std::max(wr.start, wr.target));
+                    if (k == 0) reach *= 1.0 + std::max(v.oscFm.start, v.oscFm.target);
+                    uv.mip[static_cast<size_t>(k)] =
+                        bankFor(v, k).selectMip(std::max(r.start, r.target) * reach, internalRate_);
                 }
 
         // -- Filter.
@@ -1863,16 +3264,38 @@ private:
                              + static_cast<double>(p(Param::FilterEnvAmount)) * envScale * source(ModSource::Env2)
                              + mod(ModDest::Cutoff) + cutDrift;
         const auto filterType = static_cast<FilterType>(ip(Param::FilterType));
+        double formantShift = 1.0;
         if (filterType != FilterType::Off || first)
         {
             const double cutoff = std::clamp(std::exp2(octaves), 10.0, std::min(0.49 * internalRate_, 40000.0));
+            formantShift = std::clamp(cutoff / 1000.0, 0.5, 2.0);
             setRamp(v.g, std::tan(pi<double> * cutoff / internalRate_));
+            // The comb's delay is the period of the cutoff.
+            if (filterType == FilterType::Comb || first)
+                setRamp(v.combDelay, std::clamp(internalRate_ / cutoff, 2.0, static_cast<double>(lineMask_ - 4)));
         }
         const double resonance = unit(sm(kResonance) + mod(ModDest::Resonance));
         setRamp(v.resonance, resonance);
-        if (filterType >= FilterType::SvfLp || first)
+        if (filterType == FilterType::Sem)
+            setRamp(v.svfK, 2.0 - 1.9 * resonance);              // Q from 0.5 to 10
+        else if (filterType == FilterType::Formant)
+            setRamp(v.svfK, 0.5 / std::pow(5.0, resonance));     // Q from 2 to 10
+        else if ((filterType >= FilterType::SvfLp && filterType <= FilterType::SvfNotch) || first)
             setRamp(v.svfK, 2.0 / std::pow(100.0, resonance));   // Q from 0.5 to 50
         setRamp(v.drive, std::max(sm(kDrive), 1.01));
+        setRamp(v.morph, unit(sm(kMorph) + mod(ModDest::FilterMorph)));
+        if (filterType == FilterType::Formant) tickFormant(v, formantShift, first);
+        setRamp(v.saturation, unit(sm(kSaturation)));
+        setRamp(v.filterFm, std::clamp(sm(kFilterFm) + mod(ModDest::FilterFm), 0.0, 8.0));
+        if (v.filterFm.live() || first)
+            setRamp(v.fmHz, clampHz(baseHz * static_cast<double>(p(Param::FilterFmRatio))));
+        if (static_cast<Filter2Type>(ip(Param::Filter2Type)) != Filter2Type::Off || first)
+        {
+            const double cutoff2 = std::clamp(std::exp2(sm(kCutoff2) + mod(ModDest::Filter2Cutoff)), 10.0,
+                                              std::min(0.49 * internalRate_, 40000.0));
+            setRamp(v.g2, std::tan(pi<double> * cutoff2 / internalRate_));
+            setRamp(v.k2, 2.0 / std::pow(100.0, unit(sm(kResonance2))));
+        }
 
         // -- Amplifier and pan (MIDI expression scales the level).
         setRamp(v.ampGain, v.velGain * std::max(0.0, 1.0 + mod(ModDest::Amp)) * expression_);
@@ -1899,7 +3322,10 @@ private:
                 {
                     auto& uv = v.uni[static_cast<size_t>(u)];
                     auto& o = uv.osc[static_cast<size_t>(k)];
-                    const bool on = v.oscLevel[static_cast<size_t>(k)].live();
+                    // Oscillator 2 also runs to modulate oscillator 1, and both for the ring.
+                    const bool on = v.oscLevel[static_cast<size_t>(k)].live()
+                                 || (k == 1 && (v.oscFm.live() || v.ring.live()))
+                                 || (k == 0 && v.ring.live());
                     o.setWaveform(waveOf(static_cast<OscWave>(ip(oscParam(k, 0)))));
                     o.setTriangleShape(triangleShape);
                     o.setPulseWidth(static_cast<T>(v.pulseWidth[static_cast<size_t>(k)].start));
@@ -1921,6 +3347,224 @@ private:
         v.sub.setWaveform(subWaveOf(static_cast<SubWave>(ip(Param::SubWave))));
         v.sub.setTriangleShape(triangleShape);
         v.sub.setFrequency(static_cast<T>(v.subFreq.start));
+
+        switch (v.engine)
+        {
+            case Engine::String:   tickString(v, mod(ModDest::EngineColor), first); break;
+            case Engine::Modal:    tickModal(v, mod(ModDest::EngineColor)); break;
+            case Engine::Additive: tickPartials(v, mod(ModDest::EngineColor), first); break;
+            default: break;
+        }
+    }
+
+    /** Formant filter: the three bands of the vowel filter.morph points at
+     *  (A, E, I, O, U along its travel), moved by @p shift. */
+    void tickFormant(Voice& v, double shift, bool first) noexcept
+    {
+        static constexpr double kHz[5][3] = {
+            { 650.0, 1080.0, 2650.0 }, { 400.0, 1700.0, 2600.0 }, { 290.0, 1870.0, 2800.0 },
+            { 400.0, 800.0, 2600.0 }, { 350.0, 600.0, 2700.0 } };
+        static constexpr double kDb[5][2] = {
+            { -6.0, -7.0 }, { -14.0, -12.0 }, { -15.0, -18.0 }, { -10.0, -12.0 }, { -20.0, -17.0 } };
+        const double at = 4.0 * std::clamp(v.morph.target, 0.0, 1.0);
+        const int i = std::min(static_cast<int>(at), 3);
+        const double t = at - static_cast<double>(i);
+        for (int b = 0; b < 3; ++b)
+        {
+            const double hz = shift * (kHz[i][b] + (kHz[i + 1][b] - kHz[i][b]) * t);
+            const double g = std::tan(pi<double> * std::min(hz, 0.45 * internalRate_) / internalRate_);
+            auto& r = v.formantG[static_cast<size_t>(b)];
+            if (first) r.snap(g);
+            else r.to(g, invPeriod_);
+        }
+        for (int b = 0; b < 2; ++b)
+        {
+            const double level = std::pow(10.0, (kDb[i][b] + (kDb[i + 1][b] - kDb[i][b]) * t) / 20.0);
+            auto& r = v.formantA[static_cast<size_t>(b)];
+            if (first) r.snap(level);
+            else r.to(level, invPeriod_);
+        }
+    }
+
+    /** How many times a warp can raise the slope of the phase: the factor a
+     *  warped oscillator's band-limiting allows for. */
+    [[nodiscard]] static double warpReach(WarpMode mode, double amount) noexcept
+    {
+        switch (mode)
+        {
+            case WarpMode::Off:             return 1.0;
+            case WarpMode::Bend:            return std::exp2(3.0 * amount);
+            case WarpMode::Squeeze:         return 1.0 / (1.0 - 0.9 * amount);
+            case WarpMode::PhaseDistortion: return 0.5 / (0.5 - 0.45 * amount);
+            case WarpMode::Sync:
+            case WarpMode::SoftSync:
+            case WarpMode::Formant:         return 1.0 + 7.0 * amount;
+        }
+        return 1.0;
+    }
+
+    /** A drawn envelope's value now; then it moves on one control period.
+     *  Each point is reached from wherever the envelope is, in its time and
+     *  with its curve, so no setting makes it jump. With the loop on, the
+     *  points from loop start to loop end repeat while the key is held. */
+    [[nodiscard]] double advanceMseg(Voice& v, int m) noexcept
+    {
+        auto& s = v.mseg[static_cast<size_t>(m)];
+        const int points = std::clamp(ip(msegParam(m, 0)), 1, kMsegPoints);
+        const bool loop = ip(msegParam(m, 1)) != 0 && !s.released;
+        const int loopEnd = std::clamp(ip(msegParam(m, 3)), 1, points) - 1;
+        const int loopStart = std::clamp(ip(msegParam(m, 2)) - 1, 0, loopEnd);
+        // Segments that are over (those of no length too) are left behind, a
+        // bounded number per tick.
+        for (int guard = 0; guard < 2 * kMsegPoints && s.segment < points; ++guard)
+        {
+            const double length = 0.001 * static_cast<double>(p(msegParam(m, 4 + s.segment)));
+            if (s.time < length) break;
+            s.time -= length;
+            s.from = static_cast<double>(p(msegParam(m, 12 + s.segment)));
+            if (loop && s.segment == loopEnd) s.segment = loopStart;
+            else ++s.segment;
+        }
+        double value = s.from;
+        if (s.segment < points)
+        {
+            const double length = 0.001 * static_cast<double>(p(msegParam(m, 4 + s.segment)));
+            const double x = length > 0.0 ? std::min(s.time / length, 1.0) : 1.0;
+            const double c = static_cast<double>(p(msegParam(m, 20 + s.segment)));
+            const double bent = c > 0.0 ? 1.0 - std::pow(1.0 - x, 1.0 + 4.0 * c)
+                              : c < 0.0 ? std::pow(x, 1.0 - 4.0 * c) : x;
+            value = s.from + (static_cast<double>(p(msegParam(m, 12 + s.segment))) - s.from) * bent;
+        }
+        s.value = value;
+        s.time += static_cast<double>(kControlPeriod) / baseRate_;
+        return value;
+    }
+
+    /** String engine: the line's length and the loop's gain for this pitch. */
+    void tickString(Voice& v, double color, bool first) noexcept
+    {
+        const double hz = std::max(v.uni[0].freq[0].target, kLowestDelayHz);
+        const double damping = std::clamp(static_cast<double>(p(Param::StringDamping)) - color, 0.0, 1.0);
+        const double b = 0.95 * damping;
+        const double w = twoPi<double> * hz / internalRate_;
+        const double cw = std::cos(w), sw = std::sin(w);
+        // The damping filter's delay and loss at the note's pitch: the line
+        // is shorter by the one and the loop's gain makes up the other, so
+        // the pitch and string.decay hold whatever the damping.
+        const double lag = std::atan2(b * sw, 1.0 - b * cw) / w;
+        const double loss = (1.0 - b) / std::sqrt(1.0 - 2.0 * b * cw + b * b);
+        const double seconds = 0.001 * static_cast<double>(p(Param::StringDecay));
+        const double trip = std::exp(-6.907755278982137 / (hz * seconds));
+        v.stringCoef = b;
+        v.stringGain = std::min(trip / loss, 1.0);
+        const double delay = std::clamp(internalRate_ / hz - lag, 2.0, static_cast<double>(lineMask_ - 4));
+        if (first) v.stringDelay.snap(delay);
+        else v.stringDelay.to(delay, invPeriod_);
+    }
+
+    /** Modal engine: each mode's rotation for this pitch; its decay when the
+     *  parameters move. */
+    void tickModal(Voice& v, double color) noexcept
+    {
+        const double hz = v.uni[0].freq[0].target;
+        const bool setup = v.modalStamp != engineStamp_ || color != v.engineColor || v.modalHz < 0.0;
+        if (!setup && hz == v.modalHz) return;
+        const auto material = static_cast<ModalMaterial>(ip(Param::ModalMaterial));
+        if (setup)
+        {
+            const double bright = std::clamp(static_cast<double>(p(Param::ModalBrightness)) + color, 0.0, 1.0);
+            const double seconds = 0.001 * static_cast<double>(p(Param::ModalDecay));
+            for (int k = 0; k < kNumModes; ++k)
+            {
+                // Higher modes die sooner, the more so the duller the body.
+                const double t60 = seconds / std::pow(std::max(modeRatio(material, k), 1.0), 2.0 * (1.0 - bright));
+                v.modeRadius[static_cast<size_t>(k)] = std::exp(-6.907755278982137 / (t60 * internalRate_));
+            }
+        }
+        v.modalHz = hz;
+        v.modalStamp = engineStamp_;
+        v.engineColor = color;
+        for (int k = 0; k < kNumModes; ++k)
+        {
+            const auto i = static_cast<size_t>(k);
+            const double f = hz * modeRatio(material, k);
+            double c = 0.0, s = 0.0;
+            if (f < 0.45 * internalRate_)
+            {
+                const double w = twoPi<double> * f / internalRate_;
+                c = v.modeRadius[i] * std::cos(w);
+                s = v.modeRadius[i] * std::sin(w);
+            }
+            v.modeCos[i] = c;
+            v.modeSin[i] = s;
+        }
+    }
+
+    /** Additive engine: each partial's rotation for this pitch and the level
+     *  it moves to over the period (fading out towards Nyquist). */
+    void tickPartials(Voice& v, double color, bool first) noexcept
+    {
+        const double hz = v.uni[0].freq[0].target;
+        const int count = std::clamp(ip(Param::AdditivePartials), 1, kMaxPartials);
+        const double stretch = static_cast<double>(p(Param::AdditiveStretch));
+        const double inharmonic = 0.004 * stretch * stretch;
+        const double limit = 0.48 * internalRate_;
+        const double fade = 0.04 * internalRate_;
+        const double w = twoPi<double> * hz / internalRate_;
+        const bool moved = hz != v.addHz || v.addStamp != engineStamp_;
+        v.addHz = hz;
+        v.addStamp = engineStamp_;
+        const double c1 = std::cos(w), s1 = std::sin(w);
+        double c = 1.0, s = 0.0;
+        int live = 0;
+        for (int n = 0; n < kMaxPartials; ++n)
+        {
+            const auto i = static_cast<size_t>(n);
+            const double h = static_cast<double>(n + 1);
+            const double bend = inharmonic > 0.0 ? std::sqrt(1.0 + inharmonic * (h * h - 1.0)) : 1.0;
+            double target = 0.0;
+            if (n < count)
+            {
+                if (moved)
+                {
+                    if (inharmonic > 0.0)
+                    {
+                        c = std::cos(w * h * bend);
+                        s = std::sin(w * h * bend);
+                    }
+                    else
+                    {
+                        // The next harmonic's rotation from this one's.
+                        const double next = c * c1 - s * s1;
+                        s = s * c1 + c * s1;
+                        c = next;
+                    }
+                    v.addCos[i] = c;
+                    v.addSin[i] = s;
+                }
+                const double room = std::clamp((limit - hz * h * bend) / fade, 0.0, 1.0);
+                // Engine Color brightens (above zero) or dulls the upper partials.
+                const double tint = std::clamp(1.0 + color * (1.0 - 1.0 / h), 0.0, 2.0);
+                target = partialLevel_[i] * room * tint;
+            }
+            if (first)
+            {
+                v.addAmp[i] = target;
+                v.addStep[i] = 0.0;
+            }
+            else
+            {
+                // Towards the target in 10 ms, a straight line inside the period.
+                const double next = v.addAmp[i] + (target - v.addAmp[i]) * smoothAlpha_;
+                v.addStep[i] = (next - v.addAmp[i]) * invPeriod_;
+            }
+            if (target > 0.0 || v.addAmp[i] > 1e-9) live = n + 1;
+            // The phasor's length, kept at one.
+            const double keep = 1.5 - 0.5 * (v.addC[i] * v.addC[i] + v.addS[i] * v.addS[i]);
+            v.addC[i] *= keep;
+            v.addS[i] *= keep;
+        }
+        v.addCount = live;
     }
 
     [[nodiscard]] static typename Oscillator<T>::Waveform waveOf(OscWave w) noexcept
@@ -2025,11 +3669,12 @@ private:
         }
     }
 
-    // Voices render in chunks, two at a time. Each lane first gathers its
-    // voice's sources and the per-sample values of its filter and amplifier;
-    // then both filter recursions run in one loop. A ZDF ladder or SVF sample
-    // is a chain of dependent operations, so a second independent chain in
-    // flight nearly halves the filter's cost. The arithmetic per voice is
+    // Voices render in chunks, flightOf() of them at a time. Each lane first
+    // gathers its voice's sources and the per-sample values of its filter and
+    // amplifier; then the lanes' filter recursions run in one loop. A ZDF
+    // ladder or SVF sample is a chain of dependent operations, so a second
+    // independent chain in flight nearly halves the filter's cost (and four
+    // lower it again on the cores named at kFlight). The arithmetic per voice is
     // unchanged and every output sample still sums the voices in index order,
     // so the output is identical to rendering the voices one after another.
     // Without a filter there is no recursion to interleave: each voice
@@ -2044,18 +3689,23 @@ private:
                 if (v.active) gather(v, lanes_[0], from, to, type, hiL, hiR);
             return;
         }
+        const bool second = static_cast<Filter2Type>(ip(Param::Filter2Type)) != Filter2Type::Off;
+        const int flight = flightOf(type);
         for (int c0 = from; c0 < to; c0 += kChunk)
         {
             const int c1 = std::min(to, c0 + kChunk);
-            bool pending = false;
+            int pending = 0;
             for (auto& v : voices_)
             {
                 if (!v.active) continue;
-                gather(v, lanes_[pending ? 1 : 0], c0, c1, type, hiL, hiR);
-                if (pending) mixLanes(type, hiL, hiR, true);
-                pending = !pending;
+                gather(v, lanes_[static_cast<size_t>(pending)], c0, c1, type, hiL, hiR);
+                if (++pending == flight)
+                {
+                    mixLanes(type, hiL, hiR, pending, second);
+                    pending = 0;
+                }
             }
-            if (pending) mixLanes(type, hiL, hiR, false);
+            if (pending > 0) mixLanes(type, hiL, hiR, pending, second);
         }
     }
 
@@ -2067,8 +3717,15 @@ private:
         const bool filtered = type != FilterType::Off;
         const bool ladder = type == FilterType::LadderLp24 || type == FilterType::LadderLp12
                          || type == FilterType::LadderBp12 || type == FilterType::LadderHp24;
+        // The filters whose lane carries the resonance itself, and those with a drive.
+        const bool driven = ladder || type == FilterType::DiodeLp || type == FilterType::K35Lp
+                         || type == FilterType::K35Hp;
+        const bool byResonance = driven || type == FilterType::Comb;
+        const bool newer = type > FilterType::SvfNotch;
         lane.voice = &v;
         lane.start = from;
+        lane.second = filtered ? static_cast<Filter2Type>(ip(Param::Filter2Type)) : Filter2Type::Off;
+        lane.parallel = static_cast<FilterRouting>(ip(Param::FilterRouting)) == FilterRouting::Parallel;
         int i = from;
         while (i < to)
         {
@@ -2087,6 +3744,9 @@ private:
             renderSources(v, L, R, m);
 
             const int pos0 = v.tickPos;
+            // What only the newer filters, the second one and the filter FM read.
+            const bool extras = filtered && (newer || lane.second != Filter2Type::Off || v.filterFm.live());
+            if (filtered && v.saturation.live()) saturateSources(v, L, R, m, pos0);
             for (int j = 0; j < m; ++j)
             {
                 const int pos = pos0 + j;
@@ -2094,8 +3754,9 @@ private:
                 if (filtered)
                 {
                     lane.g[s] = static_cast<T>(v.g.at(pos));
-                    lane.q[s] = static_cast<T>(ladder ? v.resonance.at(pos) : v.svfK.at(pos));
-                    if (ladder) lane.drive[s] = static_cast<T>(v.drive.at(pos));
+                    lane.q[s] = static_cast<T>(byResonance ? v.resonance.at(pos) : v.svfK.at(pos));
+                    if (driven) lane.drive[s] = static_cast<T>(v.drive.at(pos));
+                    if (extras) gatherExtras(v, lane, s, pos, type);
                 }
                 double gain = v.amp.getNextValue() * v.ampGain.at(pos);
                 if (v.stealLeft >= 0)
@@ -2136,38 +3797,145 @@ private:
         lane.count = to - from;
     }
 
-    void mixLanes(FilterType type, T* outL, T* outR, bool pair) noexcept
+    /** What the newer filters, the second filter and the filter FM read at
+     *  one sample of the lane. */
+    void gatherExtras(Voice& v, Lane& lane, size_t s, int pos, FilterType type) noexcept
     {
-        using detail::LadderTap;
-        switch (type)
+        constexpr double kHighestG = 31.82;   // tan(0.49 pi)
+        double swing = 1.0;
+        if (v.filterFm.live())
         {
-            case FilterType::LadderLp24: mixWith<LadderKernel<LadderTap::LP24>>(outL, outR, pair); break;
-            case FilterType::LadderLp12: mixWith<LadderKernel<LadderTap::LP12>>(outL, outR, pair); break;
-            case FilterType::LadderBp12: mixWith<LadderKernel<LadderTap::BP12>>(outL, outR, pair); break;
-            case FilterType::LadderHp24: mixWith<LadderKernel<LadderTap::HP24>>(outL, outR, pair); break;
-            case FilterType::SvfHp:      mixWith<SvfKernel<FilterType::SvfHp>>(outL, outR, pair); break;
-            case FilterType::SvfBp:      mixWith<SvfKernel<FilterType::SvfBp>>(outL, outR, pair); break;
-            case FilterType::SvfNotch:   mixWith<SvfKernel<FilterType::SvfNotch>>(outL, outR, pair); break;
-            default:                     mixWith<SvfKernel<FilterType::SvfLp>>(outL, outR, pair); break;
+            // The cutoff moves filter.fm octaves either side, at the rate of a sine.
+            swing = std::exp2(v.filterFm.at(pos) * fastSin(twoPi<double> * v.fmPhase));
+            lane.g[s] = static_cast<T>(std::min(static_cast<double>(lane.g[s]) * swing, kHighestG));
+            v.fmPhase += v.fmHz.at(pos) / internalRate_;
+            if (v.fmPhase >= 1.0) v.fmPhase -= 1.0;
+        }
+        if (lane.second != Filter2Type::Off)
+        {
+            lane.g2[s] = static_cast<T>(v.g2.at(pos));
+            lane.k2[s] = static_cast<T>(v.k2.at(pos));
+        }
+        if (type == FilterType::Sem)
+        {
+            lane.morph[s] = static_cast<T>(v.morph.at(pos));
+        }
+        else if (type == FilterType::Comb)
+        {
+            lane.morph[s] = static_cast<T>(v.morph.at(pos));
+            lane.aux[s] = static_cast<T>(std::clamp(v.combDelay.at(pos) / swing, 2.0,
+                                                    static_cast<double>(lineMask_ - 4)));
+        }
+        else if (type == FilterType::Formant)
+        {
+            lane.g[s] = static_cast<T>(std::min(v.formantG[0].at(pos) * swing, kHighestG));
+            lane.aux[s] = static_cast<T>(std::min(v.formantG[1].at(pos) * swing, kHighestG));
+            lane.drive[s] = static_cast<T>(std::min(v.formantG[2].at(pos) * swing, kHighestG));
+            lane.morph[s] = static_cast<T>(v.formantA[0].at(pos));
+            lane.aux2[s] = static_cast<T>(v.formantA[1].at(pos));
         }
     }
 
-    /** Filters the gathered lanes and adds them to the output; with a pair,
-     *  the samples both lanes hold are interleaved. */
-    template <class Kernel>
-    void mixWith(T* outL, T* outR, bool pair) noexcept
+    /** tanh through its antiderivative (ln cosh), one sample to the next: the
+     *  mean of tanh over the step the input took, which leaves far less alias
+     *  than tanh of each sample. */
+    [[nodiscard]] static double smoothTanh(double u, double& last, double& area) noexcept
+    {
+        const double a = std::abs(u);
+        const double f = a + std::log1p(std::exp(-2.0 * a)) - 0.6931471805599453;
+        const double du = u - last;
+        const double y = std::abs(du) > 1e-5 ? (f - area) / du : std::tanh(0.5 * (u + last));
+        last = u;
+        area = f;
+        return y;
+    }
+
+    /** The saturator before the filter: the sources pushed into a tanh, by
+     *  up to 18 dB at filter.saturation 1. Unit gain as the amount reaches 0. */
+    void saturateSources(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        for (int j = 0; j < m; ++j)
+        {
+            const double d = std::max(8.0 * v.saturation.at(pos0 + j), 1e-3);
+            const double makeup = (1.0 + 0.35 * d) / d;
+            L[j] = makeup * smoothTanh(d * L[j], v.satIn[0], v.satArea[0]);
+            if (v.stereo) R[j] = makeup * smoothTanh(d * R[j], v.satIn[1], v.satArea[1]);
+        }
+    }
+
+    template <class Kernel, FilterType Type>
+    void mixBoth(T* outL, T* outR, int lanes, bool second) noexcept
+    {
+        if (second) mixWith<TwoFilters<Kernel>, flightOf(Type)>(outL, outR, lanes);
+        else mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
+    }
+
+    void mixLanes(FilterType type, T* outL, T* outR, int lanes, bool second) noexcept
+    {
+        using detail::LadderTap;
+        using F = FilterType;
+        switch (type)
+        {
+            case FilterType::LadderLp24: mixBoth<LadderKernel<LadderTap::LP24>, F::LadderLp24>(outL, outR, lanes, second); break;
+            case FilterType::LadderLp12: mixBoth<LadderKernel<LadderTap::LP12>, F::LadderLp12>(outL, outR, lanes, second); break;
+            case FilterType::LadderBp12: mixBoth<LadderKernel<LadderTap::BP12>, F::LadderBp12>(outL, outR, lanes, second); break;
+            case FilterType::LadderHp24: mixBoth<LadderKernel<LadderTap::HP24>, F::LadderHp24>(outL, outR, lanes, second); break;
+            case FilterType::SvfHp:      mixBoth<SvfKernel<FilterType::SvfHp>, F::SvfHp>(outL, outR, lanes, second); break;
+            case FilterType::SvfBp:      mixBoth<SvfKernel<FilterType::SvfBp>, F::SvfBp>(outL, outR, lanes, second); break;
+            case FilterType::SvfNotch:   mixBoth<SvfKernel<FilterType::SvfNotch>, F::SvfNotch>(outL, outR, lanes, second); break;
+            case FilterType::DiodeLp:    mixBoth<DiodeKernel, F::DiodeLp>(outL, outR, lanes, second); break;
+            case FilterType::K35Lp:      mixBoth<K35Kernel<false>, F::K35Lp>(outL, outR, lanes, second); break;
+            case FilterType::K35Hp:      mixBoth<K35Kernel<true>, F::K35Hp>(outL, outR, lanes, second); break;
+            case FilterType::Sem:        mixBoth<SemKernel, F::Sem>(outL, outR, lanes, second); break;
+            case FilterType::Comb:       mixBoth<CombKernel, F::Comb>(outL, outR, lanes, second); break;
+            case FilterType::Formant:    mixBoth<FormantKernel, F::Formant>(outL, outR, lanes, second); break;
+            default:                     mixBoth<SvfKernel<FilterType::SvfLp>, F::SvfLp>(outL, outR, lanes, second); break;
+        }
+    }
+
+    /** Filters the gathered lanes and adds them to the output; the samples
+     *  the lanes in flight all hold are interleaved, the rest of each lane
+     *  follows in lane order (so every output sample still adds its voices in
+     *  that order). */
+    template <class Kernel, int Flight>
+    void mixWith(T* outL, T* outR, int lanes) noexcept
     {
         Lane& a = lanes_[0];
         Lane& b = lanes_[1];
-        const int both = pair ? std::min(a.count, b.count) : 0;
-        for (int j = 0; j < both; ++j)
+        int done = 0;
+        if constexpr (Flight >= 4)
+        {
+            if (lanes == 4)
+            {
+                Lane& c = lanes_[2];
+                Lane& d = lanes_[3];
+                done = std::min(std::min(a.count, b.count), std::min(c.count, d.count));
+                for (int j = 0; j < done; ++j)
+                {
+                    mixSample<Kernel>(a, j, outL, outR);
+                    mixSample<Kernel>(b, j, outL, outR);
+                    mixSample<Kernel>(c, j, outL, outR);
+                    mixSample<Kernel>(d, j, outL, outR);
+                }
+            }
+        }
+        const int both = lanes >= 2 ? std::min(a.count, b.count) : 0;
+        for (int j = done; j < both; ++j)
         {
             mixSample<Kernel>(a, j, outL, outR);
             mixSample<Kernel>(b, j, outL, outR);
         }
-        for (int j = both; j < a.count; ++j) mixSample<Kernel>(a, j, outL, outR);
-        if (pair)
-            for (int j = both; j < b.count; ++j) mixSample<Kernel>(b, j, outL, outR);
+        for (int j = std::max(done, both); j < a.count; ++j) mixSample<Kernel>(a, j, outL, outR);
+        if (lanes >= 2)
+            for (int j = std::max(done, both); j < b.count; ++j) mixSample<Kernel>(b, j, outL, outR);
+        if constexpr (Flight > 2)
+        {
+            for (int n = 2; n < lanes; ++n)
+            {
+                Lane& lane = lanes_[static_cast<size_t>(n)];
+                for (int j = done; j < lane.count; ++j) mixSample<Kernel>(lane, j, outL, outR);
+            }
+        }
     }
 
     template <class Kernel>
@@ -2222,6 +3990,248 @@ private:
         }
     };
 
+    /** The feedback of the newer filters, bounded as the ladder bounds its own. */
+    [[nodiscard]] static T bounded(T x, T drive) noexcept
+    {
+        return drive > T(1) ? fastTanh(x * drive) / drive : x;
+    }
+
+    /** A ladder of four stages that load one another, as a ladder of diodes
+     *  does: each stage reads the mean of its neighbours, the first one the
+     *  input and the second stage. Solved without a delay in the loop, as
+     *  the transistor ladder is. Its resonance sits at 1 / sqrt(2) of the
+     *  stages' own corner, so the stages are tuned that much higher and the
+     *  peak (and the self-oscillation, from a resonance of about 0.97)
+     *  stays at the cutoff. */
+    struct DiodeKernel
+    {
+        struct Coeffs
+        {
+            T g, h, i4, G4, i3, G3, i2, G2, i1, G1, k, invDen, makeup;
+        };
+
+        static T step(T x, std::array<T, 4>& z, const Coeffs& c, T drive) noexcept
+        {
+            // Each stage's output is a gain times the stage before it plus
+            // what its own state and the stages after it leave: G y + S.
+            const T S4 = z[3] * c.i4;
+            const T S3 = (c.h * S4 + z[2]) * c.i3;
+            const T S2 = (c.h * S3 + z[1]) * c.i2;
+            const T S1 = (c.g * S2 + z[0]) * c.i1;
+            const T sigma = c.G4 * (c.G3 * (c.G2 * S1 + S2) + S3) + S4;
+            const T u = (x - c.k * bounded(sigma, drive)) * c.invDen;
+            const T y1 = c.G1 * u + S1;
+            const T y2 = c.G2 * y1 + S2;
+            const T y3 = c.G3 * y2 + S3;
+            const T y4 = c.G4 * y3 + S4;
+            z[0] = T(2) * y1 - z[0];
+            z[1] = T(2) * y2 - z[1];
+            z[2] = T(2) * y3 - z[2];
+            z[3] = T(2) * y4 - z[3];
+            return y4 * c.makeup;
+        }
+
+        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        {
+            Coeffs c;
+            c.g = T(1.4142135623730951) * lane.g[s];
+            c.h = T(0.5) * c.g;
+            c.i4 = T(1) / (T(1) + c.g);
+            c.G4 = c.h * c.i4;
+            c.i3 = T(1) / (T(1) + c.g - c.h * c.G4);
+            c.G3 = c.h * c.i3;
+            c.i2 = T(1) / (T(1) + c.g - c.h * c.G3);
+            c.G2 = c.h * c.i2;
+            c.i1 = T(1) / (T(1) + c.g - c.g * c.G2);
+            c.G1 = c.g * c.i1;
+            c.k = T(17.5) * lane.q[s];   // the loop oscillates from k = 17
+            c.invDen = T(1) / (T(1) + c.k * c.G4 * c.G3 * c.G2 * c.G1);
+            // The loop takes 1 / (1 + k) of the pass band; half of that loss (in dB) is given back.
+            c.makeup = std::sqrt(T(1) + T(0.25) * c.k);
+            const T drive = lane.drive[s];
+            l = static_cast<double>(step(static_cast<T>(l), v.ladder[0], c, drive));
+            r = v.stereo ? static_cast<double>(step(static_cast<T>(r), v.ladder[1], c, drive)) : l;
+        }
+    };
+
+    /** Two one-pole stages with the difference of their outputs fed back to
+     *  the input (a Sallen-Key loop): 12 dB per octave, a resonance that
+     *  reaches self-oscillation at the cutoff (from about 0.96) and a bounded
+     *  feedback. The loop is solved as if linear, which gives the signal
+     *  that feeds back; bounded, it runs the two stages. */
+    template <bool Highpass> struct K35Kernel
+    {
+        static T step(T x, std::array<T, 4>& z, T G, T k, T invDen, T drive) noexcept
+        {
+            const T s1 = (T(1) - G) * z[0];
+            const T s2 = (T(1) - G) * z[1];
+            const T first = (G * x - G * k * s2 + s1) * invDen;
+            const T band = first - (G * first + s2);
+            const T in = x + k * bounded(band, drive);
+            const T y1 = G * in + s1;
+            const T y2 = G * y1 + s2;
+            z[0] = T(2) * y1 - z[0];
+            z[1] = T(2) * y2 - z[1];
+            if constexpr (Highpass) return in - T(2) * y1 + y2;
+            else return y2;
+        }
+
+        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        {
+            const T g = lane.g[s];
+            const T G = g / (T(1) + g);
+            const T k = T(2.08) * lane.q[s];   // the loop oscillates from k = 2
+            const T invDen = T(1) / (T(1) - k * G * (T(1) - G));
+            const T drive = lane.drive[s];
+            l = static_cast<double>(step(static_cast<T>(l), v.ladder[0], G, k, invDen, drive));
+            r = v.stereo ? static_cast<double>(step(static_cast<T>(r), v.ladder[1], G, k, invDen, drive)) : l;
+        }
+    };
+
+    /** A two-pole state-variable filter whose output moves with filter.morph
+     *  from the low-pass (0) through the notch (0.5) to the high-pass (1). */
+    struct SemKernel
+    {
+        static double step(T x, detail::TptSvfState<T>& state, T a1, T a2, T a3, T k, T low, T high) noexcept
+        {
+            const auto o = detail::tptSvfStep(x, state, a1, a2, a3);
+            return static_cast<double>(low * o.lowpass + high * (x - k * o.bandpass - o.lowpass));
+        }
+
+        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        {
+            const T g = lane.g[s];
+            const T k = lane.q[s];
+            const T a1 = T(1) / (T(1) + g * (g + k));
+            const T a2 = g * a1;
+            const T a3 = g * a2;
+            const T m = lane.morph[s];
+            const T low = std::min(T(1), T(2) * (T(1) - m));
+            const T high = std::min(T(1), T(2) * m);
+            l = step(static_cast<T>(l), v.svf[0], a1, a2, a3, k, low, high);
+            r = v.stereo ? step(static_cast<T>(r), v.svf[1], a1, a2, a3, k, low, high) : l;
+        }
+    };
+
+    /** The four weights of a cubic through four samples one apart, for a
+     *  point @p mu of the way from the second to the third. */
+    template <class V> static void cubicWeights(V mu, V& before, V& at, V& after, V& beyond) noexcept
+    {
+        before = -mu * (mu - V(1)) * (mu - V(2)) / V(6);
+        at = (mu + V(1)) * (mu - V(1)) * (mu - V(2)) / V(2);
+        after = -(mu + V(1)) * mu * (mu - V(2)) / V(2);
+        beyond = (mu + V(1)) * mu * (mu - V(1)) / V(6);
+    }
+
+    /** A feedback comb whose delay is the period of the cutoff: the
+     *  resonance is the feedback (up to 0.98), filter.morph damps the loop.
+     *  The output is scaled so that noise keeps its power. */
+    struct CombKernel
+    {
+        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        {
+            const int mask = static_cast<int>(v.combLine[0].size()) - 1;
+            if (mask < 63) return;
+            const T feedback = T(0.98) * lane.q[s];
+            const T open = T(1) - T(0.95) * lane.morph[s];
+            const int i = std::clamp(static_cast<int>(lane.aux[s]), 2, mask - 4);
+            const T mu = std::clamp(lane.aux[s] - static_cast<T>(i), T(0), T(1));
+            T before, at, after, beyond;
+            cubicWeights(mu, before, at, after, beyond);
+            const T scale = std::sqrt(T(1) - feedback * feedback);
+            const int w = v.combWrite;
+            const int channels = v.stereo ? 2 : 1;
+            const T in[2] = { static_cast<T>(l), static_cast<T>(r) };
+            T out[2] = { T(0), T(0) };
+            for (int ch = 0; ch < channels; ++ch)
+            {
+                T* line = v.combLine[static_cast<size_t>(ch)].data();
+                const T read = before * line[(w - i + 1) & mask] + at * line[(w - i) & mask]
+                             + after * line[(w - i - 1) & mask] + beyond * line[(w - i - 2) & mask];
+                T& lp = v.combLp[static_cast<size_t>(ch)];
+                lp += open * (read - lp);
+                const T y = in[ch] + feedback * lp;
+                line[w] = y;
+                out[ch] = y * scale;
+            }
+            v.combWrite = (w + 1) & mask;
+            v.combDirty = true;
+            l = static_cast<double>(out[0]);
+            r = v.stereo ? static_cast<double>(out[1]) : l;
+        }
+    };
+
+    /** Three band-passes side by side on the formants of a vowel. The lane
+     *  carries their integrator gains (g, aux, drive), the levels of the
+     *  second and third (morph, aux2) and 1 / Q (q). */
+    struct FormantKernel
+    {
+        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        {
+            constexpr T kMakeup = T(3);   // three narrow bands pass little of a wide source
+            const T k = lane.q[s];
+            const T g[3] = { lane.g[s], lane.aux[s], lane.drive[s] };
+            const T level[3] = { kMakeup, kMakeup * lane.morph[s], kMakeup * lane.aux2[s] };
+            const T inL = static_cast<T>(l);
+            const T inR = static_cast<T>(r);
+            T outL = T(0), outR = T(0);
+            for (int b = 0; b < 3; ++b)
+            {
+                const T a1 = T(1) / (T(1) + g[b] * (g[b] + k));
+                const T a2 = g[b] * a1;
+                const T a3 = g[b] * a2;
+                outL += level[b] * k * detail::tptSvfStep(inL, v.formant[0][static_cast<size_t>(b)], a1, a2, a3).bandpass;
+                if (v.stereo)
+                    outR += level[b] * k
+                          * detail::tptSvfStep(inR, v.formant[1][static_cast<size_t>(b)], a1, a2, a3).bandpass;
+            }
+            l = static_cast<double>(outL);
+            r = v.stereo ? static_cast<double>(outR) : l;
+        }
+    };
+
+    /** A filter followed by the second one (a state-variable filter), or
+     *  both side by side on the same input, their mean taken. */
+    template <class First> struct TwoFilters
+    {
+        static double second(T x, detail::TptSvfState<T>& state, T a1, T a2, T a3, T k, Filter2Type type) noexcept
+        {
+            const auto o = detail::tptSvfStep(x, state, a1, a2, a3);
+            const T high = x - k * o.bandpass - o.lowpass;
+            switch (type)
+            {
+                case Filter2Type::Hp:    return static_cast<double>(high);
+                case Filter2Type::Bp:    return static_cast<double>(k * o.bandpass);
+                case Filter2Type::Notch: return static_cast<double>(o.lowpass + high);
+                case Filter2Type::Off:
+                case Filter2Type::Lp:    break;
+            }
+            return static_cast<double>(o.lowpass);
+        }
+
+        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        {
+            const double inL = l;
+            const double inR = r;
+            First::run(v, lane, s, l, r);
+            const T g = lane.g2[s];
+            const T k = lane.k2[s];
+            const T a1 = T(1) / (T(1) + g * (g + k));
+            const T a2 = g * a1;
+            const T a3 = g * a2;
+            if (lane.parallel)
+            {
+                l = 0.5 * (l + second(static_cast<T>(inL), v.svf2[0], a1, a2, a3, k, lane.second));
+                r = v.stereo ? 0.5 * (r + second(static_cast<T>(inR), v.svf2[1], a1, a2, a3, k, lane.second)) : l;
+            }
+            else
+            {
+                l = second(static_cast<T>(l), v.svf2[0], a1, a2, a3, k, lane.second);
+                r = v.stereo ? second(static_cast<T>(r), v.svf2[1], a1, a2, a3, k, lane.second) : l;
+            }
+        }
+    };
+
     /// Most samples renderSources() is asked for at once: one control period
     /// at the highest oversampling factor (gather() never passes more).
     static constexpr int kSourceBlock = kControlPeriod * 4;
@@ -2231,14 +4241,30 @@ private:
         const int pos0 = v.tickPos;
         switch (v.engine)
         {
-            case Engine::Analog:    renderAnalog(v, L, R, m, pos0); break;
-            case Engine::Wavetable: renderWavetable(v, L, R, m, pos0); break;
+            case Engine::Analog:
+                if (v.oscFm.live() || v.ring.live()) renderAnalogCoupled(v, L, R, m, pos0);
+                else renderAnalog(v, L, R, m, pos0);
+                break;
+            case Engine::Wavetable:
+                if (v.oscFm.live() || v.ring.live()
+                    || static_cast<WarpMode>(ip(Param::Wt1Warp)) != WarpMode::Off
+                    || static_cast<WarpMode>(ip(Param::Wt2Warp)) != WarpMode::Off)
+                    renderWavetableWarped(v, L, R, m, pos0);
+                else
+                    renderWavetable(v, L, R, m, pos0);
+                break;
             case Engine::Fm:        renderFm(v, L, R, m, pos0); break;
+            case Engine::Fm6:       renderFm6(v, L, R, m, pos0); break;
+            case Engine::String:    renderString(v, L, R, m, pos0); break;
+            case Engine::Modal:     renderModal(v, L, R, m); break;
+            case Engine::Additive:  renderAdditive(v, L, R, m); break;
+            case Engine::Granular:  renderGranular(v, L, R, m, pos0); break;
         }
 
-        // Sample source (every engine). Its readers keep moving while the
-        // level is zero, so the sample stays in time if it comes back.
-        if (v.zone != nullptr)
+        // Sample source (every engine but the granular one, whose grains
+        // read the sample). Its readers keep moving while the level is zero,
+        // so the sample stays in time if it comes back.
+        if (v.zone != nullptr && v.engine != Engine::Granular)
         {
             const bool audible = v.sampleLevel.live();
             const bool zoneStereo = v.zone->channels > 1;
@@ -2480,6 +4506,519 @@ private:
         }
     }
 
+    // -- Oscillator 2 into oscillator 1 (analog engine) ---------------------------------
+
+    /** One analog oscillator's stretch into @p wave: the samples
+     *  renderAnalog() adds, before their level. */
+    void renderOscillator(Voice& v, UnisonVoice& uv, int k, T* wave, int m, int pos0) noexcept
+    {
+        const auto& pw = v.pulseWidth[static_cast<size_t>(k)];
+        const bool sync = ip(oscParam(k, 6)) != 0;
+        const bool pulse = static_cast<OscWave>(ip(oscParam(k, 0))) == OscWave::Pulse;
+        auto& o = uv.osc[static_cast<size_t>(k)];
+        const auto& fr = uv.freq[static_cast<size_t>(k)];
+        const auto& ms = uv.master[static_cast<size_t>(k)];
+        const bool moving = fr.step != 0.0 || ms.step != 0.0;
+        if (!(pulse && pw.step != 0.0) && !(moving && sync))
+        {
+            if (moving)
+            {
+                std::array<T, kSourceBlock> hz {};
+                for (int j = 0; j < m; ++j) hz[static_cast<size_t>(j)] = static_cast<T>(fr.at(pos0 + j));
+                o.processBlock(wave, static_cast<size_t>(m), hz.data());
+            }
+            else
+            {
+                o.processBlock(wave, static_cast<size_t>(m));
+            }
+            return;
+        }
+        for (int j = 0; j < m; ++j)
+        {
+            const int pos = pos0 + j;
+            if (moving)
+            {
+                if (sync)
+                {
+                    const double mh = ms.at(pos);
+                    o.setFrequency(static_cast<T>(mh));
+                    o.setSyncRatio(static_cast<T>(mh > 0.0 ? fr.at(pos) / mh : 0.0));
+                }
+                else
+                {
+                    o.setFrequency(static_cast<T>(fr.at(pos)));
+                }
+            }
+            if (pulse && pw.step != 0.0) o.setPulseWidth(static_cast<T>(pw.at(pos)));
+            wave[j] = o.getNextSample();
+        }
+    }
+
+    /** The analog engine while osc.fm or osc.ring is up. Oscillator 2 is
+     *  rendered first: its wave moves oscillator 1's frequency sample by
+     *  sample (f (1 + depth wave), never below zero; a synced oscillator 1
+     *  keeps its pitch) and multiplies it for the ring. */
+    void renderAnalogCoupled(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        const bool fm = v.oscFm.live() && ip(oscParam(0, 6)) == 0;
+        const bool ring = v.ring.live();
+        const bool one = v.oscLevel[0].live() || ring;
+        const bool pulse = static_cast<OscWave>(ip(oscParam(0, 0))) == OscWave::Pulse;
+        const auto& pw = v.pulseWidth[0];
+        const double top = 0.45 * internalRate_;
+        for (int u = 0; u < v.unison; ++u)
+        {
+            auto& uv = v.uni[static_cast<size_t>(u)];
+            std::array<T, kSourceBlock> wave1 {}, wave2 {}, wave3 {};
+            renderOscillator(v, uv, 1, wave2.data(), m, pos0);
+            if (one)
+            {
+                if (fm)
+                {
+                    auto& o = uv.osc[0];
+                    const auto& fr = uv.freq[0];
+                    std::array<T, kSourceBlock> hz {};
+                    for (int j = 0; j < m; ++j)
+                    {
+                        const double swing = 1.0 + v.oscFm.at(pos0 + j) * static_cast<double>(wave2[static_cast<size_t>(j)]);
+                        hz[static_cast<size_t>(j)] = static_cast<T>(std::clamp(fr.at(pos0 + j) * swing, 0.0, top));
+                    }
+                    if (pulse && pw.step != 0.0)
+                    {
+                        for (int j = 0; j < m; ++j)
+                        {
+                            o.setFrequency(hz[static_cast<size_t>(j)]);
+                            o.setPulseWidth(static_cast<T>(pw.at(pos0 + j)));
+                            wave1[static_cast<size_t>(j)] = o.getNextSample();
+                        }
+                    }
+                    else
+                    {
+                        o.processBlock(wave1.data(), static_cast<size_t>(m), hz.data());
+                    }
+                }
+                else
+                {
+                    renderOscillator(v, uv, 0, wave1.data(), m, pos0);
+                }
+            }
+            const bool three = v.oscLevel[2].live();
+            if (three) renderOscillator(v, uv, 2, wave3.data(), m, pos0);
+            for (int j = 0; j < m; ++j)
+            {
+                const int pos = pos0 + j;
+                const auto i = static_cast<size_t>(j);
+                const double w2 = static_cast<double>(wave2[i]);
+                double s = w2 * v.oscLevel[1].at(pos);
+                if (one) s += static_cast<double>(wave1[i]) * (v.oscLevel[0].at(pos) + w2 * v.ring.at(pos));
+                if (three) s += static_cast<double>(wave3[i]) * v.oscLevel[2].at(pos);
+                L[j] += s * uv.gainL;
+                R[j] += s * uv.gainR;
+            }
+        }
+    }
+
+    // -- Wavetable warps and table 2 into table 1 ----------------------------------------
+
+    /** The phase a warped table is read at, for the phase @p p of its cycle
+     *  and the warp's @p shape (warpReach() of its amount); @p window is what
+     *  the read sample is multiplied by. */
+    [[nodiscard]] static double warpRead(WarpMode mode, double p, double shape, double& window) noexcept
+    {
+        switch (mode)
+        {
+            case WarpMode::Bend:
+                return p / (p + shape * (1.0 - p));
+            case WarpMode::Squeeze:
+            {
+                // The whole cycle in a part of the period, then its end held.
+                const double q = p * shape;
+                return q < 1.0 ? q : 0.0;
+            }
+            case WarpMode::Sync:
+            {
+                // Several cycles in the period, faded to nothing where the period restarts them.
+                const double q = p * shape;
+                const double e = 2.0 * p - 1.0;
+                const double e2 = e * e;
+                const double e4 = e2 * e2;
+                window = 1.0 - e4 * e4;
+                return q - std::floor(q);
+            }
+            case WarpMode::PhaseDistortion:
+            {
+                // The first half of the cycle before a knee, the second half after it.
+                const double knee = 0.5 / shape;
+                return p < knee ? 0.5 * p / knee : 0.5 + 0.5 * (p - knee) / (1.0 - knee);
+            }
+            case WarpMode::Formant:
+            {
+                // The cycle played faster about its middle, under a raised cosine.
+                const double q = 0.5 + (p - 0.5) * shape;
+                window = 0.5 - 0.5 * fastCos(twoPi<double> * p);
+                return q - std::floor(q);
+            }
+            case WarpMode::Off:
+            case WarpMode::SoftSync:
+                break;
+        }
+        return p;
+    }
+
+    /** The wavetable engine while a warp, osc.fm or osc.ring is up. Table 2
+     *  is read first: its wave moves table 1's phase (by osc.fm cycles at
+     *  full swing, forwards and backwards, so the frequency goes through
+     *  zero) and multiplies it for the ring. */
+    void renderWavetableWarped(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        const bool fm = v.oscFm.live();
+        const bool ring = v.ring.live();
+        for (int u = 0; u < v.unison; ++u)
+        {
+            auto& uv = v.uni[static_cast<size_t>(u)];
+            std::array<std::array<T, kSourceBlock>, 2> wave {};
+            std::array<bool, 2> have {};
+            for (int k = 1; k >= 0; --k)
+            {
+                const auto ki = static_cast<size_t>(k);
+                const bool needed = v.wtLevel[ki].live() || ring || (k == 1 && fm);
+                if (!needed) continue;
+                const auto mode = static_cast<WarpMode>(ip(wtParam(k, 6)));
+                const WavetableBank& bank = bankFor(v, k);
+                const double frames = static_cast<double>(std::max(bank.getNumFrames() - 1, 0));
+                const auto& wp = v.wtPosition[ki];
+                const auto& fr = uv.freq[ki];
+                const auto& wr = v.warp[ki];
+                double& phase = uv.wtPhase[ki];
+                // The warp's shape moves in a straight line across the control
+                // period, whatever stretch of it this call renders.
+                const double shape0 = warpReach(mode, wr.start);
+                const double shapeStep = (warpReach(mode, wr.target) - shape0) * invPeriod_;
+                const bool modulated = k == 0 && fm && have[1];
+                std::array<double, kSourceBlock> phases {}, positions {}, windows {};
+                for (int j = 0; j < m; ++j)
+                {
+                    const int pos = pos0 + j;
+                    const auto i = static_cast<size_t>(j);
+                    const double inc = fr.at(pos) / internalRate_;
+                    const double shape = shape0 + shapeStep * static_cast<double>(pos);
+                    const double push = modulated ? v.oscFm.at(pos) * static_cast<double>(wave[1][i]) : 0.0;
+                    double window = 1.0;
+                    double read;
+                    if (mode == WarpMode::SoftSync)
+                    {
+                        // A second phase runs faster and turns back each time the cycle restarts.
+                        double& slave = uv.warpPhase[ki];
+                        read = slave + push;
+                        slave += uv.warpDir[ki] * inc * shape;
+                        slave -= std::floor(slave);
+                    }
+                    else
+                    {
+                        double ph = phase + push;
+                        ph -= std::floor(ph);
+                        read = warpRead(mode, ph, shape, window);
+                    }
+                    read -= std::floor(read);
+                    phases[i] = read < 1.0 ? read : 0.0;
+                    windows[i] = window;
+                    positions[i] = wp.at(pos) * frames;
+                    phase += inc;
+                    if (phase >= 1.0)
+                    {
+                        phase -= 1.0;
+                        uv.warpDir[ki] = -uv.warpDir[ki];
+                    }
+                }
+                bank.readBlock<T>(phases.data(), positions.data(), uv.mip[ki], wave[ki].data(), m);
+                if (mode == WarpMode::Sync || mode == WarpMode::Formant)
+                    for (int j = 0; j < m; ++j)
+                        wave[ki][static_cast<size_t>(j)] = static_cast<T>(
+                            static_cast<double>(wave[ki][static_cast<size_t>(j)]) * windows[static_cast<size_t>(j)]);
+                have[ki] = true;
+            }
+            for (int j = 0; j < m; ++j)
+            {
+                const int pos = pos0 + j;
+                const auto i = static_cast<size_t>(j);
+                const double w2 = static_cast<double>(wave[1][i]);
+                double s = 0.0;
+                if (have[1]) s += w2 * v.wtLevel[1].at(pos);
+                if (have[0]) s += static_cast<double>(wave[0][i]) * (v.wtLevel[0].at(pos) + w2 * v.ring.at(pos));
+                L[j] += s * uv.gainL;
+                R[j] += s * uv.gainR;
+            }
+        }
+    }
+
+    // -- Six operators --------------------------------------------------------------------
+
+    /** One arrangement of the six operators: for each operator the ones that
+     *  modulate it (bit n - 1 is operator n, always a higher one), the
+     *  operators that are heard, and the feedback's source and target. */
+    struct Algorithm6
+    {
+        uint8_t modulators[6];
+        uint8_t carriers;
+        uint8_t feedbackFrom;
+        uint8_t feedbackTo;
+    };
+
+    static constexpr Algorithm6 kAlgorithms6[32] = {
+        { { 2, 0, 8, 16, 32, 0 }, 5, 6, 6 },   { { 2, 0, 8, 16, 32, 0 }, 5, 2, 2 },
+        { { 2, 4, 0, 16, 32, 0 }, 9, 6, 6 },   { { 2, 4, 0, 16, 32, 0 }, 9, 4, 6 },
+        { { 2, 0, 8, 0, 32, 0 }, 21, 6, 6 },   { { 2, 0, 8, 0, 32, 0 }, 21, 5, 6 },
+        { { 2, 0, 24, 0, 32, 0 }, 5, 6, 6 },   { { 2, 0, 24, 0, 32, 0 }, 5, 4, 4 },
+        { { 2, 0, 24, 0, 32, 0 }, 5, 2, 2 },   { { 2, 4, 0, 48, 0, 0 }, 9, 3, 3 },
+        { { 2, 4, 0, 48, 0, 0 }, 9, 6, 6 },    { { 2, 0, 56, 0, 0, 0 }, 5, 2, 2 },
+        { { 2, 0, 56, 0, 0, 0 }, 5, 6, 6 },    { { 2, 0, 8, 48, 0, 0 }, 5, 6, 6 },
+        { { 2, 0, 8, 48, 0, 0 }, 5, 2, 2 },    { { 22, 0, 8, 0, 32, 0 }, 1, 6, 6 },
+        { { 22, 0, 8, 0, 32, 0 }, 1, 2, 2 },   { { 14, 0, 0, 16, 32, 0 }, 1, 3, 3 },
+        { { 2, 4, 0, 32, 32, 0 }, 25, 6, 6 },  { { 4, 4, 0, 48, 0, 0 }, 11, 3, 3 },
+        { { 4, 4, 0, 32, 32, 0 }, 27, 3, 3 },  { { 2, 0, 32, 32, 32, 0 }, 29, 6, 6 },
+        { { 0, 4, 0, 32, 32, 0 }, 27, 6, 6 },  { { 0, 0, 32, 32, 32, 0 }, 31, 6, 6 },
+        { { 0, 0, 0, 32, 32, 0 }, 31, 6, 6 },  { { 0, 4, 0, 48, 0, 0 }, 11, 6, 6 },
+        { { 0, 4, 0, 48, 0, 0 }, 11, 3, 3 },   { { 2, 0, 8, 16, 0, 0 }, 37, 5, 5 },
+        { { 0, 0, 8, 0, 32, 0 }, 23, 6, 6 },   { { 0, 0, 8, 16, 0, 0 }, 39, 5, 5 },
+        { { 0, 0, 0, 0, 32, 0 }, 31, 6, 6 },   { { 0, 0, 0, 0, 0, 0 }, 63, 6, 6 } };
+
+    void renderFm6(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        // As the four-operator engine: an operator at full level and
+        // envelope moves its target's phase by up to 4 pi radians.
+        constexpr double kIndex = 4.0 * pi<double>;
+        const Algorithm6& a = kAlgorithms6[static_cast<size_t>(std::clamp(ip(Param::Fm6Algorithm), 0, 31))];
+        const int from = a.feedbackFrom - 1;
+        const int to = a.feedbackTo - 1;
+        int heard = 0;
+        for (int k = 0; k < kNumOperators; ++k) heard += (a.carriers >> k) & 1;
+        const double share = 1.0 / static_cast<double>(std::max(heard, 1));
+
+        std::array<std::array<double, kSourceBlock>, kNumOperators> amp {};
+        std::array<bool, kNumOperators> live {};
+        for (int k = 0; k < kNumOperators; ++k) live[static_cast<size_t>(k)] = v.opLevel[static_cast<size_t>(k)].live();
+        for (int j = 0; j < m; ++j)
+            for (int k = 0; k < kNumOperators; ++k)
+                amp[static_cast<size_t>(k)][static_cast<size_t>(j)] =
+                    v.opLevel[static_cast<size_t>(k)].at(pos0 + j) * v.opEnv[static_cast<size_t>(k)].getNextValue();
+
+        for (int u = 0; u < v.unison; ++u)
+        {
+            auto& uv = v.uni[static_cast<size_t>(u)];
+            for (int j = 0; j < m; ++j)
+            {
+                const int pos = pos0 + j;
+                std::array<double, kNumOperators> out {};
+                double sum = 0.0;
+                for (int k = kNumOperators - 1; k >= 0; --k)
+                {
+                    const auto ki = static_cast<size_t>(k);
+                    double pm = 0.0;
+                    const int mask = a.modulators[k];
+                    for (int n = k + 1; n < kNumOperators; ++n)
+                        if (((mask >> n) & 1) != 0) pm += out[static_cast<size_t>(n)];
+                    pm *= kIndex;
+                    // The feedback: the mean of its source's last two outputs.
+                    if (k == to) pm += v.feedback.at(pos) * pi<double> * 0.5 * (uv.fb1 + uv.fb2);
+                    if (live[ki])
+                        out[ki] = amp[ki][static_cast<size_t>(j)] * fastSin(twoPi<double> * uv.opPhase[ki] + pm);
+                    if (((a.carriers >> k) & 1) != 0) sum += out[ki];
+                    double& ph = uv.opPhase[ki];
+                    ph += uv.opFreq[ki].at(pos) / internalRate_;
+                    if (ph >= 1.0) ph -= 1.0;
+                }
+                uv.fb2 = uv.fb1;
+                uv.fb1 = out[static_cast<size_t>(from)];
+                const double s = sum * share;
+                L[j] += s * uv.gainL;
+                R[j] += s * uv.gainR;
+            }
+        }
+    }
+
+    // -- String, modal, additive and granular engines -------------------------------------
+
+    /** A delay line as long as the note's period with a damping filter in
+     *  its loop, read between samples by a cubic. */
+    void renderString(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        const int mask = lineMask_;
+        if (mask < 63) return;
+        T* line = v.stringLine.data();
+        const auto& uv = v.uni[0];
+        int w = v.stringWrite;
+        double lp = v.stringLp;
+        double dc = v.stringDc;
+        const double coef = v.stringCoef;
+        const double gain = v.stringGain;
+        // A loop at its full gain holds whatever mean the pluck left: an
+        // 8 Hz high-pass keeps it out of the output.
+        const double settle = twoPi<double> * 8.0 / internalRate_;
+        for (int j = 0; j < m; ++j)
+        {
+            const double delay = v.stringDelay.at(pos0 + j);
+            const int i = std::clamp(static_cast<int>(delay), 2, mask - 4);
+            const double mu = std::clamp(delay - static_cast<double>(i), 0.0, 1.0);
+            double before, at, after, beyond;
+            cubicWeights(mu, before, at, after, beyond);
+            const double out = before * static_cast<double>(line[(w - i + 1) & mask])
+                             + at * static_cast<double>(line[(w - i) & mask])
+                             + after * static_cast<double>(line[(w - i - 1) & mask])
+                             + beyond * static_cast<double>(line[(w - i - 2) & mask]);
+            lp = out + coef * (lp - out);
+            line[w] = static_cast<T>(gain * lp);
+            w = (w + 1) & mask;
+            dc += settle * (out - dc);
+            L[j] += (out - dc) * uv.gainL;
+            R[j] += (out - dc) * uv.gainR;
+        }
+        v.stringWrite = w;
+        v.stringLp = lp;
+        v.stringDc = dc;
+        v.stringDirty = true;
+    }
+
+    /** One decaying rotation per mode of the body; the sum of their sines. */
+    void renderModal(Voice& v, double* L, double* R, int m) noexcept
+    {
+        const auto& uv = v.uni[0];
+        std::array<double, kSourceBlock> sum {};
+        for (int k = 0; k < kNumModes; ++k)
+        {
+            const auto ki = static_cast<size_t>(k);
+            const double a = v.modeCos[ki];
+            const double b = v.modeSin[ki];
+            if (a == 0.0 && b == 0.0) continue;   // above the band
+            double c = v.modeC[ki];
+            double s = v.modeS[ki];
+            for (int j = 0; j < m; ++j)
+            {
+                const double next = a * c - b * s;
+                s = b * c + a * s;
+                c = next;
+                sum[static_cast<size_t>(j)] += s;
+            }
+            v.modeC[ki] = c;
+            v.modeS[ki] = s;
+        }
+        for (int j = 0; j < m; ++j)
+        {
+            L[j] += sum[static_cast<size_t>(j)] * uv.gainL;
+            R[j] += sum[static_cast<size_t>(j)] * uv.gainR;
+        }
+    }
+
+    /** One rotation per partial, each at a level that moves in a straight
+     *  line across the control period. */
+    void renderAdditive(Voice& v, double* L, double* R, int m) noexcept
+    {
+        const auto& uv = v.uni[0];
+        std::array<double, kSourceBlock> sum {};
+        for (int n = 0; n < v.addCount; ++n)
+        {
+            const auto ni = static_cast<size_t>(n);
+            const double rc = v.addCos[ni];
+            const double rs = v.addSin[ni];
+            const double step = v.addStep[ni];
+            double c = v.addC[ni];
+            double s = v.addS[ni];
+            double a = v.addAmp[ni];
+            for (int j = 0; j < m; ++j)
+            {
+                sum[static_cast<size_t>(j)] += a * s;
+                const double next = c * rc - s * rs;
+                s = s * rc + c * rs;
+                c = next;
+                a += step;
+            }
+            v.addC[ni] = c;
+            v.addS[ni] = s;
+            v.addAmp[ni] = a;
+        }
+        for (int j = 0; j < m; ++j)
+        {
+            L[j] += sum[static_cast<size_t>(j)] * uv.gainL;
+            R[j] += sum[static_cast<size_t>(j)] * uv.gainR;
+        }
+    }
+
+    /** Starts a grain in a free slot (none free: this grain is not played):
+     *  a stretch of the note's sample from grain.position, moved at random
+     *  by up to grain.spray of the recording, placed at random across the
+     *  unison spread. */
+    void startGrain(Voice& v, int length, double level) noexcept
+    {
+        UnisonVoice* slot = nullptr;
+        for (auto& uv : v.uni)
+            if (uv.grainLeft <= 0) { slot = &uv; break; }
+        // The random numbers are drawn whether or not a slot is free, so the
+        // sequence does not depend on it.
+        const double scatter = 0.5 * (nextRandom(v.grainSeed) + 1.0);
+        const double side = nextRandom(v.grainSeed);
+        if (slot == nullptr) return;
+        const ZoneData& z = *v.zone;
+        const double where = std::clamp(static_cast<double>(p(Param::GrainPosition))
+                                        + static_cast<double>(p(Param::GrainSpray)) * scatter, 0.0, 1.0);
+        // A grain starts where it can end inside the recording: one cut short
+        // would click.
+        const double rate = std::max(v.uni[0].sampleRatio.target, 1.0e-9);
+        const double room = static_cast<double>(z.length - 1);
+        if (static_cast<double>(length) * rate > room) length = std::max(1, static_cast<int>(room / rate));
+        const double last = std::max(room - static_cast<double>(length) * rate, 0.0);
+        slot->reader.startAt(z, v.uni[0].sampleRatio.target, where * last);
+        slot->grainLength = length;
+        slot->grainLeft = length;
+        const double pan = static_cast<double>(p(Param::UnisonSpread)) * side;
+        slot->grainGainL = level * v.zoneGainL * std::cos(0.25 * pi<double> * (1.0 + pan)) * sqrt2<double>;
+        slot->grainGainR = level * v.zoneGainR * std::cos(0.25 * pi<double> * (1.0 - pan)) * sqrt2<double>;
+    }
+
+    /** Grains of the note's sample, grain.density of them a second, each
+     *  grain.size long under a raised cosine. Without a sample for the note
+     *  the engine is silent. */
+    void renderGranular(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        if (v.zone == nullptr) return;
+        const bool zoneStereo = v.zone->channels > 1;
+        const double seconds = 0.001 * static_cast<double>(p(Param::GrainSize));
+        const double density = std::max(static_cast<double>(p(Param::GrainDensity)), 0.1);
+        const int length = std::max(16, static_cast<int>(seconds * internalRate_));
+        const double gap = std::max(internalRate_ / density, 1.0);
+        // As many grains sound at once as density times size (the slots at most).
+        const double level = 1.0 / std::sqrt(std::clamp(density * seconds, 1.0, static_cast<double>(kMaxUnison)));
+        const auto& ratio = v.uni[0].sampleRatio;
+        int done = 0;
+        while (done < m)
+        {
+            if (v.grainWait <= 0.0)
+            {
+                startGrain(v, length, level);
+                v.grainWait += gap;
+            }
+            const int run = std::min(m - done, std::max(1, static_cast<int>(std::ceil(v.grainWait))));
+            for (auto& uv : v.uni)
+            {
+                const int count = std::min(run, uv.grainLeft);
+                for (int j = 0; j < count; ++j)
+                {
+                    double a0 = 0.0, a1 = 0.0;
+                    const auto frame = uv.reader.next(std::max(ratio.at(pos0 + done + j), uv.reader.minRate()), 2,
+                                                      weights_.data(), a0, a1);
+                    if (frame == Reader::Frame::Ended) { uv.grainLeft = 0; break; }
+                    const double x = (static_cast<double>(uv.grainLength - uv.grainLeft) + 0.5)
+                                   / static_cast<double>(uv.grainLength);
+                    const double window = 0.5 - 0.5 * fastCos(twoPi<double> * x);
+                    L[done + j] += a0 * window * uv.grainGainL;
+                    R[done + j] += (zoneStereo ? a1 : a0) * window * uv.grainGainR;
+                    --uv.grainLeft;
+                    if (frame == Reader::Frame::Last) { uv.grainLeft = 0; break; }
+                }
+            }
+            v.grainWait -= static_cast<double>(run);
+            done += run;
+        }
+    }
+
     // ===================================================================================
     // Members
     // ===================================================================================
@@ -2506,7 +5045,7 @@ private:
     std::vector<Voice> voices_;
     std::vector<T> weights_;
     std::array<std::vector<T>, 2> mix_;
-    std::array<Lane, 2> lanes_ {};
+    std::array<Lane, kFlight> lanes_ {};
     Oversampling<T, 2> os2_ { 2, Oversampling<T, 2>::Quality::Maximum };
     Oversampling<T, 2> os4_ { 4, Oversampling<T, 2>::Quality::Maximum };
 
@@ -2528,7 +5067,26 @@ private:
     uint64_t clock_ = 0;
     int64_t timeHi_ = 0;              ///< Internal-rate samples rendered since reset().
     int offsetHi_ = 0;                ///< Position inside the piece being rendered.
-    std::array<FreeLfo, 2> freeLfo_ {};
+    std::array<FreeLfo, kNumLfos> freeLfo_ {};
+
+    // Per-note expression by channel (index 0, no channel, stays at rest).
+    std::array<double, 17> noteBend_ {};
+    std::array<double, 17> notePressure_ {};
+    std::array<double, 17> noteTimbre_ {};
+    int startChannel_ = 0;            ///< The channel of the note startVoice() is given.
+    /// Pitch of each key away from equal temperament, in semitones (NaN: a
+    /// key the tuning leaves out).
+    std::array<std::atomic<float>, 128> tuning_ {};
+
+    // What the matrix uses, worked out when its parameters change.
+    std::array<int, kModSlots> slots_ {};
+    int slotCount_ = 0;
+    uint32_t sourceMask_ = 0;
+
+    // Additive engine: the level of each partial, from its parameters.
+    std::array<double, kMaxPartials> partialLevel_ {};
+    uint32_t engineStamp_ = 1;        ///< Changes when an engine's parameters do.
+    int lineMask_ = 0;                ///< Delay lines' length minus one.
 
     // Control thread's current content, shared with what it publishes.
     std::shared_ptr<const std::vector<ZoneData>> controlZones_;

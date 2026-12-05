@@ -908,6 +908,18 @@ Other engines and sources:
 - **Wavetable** (`engine` 2): `wt1.bank` (Basic, Harmonic, Formant, FM or the
   User bank from `loadUserWavetable()`), `wt1.position` morphs across frames.
 - **Samples**, in every engine: load zones, then raise `sample.level`.
+- **FM 6** (`engine` 3): six operators, `fm6.algorithm` picks one of the
+  thirty-two classic routings; `op5.*` and `op6.*` beside the four above.
+- **String** (`engine` 4): a plucked string. `string.damping` darkens it as
+  it rings, `string.pick` hollows it, `string.decay` is how long the
+  fundamental lasts.
+- **Modal** (`engine` 5): sixteen modes of a string, a bar, a membrane or a
+  bell (`modal.material`), with `modal.decay`, `modal.brightness` (how long
+  the high modes last) and `modal.strike`.
+- **Additive** (`engine` 6): `additive.partials` sines with `additive.tilt`,
+  `additive.oddEven` and `additive.stretch`.
+- **Granular** (`engine` 7): grains of the note's sample zone:
+  `grain.size`, `grain.density`, `grain.position`, `grain.spray`.
 
 ```cpp
 // A recorded bass note at C2, played through the synth's filter and envelopes.
@@ -929,3 +941,35 @@ the driven ladder (-88 dB at 1x, -166 dB at 2x for a 1.76 kHz saw with drive
 4 and resonance 0.9) and the hard-synced sine at high pitch; the linear
 oscillators are cleanest at 1x. Renders are deterministic: the same events,
 parameters and `voice.seed` give the same samples whatever the block size.
+
+Filters beyond the ladder and the state-variable ones (`filter.type`): a
+diode ladder, a K35 low-pass and high-pass, a two-pole filter that
+`filter.morph` takes from low-pass through a notch to high-pass, a comb and a
+formant filter. `filter.fm` moves the cutoff at audio rate,
+`filter.saturation` drives the sources ahead of the filter, and
+`filter2.type` adds a second filter after the first or beside it
+(`filter.routing`).
+
+More to modulate with: LFO 3 and 4, two drawn envelopes (`mseg1`, `mseg2`:
+up to eight points, each with a time, a level and a curve, and a loop), a
+step sequencer (`seq`), a pitch envelope (`pitchEnv`), and sixteen matrix
+slots. In the analog engine `osc.fm` lets oscillator 2 move the frequency of
+oscillator 1 through zero and `osc.ring` multiplies them; in the wavetable
+engine `wt1.warp` bends the phase of the table.
+
+Per-note expression and tuning:
+
+```cpp
+// Each note on a channel of its own: its bend, pressure and timbre are its own.
+synth.setParameter(P::MpeBendRange, 48.0f);          // semitones at a bend of 1
+synth.noteOnChannel(2, 60, 0.8f, offsetInBlock);
+synth.noteOnChannel(3, 67, 0.8f, offsetInBlock);
+synth.setNotePitchBend(2, 0.25f, offsetInBlock);     // only the first note moves
+synth.setNotePressure(3, 0.6f, offsetInBlock);       // the Pressure source of the second
+synth.setNoteTimbre(3, 0.4f, offsetInBlock);         // the Timbre source of the second
+
+// A Scala scale (and, if wanted, a keyboard mapping) retunes the keyboard.
+synthesizer::Tuning tuning;
+if (tuning.loadScale(scaleText))                     // the text of a .scl file
+    synth.setTuning(tuning);                         // any thread; notes read it as they start
+```

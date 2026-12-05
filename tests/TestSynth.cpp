@@ -1743,3 +1743,1392 @@ DSPARK_TEST(TriggeredEnvelope_stages_curves_and_audio_trigger)
     EXPECT_EQ(top, 1.0);
     EXPECT_NEAR(held, 0.0, 1e-12);
 }
+
+// ============================================================================
+// Tuning
+// ============================================================================
+
+// A new Tuning is twelve-tone equal temperament with key 69 at 440 Hz. Its
+// table of pitches is the key numbers themselves, bit for bit, so a
+// synthesizer that is handed it plays as it does without a tuning.
+DSPARK_TEST(Synth_tuning_default_is_equal_temperament)
+{
+    const synthesizer::Tuning tuning;
+    EXPECT_EQ(tuning.scaleSize(), 12);
+    for (int key = 0; key < 128; ++key)
+    {
+        EXPECT_TRUE(tuning.isMapped(key));
+        EXPECT_NEAR(tuning.keyPitch(key), static_cast<double>(key), 1e-9);
+        const double equal = 440.0 * std::exp2(static_cast<double>(key - 69) / 12.0);
+        EXPECT_NEAR(tuning.keyFrequency(key) / equal, 1.0, 1e-9);
+    }
+    EXPECT_EQ(tuning.keyFrequency(69), 440.0);
+    EXPECT_NEAR(tuning.keyFrequency(60) / 261.6255653005986, 1.0, 1e-9);
+
+    const auto pitches = tuning.keyPitches();
+    for (size_t k = 0; k < pitches.size(); ++k) EXPECT_EQ(pitches[k], static_cast<float>(k));
+
+    // A key outside 0..127 reads the nearest one.
+    EXPECT_EQ(tuning.keyFrequency(-1), tuning.keyFrequency(0));
+    EXPECT_EQ(tuning.keyPitch(128), tuning.keyPitch(127));
+    EXPECT_TRUE(tuning.isMapped(1000));
+}
+
+// Scales given as ratios and in cents, a period that is not an octave, and
+// keyboard mappings: a reference key and frequency of their own, keys left
+// out, a formal octave, a range of keys. Comments, both line ends and text
+// after a value are read through.
+DSPARK_TEST(Synth_tuning_reads_scala_scales_and_keyboard_mappings)
+{
+    const auto ratioError = [](double hz, double expected) { return std::abs(hz / expected - 1.0); };
+    const double justRatios[8] = { 1.0, 9.0 / 8.0, 5.0 / 4.0, 4.0 / 3.0, 3.0 / 2.0, 5.0 / 3.0, 15.0 / 8.0, 2.0 };
+
+    // A 5-limit just major scale as ratios, with comments, CR LF line ends
+    // and text after the values (a point in that text does not make the
+    // value cents).
+    synthesizer::Tuning just;
+    EXPECT_TRUE(just.loadScale(
+        "! Just major scale\r\n"
+        "!\r\n"
+        "5-limit just major\r\n"
+        " 7\r\n"
+        "!\r\n"
+        " 9/8   major whole tone\r\n"
+        " 5/4\r\n"
+        " 4/3\r\n"
+        " 3/2 a pure fifth, 701.955 cents\r\n"
+        " 5/3\r\n"
+        " 15/8\r\n"
+        " 2/1\r\n"));
+    EXPECT_EQ(just.scaleSize(), 7);
+    // The default mapping: degree 0 on key 60, and key 69, an octave and a
+    // major third above it, at 440 Hz.
+    EXPECT_EQ(just.keyFrequency(69), 440.0);
+    for (int d = 0; d < 8; ++d)
+        EXPECT_LT(ratioError(just.keyFrequency(60 + d), 176.0 * justRatios[d]), 1e-9);
+    EXPECT_LT(ratioError(just.keyFrequency(59), 165.0), 1e-9);   // degree -1
+    EXPECT_LT(ratioError(just.keyFrequency(53), 88.0), 1e-9);    // degree -7
+    EXPECT_LT(ratioError(just.keyFrequency(74), 704.0), 1e-9);   // degree 14
+    for (int key = 0; key < 128; ++key)
+        EXPECT_NEAR(just.keyPitch(key), 69.0 + 12.0 * std::log2(just.keyFrequency(key) / 440.0), 1e-9);
+
+    // Pitches in cents, one of them negative; a lone integer for the ratio
+    // of the period, an empty description and a tab before a value.
+    synthesizer::Tuning inCents;
+    EXPECT_TRUE(inCents.loadScale(
+        "! Pitches in cents\n"
+        "\n"
+        "4\n"
+        "-50.0\n"
+        "203.910001730775\n"
+        "\t701.955000865387 cents: a pure fifth\n"
+        "2\n"));
+    EXPECT_EQ(inCents.scaleSize(), 4);
+    // Key 69 is degree 9: two periods and the first step, 2350 cents above
+    // key 60.
+    const double tonic = 440.0 / std::exp2(2350.0 / 1200.0);
+    EXPECT_LT(ratioError(inCents.keyFrequency(60), tonic), 1e-9);
+    EXPECT_LT(ratioError(inCents.keyFrequency(61), tonic * std::exp2(-50.0 / 1200.0)), 1e-9);
+    EXPECT_LT(ratioError(inCents.keyFrequency(62), tonic * 9.0 / 8.0), 1e-9);
+    EXPECT_LT(ratioError(inCents.keyFrequency(63), tonic * 3.0 / 2.0), 1e-9);
+    EXPECT_LT(ratioError(inCents.keyFrequency(64), tonic * 2.0), 1e-9);
+
+    // A period that is not an octave: thirteen equal steps to the 3/1.
+    synthesizer::Tuning tritave;
+    EXPECT_TRUE(tritave.loadScale(
+        "Thirteen equal steps to 3/1\n"
+        "13\n"
+        "146.304230835799\n"
+        "292.608461671598\n"
+        "438.912692507397\n"
+        "585.216923343196\n"
+        "731.521154178995\n"
+        "877.825385014794\n"
+        "1024.129615850593\n"
+        "1170.433846686392\n"
+        "1316.738077522191\n"
+        "1463.042308357990\n"
+        "1609.346539193789\n"
+        "1755.650770029588\n"
+        "3/1\n"));
+    EXPECT_EQ(tritave.scaleSize(), 13);
+    for (int key = 0; key < 128; ++key)
+    {
+        const double closed = 440.0 * std::pow(3.0, static_cast<double>(key - 69) / 13.0);
+        EXPECT_LT(ratioError(tritave.keyFrequency(key), closed), 1e-9);
+    }
+
+    // A linear mapping (map size 0) with a reference of its own: key 60 at
+    // 261.625565 Hz, read to the nearest double. Its formal octave of twelve
+    // is not used: the scale repeats at its own thirteen steps.
+    EXPECT_TRUE(tritave.loadKeyboardMapping(
+        "! Linear mapping\n"
+        "0\n"
+        "0\n"
+        "127\n"
+        "48\n"
+        "60\n"
+        "261.625565\n"
+        "12\n"));
+    EXPECT_EQ(tritave.keyFrequency(60), 261.625565);
+    for (int key = 0; key < 128; ++key)
+    {
+        EXPECT_TRUE(tritave.isMapped(key));
+        const double closed = 261.625565 * std::pow(3.0, static_cast<double>(key - 60) / 13.0);
+        EXPECT_LT(ratioError(tritave.keyFrequency(key), closed), 1e-9);
+    }
+
+    // The seven degrees on the white keys: a map of twelve keys with the
+    // black ones left out, the octave seven degrees up, the reference on key
+    // 57 at 220 Hz and keys 36 to 96 tuned.
+    EXPECT_TRUE(just.loadKeyboardMapping(
+        "! White keys\r\n"
+        "! Size of the map:\r\n"
+        "12\r\n"
+        "! First and last key to tune:\r\n"
+        "36\r\n"
+        "96\r\n"
+        "! Middle key, where degree 0 sits:\r\n"
+        "60\r\n"
+        "! Reference key and its frequency:\r\n"
+        "57\r\n"
+        "220.0 Hz\r\n"
+        "! Formal octave:\r\n"
+        "7\r\n"
+        "! The map:\r\n"
+        "0\r\n"
+        "x\r\n"
+        "1\r\n"
+        "x\r\n"
+        "2\r\n"
+        "3\r\n"
+        "x\r\n"
+        "4\r\n"
+        "X\r\n"
+        "5\r\n"
+        "x\r\n"
+        "6\r\n"));
+    const int whiteKeys[8] = { 60, 62, 64, 65, 67, 69, 71, 72 };
+    for (int d = 0; d < 8; ++d)
+    {
+        EXPECT_TRUE(just.isMapped(whiteKeys[d]));
+        EXPECT_LT(ratioError(just.keyFrequency(whiteKeys[d]), 264.0 * justRatios[d]), 1e-9);
+    }
+    EXPECT_EQ(just.keyFrequency(57), 220.0);
+    EXPECT_LT(ratioError(just.keyFrequency(48), 132.0), 1e-9);
+    EXPECT_LT(ratioError(just.keyFrequency(96), 2112.0), 1e-9);
+    for (const int blackKey : { 61, 63, 66, 68, 70 })
+    {
+        EXPECT_FALSE(just.isMapped(blackKey));
+        EXPECT_EQ(just.keyFrequency(blackKey), 0.0);
+        EXPECT_EQ(just.keyPitch(blackKey), static_cast<double>(blackKey));
+    }
+    // White keys on either side of the range to tune.
+    EXPECT_TRUE(just.isMapped(36));
+    EXPECT_FALSE(just.isMapped(35));
+    EXPECT_TRUE(just.isMapped(96));
+    EXPECT_FALSE(just.isMapped(98));
+    EXPECT_EQ(just.keyFrequency(98), 0.0);
+    const auto pitches = just.keyPitches();
+    EXPECT_EQ(pitches[61], 61.0f);
+    EXPECT_NEAR(static_cast<double>(pitches[69]), 69.0, 1e-5);
+    EXPECT_NEAR(static_cast<double>(pitches[60]), 69.0 + 12.0 * std::log2(264.0 / 440.0), 1e-5);
+
+    // A map of two keys that spans one degree: every other key climbs the
+    // scale. Its second entry is not in the text, which leaves that key out.
+    EXPECT_TRUE(just.loadKeyboardMapping("2\n0\n127\n60\n60\n264.0\n1\n0\n"));
+    for (int d = 0; d < 8; ++d)
+    {
+        EXPECT_LT(ratioError(just.keyFrequency(60 + 2 * d), 264.0 * justRatios[d]), 1e-9);
+        EXPECT_FALSE(just.isMapped(61 + 2 * d));
+    }
+    EXPECT_LT(ratioError(just.keyFrequency(58), 247.5), 1e-9);   // degree -1
+
+    // The reference on a key the map leaves out: it takes the degree a
+    // linear mapping would give it (61 - 60 = 1), so degree 1 sounds 297 Hz
+    // and the key itself stays silent.
+    EXPECT_TRUE(just.loadKeyboardMapping("2\n0\n127\n60\n61\n297.0\n1\n0\nx\n"));
+    EXPECT_FALSE(just.isMapped(61));
+    EXPECT_EQ(just.keyFrequency(62), 297.0);
+    EXPECT_LT(ratioError(just.keyFrequency(60), 264.0), 1e-9);
+
+    // Without the mapping the scale stays; reset() drops the scale too.
+    just.clearKeyboardMapping();
+    EXPECT_EQ(just.scaleSize(), 7);
+    EXPECT_TRUE(just.isMapped(61));
+    EXPECT_LT(ratioError(just.keyFrequency(60), 176.0), 1e-9);
+    just.reset();
+    EXPECT_EQ(just.scaleSize(), 12);
+    const synthesizer::Tuning fresh;
+    for (int key = 0; key < 128; ++key)
+    {
+        EXPECT_EQ(just.keyPitch(key), fresh.keyPitch(key));
+        EXPECT_EQ(just.keyFrequency(key), fresh.keyFrequency(key));
+    }
+}
+
+// A text that is not a scale or a keyboard mapping is refused, and the
+// tuning then gives exactly what it gave before: the scale size, which keys
+// sound, and the frequency and the pitch of every key.
+DSPARK_TEST(Synth_tuning_rejects_malformed_text_and_keeps_its_state)
+{
+    synthesizer::Tuning tuning;
+    EXPECT_TRUE(tuning.loadScale("Just major\n7\n9/8\n5/4\n4/3\n3/2\n5/3\n15/8\n2/1\n"));
+    EXPECT_TRUE(tuning.loadKeyboardMapping("12\n36\n96\n60\n57\n220.0\n7\n0\nx\n1\nx\n2\n3\nx\n4\nx\n5\nx\n6\n"));
+
+    const auto snapshot = [](const synthesizer::Tuning& t) {
+        std::vector<double> values;
+        values.push_back(static_cast<double>(t.scaleSize()));
+        for (int key = 0; key < 128; ++key)
+        {
+            values.push_back(t.isMapped(key) ? 1.0 : 0.0);
+            values.push_back(t.keyFrequency(key));
+            values.push_back(t.keyPitch(key));
+        }
+        return values;
+    };
+    const std::vector<double> before = snapshot(tuning);
+    EXPECT_EQ(tuning.scaleSize(), 7);
+    EXPECT_FALSE(tuning.isMapped(61));
+    EXPECT_EQ(tuning.keyFrequency(57), 220.0);
+
+    const char* const badScales[] = {
+        "",
+        "! Only a comment\n",
+        "A description and nothing else\n",
+        "No count\n9/8\n5/4\n3/2\n2/1\n",
+        "Count not a number\nseven\n9/8\n2/1\n",
+        "Count with a fraction\n2.5\n9/8\n5/4\n2/1\n",
+        "Fewer lines than the count\n5\n9/8\n5/4\n2/1\n",
+        "More lines than the count\n2\n9/8\n5/4\n2/1\n",
+        "No notes\n0\n",
+        "Negative count\n-2\n9/8\n2/1\n",
+        "Too many notes\n4097\n2/1\n",
+        "Zero numerator\n2\n0/1\n2/1\n",
+        "Zero denominator\n2\n3/0\n2/1\n",
+        "Negative ratio\n2\n-3/2\n2/1\n",
+        "Negative denominator\n2\n3/-2\n2/1\n",
+        "Ratio cut short\n2\n3/\n2/1\n",
+        "A lone zero\n1\n0\n",
+        "Garbage\n3\n9/8\nfifth\n2/1\n",
+    };
+    int scaleCase = 0;
+    for (const char* text : badScales)
+    {
+        const bool loaded = tuning.loadScale(text);
+        const bool kept = snapshot(tuning) == before;
+        if (loaded || !kept) std::cerr << "    malformed scale " << scaleCase << '\n';
+        EXPECT_FALSE(loaded);
+        EXPECT_TRUE(kept);
+        ++scaleCase;
+    }
+
+    const char* const badMappings[] = {
+        "",
+        "! Only a comment\n",
+        "12\n0\n127\n60\n69\n",
+        "0\n0\n127\n60\n69\n440.0\n",
+        "0\n0\n127\n60\n69\n0.0\n12\n",
+        "0\n0\n127\n60\n69\n-440.0\n12\n",
+        "0\n0\n127\n60\n69\nfast\n12\n",
+        "0\n0\n128\n60\n69\n440.0\n12\n",
+        "0\n-1\n127\n60\n69\n440.0\n12\n",
+        "0\n100\n20\n60\n69\n440.0\n12\n",
+        "0\n0\n127\n60.5\n69\n440.0\n12\n",
+        "0\n0\n127\n60\n200\n440.0\n12\n",
+        "-1\n0\n127\n60\n69\n440.0\n12\n",
+        "2000\n0\n127\n60\n69\n440.0\n12\n",
+        "twelve\n0\n127\n60\n69\n440.0\n12\n",
+        "2\n0\n127\n60\n69\n440.0\n2\n0\nfoo\n",
+        "1\n0\n127\n60\n69\n440.0\n1\n0\n1\n",
+        "Just major\n7\n9/8\n5/4\n4/3\n3/2\n5/3\n15/8\n2/1\n",
+    };
+    int mappingCase = 0;
+    for (const char* text : badMappings)
+    {
+        const bool loaded = tuning.loadKeyboardMapping(text);
+        const bool kept = snapshot(tuning) == before;
+        if (loaded || !kept) std::cerr << "    malformed keyboard mapping " << mappingCase << '\n';
+        EXPECT_FALSE(loaded);
+        EXPECT_TRUE(kept);
+        ++mappingCase;
+    }
+
+    // It still loads what is well formed.
+    EXPECT_TRUE(tuning.loadScale("Octaves\n1\n2/1\n"));
+    EXPECT_EQ(tuning.scaleSize(), 1);
+    EXPECT_TRUE(tuning.loadKeyboardMapping("0\n0\n127\n60\n69\n440.0\n1\n"));
+    EXPECT_EQ(tuning.keyFrequency(69), 440.0);
+    EXPECT_NEAR(tuning.keyFrequency(70) / 880.0, 1.0, 1e-9);
+}
+
+// ============================================================================
+// Newer filters, engines, sources and note expression
+// ============================================================================
+
+namespace {
+
+/** Amplitude of the component at `hz` in `n` samples from `start` (a
+ *  Hann-windowed single-bin transform; a sine of amplitude 1 reads 1). */
+double levelAt(const std::vector<double>& x, double hz, size_t start, size_t n)
+{
+    double re = 0.0, im = 0.0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double w = 0.5 - 0.5 * std::cos(2.0 * pi<double> * (static_cast<double>(i) + 0.5) / static_cast<double>(n));
+        const double t = static_cast<double>(i);
+        re += x[start + i] * w * std::cos(2.0 * pi<double> * hz * t / kFs);
+        im += x[start + i] * w * std::sin(2.0 * pi<double> * hz * t / kFs);
+    }
+    return 4.0 * std::hypot(re, im) / static_cast<double>(n);
+}
+
+double toDb(double ratio) { return 20.0 * std::log10(std::max(ratio, 1e-300)); }
+
+/** The value of a choice parameter for one of its enumerators. */
+template <class E> float choiceOf(E e) { return static_cast<float>(static_cast<int>(e)); }
+
+/** One held note of `key` from sample 0: `total` samples of the left channel. */
+std::vector<double> playNote(Synth& s, int key, int total)
+{
+    return left(renderStereo(s, total, 256, [&](Synth& sy, int pos, int n) {
+        at(0, pos, n, [&](int o) { sy.noteOn(key, 1.0, o); });
+    }));
+}
+
+/** A sine voice tuned to 12 kHz, whose period is four samples: the root of
+ *  the squares of two neighbouring samples is its amplitude. Returns the key
+ *  to play. */
+int quarterRateVoice(Synth& s)
+{
+    sineVoice(s);
+    const double key = 69.0 + 12.0 * std::log2(12000.0 / 440.0);
+    s.setParameter(P::MasterTune, static_cast<float>(100.0 * (key - std::floor(key))));
+    return static_cast<int>(std::floor(key));
+}
+
+std::vector<double> amplitudeOf(const std::vector<double>& x)
+{
+    std::vector<double> a(x.size() - 1);
+    for (size_t i = 0; i + 1 < x.size(); ++i) a[i] = std::hypot(x[i], x[i + 1]);
+    return a;
+}
+
+} // namespace
+
+// A 440 Hz sine through each newer filter without resonance, against the
+// same note with the filter off: the level is the magnitude of the filter's
+// transfer function at the tone, with the frequencies mapped as the
+// trapezoidal integrators map them (tan(pi f / fs)).
+DSPARK_TEST(Synth_newer_filters_follow_their_transfer_functions)
+{
+    using FT = synthesizer::FilterType;
+    auto level = [](FT type, float cutoff, float resonance, float morph) {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::FilterType, choiceOf(type));
+        s.setParameter(P::FilterCutoff, cutoff);
+        s.setParameter(P::FilterResonance, resonance);
+        s.setParameter(P::FilterMorph, morph);
+        s.prepare({ kFs, 256, 2 }, 4);
+        const auto x = playNote(s, 69, 30000);
+        return levelAt(x, 440.0, 12000, 16384);
+    };
+    const double open = level(FT::Off, 1000.0f, 0.0f, 0.0f);
+    EXPECT_GT(open, 0.01);
+    double worst = 0.0;
+    auto check = [&](const char* name, FT type, float cutoff, float morph, double expected) {
+        const double measured = level(type, cutoff, 0.0f, morph) / open;
+        std::cout << "  " << name << ", cutoff " << cutoff << " Hz: " << toDb(measured) << " dB (model "
+                  << toDb(expected) << ")\n";
+        worst = std::max(worst, std::abs(toDb(measured / expected)));
+    };
+    for (float cutoff : { 110.0f, 440.0f, 1760.0f })
+    {
+        const double w = std::tan(pi<double> * 440.0 / kFs) / std::tan(pi<double> * static_cast<double>(cutoff) / kFs);
+        // The diode ladder's stages sit sqrt(2) above its cutoff:
+        // 1 / (8 s^4 + 32 s^3 + 40 s^2 + 16 s + 1).
+        const double d = w / std::sqrt(2.0);
+        const double re = 8.0 * d * d * d * d - 40.0 * d * d + 1.0;
+        const double im = 16.0 * d - 32.0 * d * d * d;
+        check("diode ladder", FT::DiodeLp, cutoff, 0.0f, 1.0 / std::hypot(re, im));
+        check("K35 low-pass", FT::K35Lp, cutoff, 0.0f, 1.0 / (1.0 + w * w));
+        check("K35 high-pass", FT::K35Hp, cutoff, 0.0f, w * w / (1.0 + w * w));
+        check("SEM low-pass", FT::Sem, cutoff, 0.0f, 1.0 / (1.0 + w * w));
+        check("SEM high-pass", FT::Sem, cutoff, 1.0f, w * w / (1.0 + w * w));
+        if (cutoff != 440.0f)
+            check("SEM notch", FT::Sem, cutoff, 0.5f, std::abs(1.0 - w * w) / (1.0 + w * w));
+    }
+    std::cout << "  worst departure from the models " << worst << " dB\n";
+    EXPECT_LT(worst, 0.01);
+    // Halfway along its morph the SEM filter is a notch on the cutoff.
+    EXPECT_LT(toDb(level(FT::Sem, 440.0f, 0.0f, 0.5f) / open), -60.0);
+
+    // The comb: a peak where the tone is a multiple of the cutoff, a notch
+    // halfway between two of them, by its feedback of 0.98 times the resonance.
+    const double feedback = 0.98 * static_cast<double>(0.9f);
+    const double peak = toDb(level(FT::Comb, 440.0f, 0.9f, 0.0f) / open);
+    const double notch = toDb(level(FT::Comb, 440.0f / 1.5f, 0.9f, 0.0f) / open);
+    const double scale = std::sqrt(1.0 - feedback * feedback);
+    std::cout << "  comb: peak " << peak << " dB (model " << toDb(scale / (1.0 - feedback)) << "), notch " << notch
+              << " dB (model " << toDb(scale / (1.0 + feedback)) << ")\n";
+    EXPECT_NEAR(peak, toDb(scale / (1.0 - feedback)), 0.05);
+    EXPECT_NEAR(notch, toDb(scale / (1.0 + feedback)), 0.05);
+
+    // The formant filter: with the first formant of the vowel A set on the
+    // tone it passes far more of it than the vowel I, whose formants lie to
+    // either side.
+    const float shift = 440.0f / 650.0f * 1000.0f;
+    const double onFormant = level(FT::Formant, shift, 1.0f, 0.0f);
+    const double offFormant = level(FT::Formant, shift, 1.0f, 0.5f);
+    std::cout << "  formant: on " << toDb(onFormant / open) << " dB, off " << toDb(offFormant / open) << " dB\n";
+    EXPECT_GT(toDb(onFormant / offFormant), 12.0);
+}
+
+// At full resonance the diode ladder and the two K35 filters oscillate by
+// themselves, at the cutoff.
+DSPARK_TEST(Synth_diode_ladder_and_k35_self_oscillate_at_the_cutoff)
+{
+    using FT = synthesizer::FilterType;
+    double worst = 0.0, quietest = 1.0e9;
+    for (FT type : { FT::DiodeLp, FT::K35Lp, FT::K35Hp })
+        for (float cutoff : { 440.0f, 2000.0f })
+        {
+            Synth s;
+            s.setParameter(P::Osc1Level, 0.0f);
+            s.setParameter(P::NoiseLevel, 0.0005f);   // something for the loop to start from
+            s.setParameter(P::FilterType, choiceOf(type));
+            s.setParameter(P::FilterCutoff, cutoff);
+            s.setParameter(P::FilterResonance, 1.0f);
+            s.setParameter(P::Env1Attack, 0.0f);
+            s.setParameter(P::MasterVolume, 0.0f);
+            s.prepare({ kFs, 256, 2 }, 4);
+            const auto x = playNote(s, 60, 144000);
+            const double off = cents(toneHz(x, 96000, static_cast<double>(cutoff)), static_cast<double>(cutoff));
+            const double level = rms(x, 96000, 144000);
+            std::cout << "  type " << static_cast<int>(type) << ", cutoff " << cutoff << " Hz: " << off << " cents, rms "
+                      << level << "\n";
+            worst = std::max(worst, std::abs(off));
+            quietest = std::min(quietest, level);
+        }
+    EXPECT_LT(worst, 2.0);
+    EXPECT_GT(quietest, 0.05);
+}
+
+// The second filter in series and side by side, the saturator before the
+// filter and the filter FM.
+DSPARK_TEST(Synth_second_filter_saturation_and_filter_fm)
+{
+    using F2 = synthesizer::Filter2Type;
+    auto play = [](const std::function<void(Synth&)>& setup) {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::FilterType, choiceOf(synthesizer::FilterType::SvfLp));
+        setup(s);
+        s.prepare({ kFs, 256, 2 }, 4);
+        return playNote(s, 69, 30000);
+    };
+    auto tone = [](const std::vector<double>& x, double hz) { return levelAt(x, hz, 12000, 16384); };
+    const double open = tone(play([](Synth& s) { s.setParameter(P::FilterType, 0.0f); }), 440.0);
+
+    // A low-pass and a high-pass, both at 880 Hz and without resonance
+    // (Q 0.5): 1 / (s + 1)^2 and s^2 / (s + 1)^2.
+    const double w = std::tan(pi<double> * 440.0 / kFs) / std::tan(pi<double> * 880.0 / kFs);
+    const auto serial = play([](Synth& s) {
+        s.setParameter(P::FilterCutoff, 880.0f);
+        s.setParameter(P::Filter2Type, choiceOf(F2::Hp));
+        s.setParameter(P::Filter2Cutoff, 880.0f);
+    });
+    const auto parallel = play([](Synth& s) {
+        s.setParameter(P::FilterCutoff, 880.0f);
+        s.setParameter(P::Filter2Type, choiceOf(F2::Hp));
+        s.setParameter(P::Filter2Cutoff, 880.0f);
+        s.setParameter(P::FilterRouting, choiceOf(synthesizer::FilterRouting::Parallel));
+    });
+    const double serialDb = toDb(tone(serial, 440.0) / open);
+    const double parallelDb = toDb(tone(parallel, 440.0) / open);
+    const double serialModel = toDb(w * w / ((1.0 + w * w) * (1.0 + w * w)));
+    const double parallelModel = toDb(0.5 * (1.0 - w * w) / (1.0 + w * w));
+    std::cout << "  in series " << serialDb << " dB (model " << serialModel << "), side by side " << parallelDb
+              << " dB (model " << parallelModel << ")\n";
+    EXPECT_NEAR(serialDb, serialModel, 0.01);
+    EXPECT_NEAR(parallelDb, parallelModel, 0.01);
+
+    // The saturator makes odd harmonics of a sine; at zero it makes none.
+    auto third = [&](float amount) {
+        const auto x = play([&](Synth& s) { s.setParameter(P::FilterSaturation, amount); });
+        return toDb(tone(x, 1320.0) / tone(x, 440.0));
+    };
+    const double clean = third(0.0f), saturated = third(1.0f);
+    std::cout << "  third harmonic: " << clean << " dB without saturation, " << saturated << " dB with it\n";
+    EXPECT_LT(clean, -80.0);
+    EXPECT_GT(saturated, -30.0);
+
+    // Filter FM at the pitch of the note moves the cutoff once per cycle:
+    // the tone gains a second harmonic.
+    auto second = [&](float depth) {
+        const auto x = play([&](Synth& s) {
+            s.setParameter(P::FilterCutoff, 880.0f);
+            s.setParameter(P::FilterFm, depth);
+            s.setParameter(P::FilterFmRatio, 1.0f);
+        });
+        return toDb(tone(x, 880.0) / tone(x, 440.0));
+    };
+    const double still = second(0.0f), moved = second(2.0f);
+    std::cout << "  second harmonic: " << still << " dB without filter FM, " << moved << " dB with it\n";
+    EXPECT_LT(still, -80.0);
+    EXPECT_GT(moved, -40.0);
+}
+
+// Oscillator 2 into oscillator 1: the ring and the frequency modulation of
+// the analog engine, and the warps of the wavetable engine.
+DSPARK_TEST(Synth_oscillator_fm_ring_and_wavetable_warps)
+{
+    auto tone = [](const std::vector<double>& x, double hz) { return levelAt(x, hz, 12000, 16384); };
+    // The product of two sines an octave apart is their sum and difference
+    // tones at the same level, and nothing at the upper sine.
+    {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::Osc1Level, 0.0f);
+        s.setParameter(P::Osc2Wave, 0.0f);
+        s.setParameter(P::Osc2Octave, 1.0f);
+        s.setParameter(P::OscRing, 1.0f);
+        s.prepare({ kFs, 256, 2 }, 4);
+        const auto x = playNote(s, 69, 30000);
+        const double difference = tone(x, 440.0), sum = tone(x, 1320.0), upper = tone(x, 880.0);
+        std::cout << "  ring: sum over difference " << toDb(sum / difference) << " dB, upper sine "
+                  << toDb(upper / difference) << " dB\n";
+        EXPECT_GT(difference, 0.01);
+        EXPECT_NEAR(toDb(sum / difference), 0.0, 0.01);
+        EXPECT_LT(toDb(upper / difference), -80.0);
+    }
+    // A sine two octaves below moves the frequency of oscillator 1 by a
+    // quarter of it either side: a modulation index of 1, sidebands every
+    // 110 Hz at J_n(1) / J_0(1). Oscillator 2 is not heard itself.
+    {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::Osc2Wave, 0.0f);
+        s.setParameter(P::Osc2Octave, -2.0f);
+        s.setParameter(P::OscFm, 0.25f);
+        s.prepare({ kFs, 256, 2 }, 4);
+        const auto x = playNote(s, 69, 30000);
+        const double carrier = tone(x, 440.0);
+        const double first = toDb(tone(x, 550.0) / carrier);
+        const double second = toDb(tone(x, 660.0) / carrier);
+        const double firstModel = toDb(besselJ(1, 1.0) / besselJ(0, 1.0));
+        const double secondModel = toDb(besselJ(2, 1.0) / besselJ(0, 1.0));
+        std::cout << "  osc FM: sidebands " << first << " and " << second << " dB (Bessel " << firstModel << " and "
+                  << secondModel << ")\n";
+        EXPECT_NEAR(first, firstModel, 0.05);
+        EXPECT_NEAR(second, secondModel, 0.05);
+    }
+    // The Basic bank's first frame is a sine. Each warp bends it its own way.
+    using W = synthesizer::WarpMode;
+    auto warped = [](W mode, float amount) {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::Engine, choiceOf(synthesizer::Engine::Wavetable));
+        s.setParameter(P::Wt1Warp, choiceOf(mode));
+        s.setParameter(P::Wt1WarpAmount, amount);
+        s.prepare({ kFs, 256, 2 }, 4);
+        return playNote(s, 57, 30000);   // 220 Hz
+    };
+    auto harmonic = [&](const std::vector<double>& x, int n) { return tone(x, 220.0 * n); };
+    const auto plain = warped(W::Off, 0.0f);
+    EXPECT_LT(toDb(harmonic(plain, 2) / harmonic(plain, 1)), -50.0);
+    for (W mode : { W::Bend, W::Squeeze, W::PhaseDistortion })
+    {
+        const auto none = warped(mode, 0.0f);
+        const auto full = warped(mode, 1.0f);
+        const double before = toDb(harmonic(none, 2) / harmonic(none, 1));
+        const double after = toDb(harmonic(full, 2) / harmonic(full, 1));
+        std::cout << "  warp " << static_cast<int>(mode) << ": second harmonic " << before << " dB at 0, " << after
+                  << " dB at 1\n";
+        EXPECT_LT(before, -50.0);   // an amount of 0 leaves the table as it is
+        EXPECT_GT(after, -20.0);
+    }
+    for (W mode : { W::Sync, W::Formant })
+    {
+        const auto full = warped(mode, 1.0f);
+        const double eighth = toDb(harmonic(full, 8) / harmonic(full, 1));
+        std::cout << "  warp " << static_cast<int>(mode) << ": eighth harmonic over the first " << eighth << " dB\n";
+        EXPECT_GT(eighth, 6.0);   // eight cycles of the table in the period
+    }
+    const auto soft = warped(W::SoftSync, 1.0f);
+    EXPECT_GT(rms(soft, 12000, 28000), 0.01);
+    EXPECT_TRUE(soft != plain);
+}
+
+// The six-operator engine: which operators each of the 32 algorithms lets
+// be heard, modulation through two of them against the Bessel functions,
+// six carriers side by side and the feedback.
+DSPARK_TEST(Synth_six_operator_fm_routes_its_algorithms)
+{
+    static const P levels[6] = { P::Op1Level, P::Op2Level, P::Op3Level, P::Op4Level, P::Op5Level, P::Op6Level };
+    static const P ratios[6] = { P::Op1Ratio, P::Op2Ratio, P::Op3Ratio, P::Op4Ratio, P::Op5Ratio, P::Op6Ratio };
+    static const P attacks[6] = { P::Op1Attack, P::Op2Attack, P::Op3Attack, P::Op4Attack, P::Op5Attack, P::Op6Attack };
+    auto fresh = [](Synth& s, int algorithm) {
+        s.setParameter(P::Engine, choiceOf(synthesizer::Engine::Fm6));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::MasterVolume, 0.0f);
+        s.setParameter(P::Fm6Algorithm, static_cast<float>(algorithm));
+        for (int k = 0; k < 6; ++k)
+        {
+            s.setParameter(levels[k], 0.0f);
+            s.setParameter(attacks[k], 0.0f);
+        }
+    };
+    // Bit n - 1: operator n is heard.
+    static const int carriers[32] = { 5, 5, 9, 9, 21, 21, 5, 5, 5, 9, 9, 5, 5, 5, 5, 1,
+                                      1, 1, 25, 11, 27, 29, 27, 31, 31, 11, 11, 37, 23, 39, 31, 63 };
+    int wrong = 0;
+    for (int a = 0; a < 32; ++a)
+        for (int k = 0; k < 6; ++k)
+        {
+            Synth s;
+            fresh(s, a);
+            s.setParameter(levels[k], 1.0f);
+            s.prepare({ kFs, 256, 2 }, 2);
+            const auto x = playNote(s, 69, 2048);
+            const bool heard = rms(x, 0, x.size()) > 1e-4;
+            const bool carrier = ((carriers[a] >> k) & 1) != 0;
+            if (heard != carrier) ++wrong;
+        }
+    EXPECT_EQ(wrong, 0);
+
+    // A modulator at ratio 0.25 and level 0.05 (index 4 pi 0.05) under a
+    // carrier at 1500 Hz: sidebands every 375 Hz at J_n / J_0, as the
+    // four-operator engine gives them.
+    auto sidebandError = [&](int algorithm, int carrierOp, int modulatorOp) {
+        Synth s;
+        fresh(s, algorithm);
+        s.setParameter(levels[carrierOp], 1.0f);
+        s.setParameter(levels[modulatorOp], 0.05f);
+        s.setParameter(ratios[modulatorOp], 0.25f);
+        const double key = 69.0 + 12.0 * std::log2(1500.0 / 440.0);
+        s.setParameter(P::MasterTune, static_cast<float>(100.0 * (key - std::floor(key))));
+        s.prepare({ kFs, 256, 2 }, 2);
+        const auto x = playNote(s, static_cast<int>(std::floor(key)), 48000);
+        const double beta = 4.0 * pi<double> * 0.05;
+        const double carrier = levelAt(x, 1500.0, 12000, 25600);
+        double worst = 0.0;
+        for (int n = 1; n <= 3; ++n)
+        {
+            const double measured = toDb(levelAt(x, 1500.0 + 375.0 * n, 12000, 25600) / carrier);
+            const double expected = toDb(std::abs(besselJ(n, beta) / besselJ(0, beta)));
+            worst = std::max(worst, std::abs(measured - expected));
+        }
+        return worst;
+    };
+    const double pair = sidebandError(4, 0, 1);    // algorithm 5: operator 2 into 1
+    const double stack = sidebandError(0, 2, 3);   // algorithm 1: operator 4 into 3
+    const double fan = sidebandError(21, 3, 5);    // algorithm 22: operator 6 into 4
+    std::cout << "  worst sideband error: " << pair << ", " << stack << ", " << fan << " dB\n";
+    EXPECT_LT(pair, 0.01);
+    EXPECT_LT(stack, 0.01);
+    EXPECT_LT(fan, 0.01);
+
+    // Algorithm 32: six carriers at ratios 1 to 6, all at the same level.
+    {
+        Synth s;
+        fresh(s, 31);
+        for (int k = 0; k < 6; ++k)
+        {
+            s.setParameter(levels[k], 1.0f);
+            s.setParameter(ratios[k], static_cast<float>(k + 1));
+        }
+        s.prepare({ kFs, 256, 2 }, 2);
+        const auto x = playNote(s, 57, 30000);
+        double spread = 0.0;
+        for (int n = 2; n <= 6; ++n)
+            spread = std::max(spread, std::abs(toDb(levelAt(x, 220.0 * n, 12000, 16384) / levelAt(x, 220.0, 12000, 16384))));
+        std::cout << "  six carriers: levels within " << spread << " dB\n";
+        EXPECT_LT(spread, 0.01);
+    }
+    // The feedback of operator 6 on itself turns its sine into a brighter wave.
+    auto secondHarmonic = [&](float feedback) {
+        Synth s;
+        fresh(s, 31);
+        s.setParameter(levels[5], 1.0f);
+        s.setParameter(P::FmFeedback, feedback);
+        s.prepare({ kFs, 256, 2 }, 2);
+        const auto x = playNote(s, 57, 30000);
+        return toDb(levelAt(x, 440.0, 12000, 16384) / levelAt(x, 220.0, 12000, 16384));
+    };
+    const double sine = secondHarmonic(0.0f), fed = secondHarmonic(1.0f);
+    std::cout << "  operator 6 second harmonic: " << sine << " dB without feedback, " << fed << " dB with it\n";
+    EXPECT_LT(sine, -80.0);
+    EXPECT_GT(fed, -40.0);
+}
+
+// Notes on their own channels take their own bend, pressure and timbre; a
+// bend that jumps does not break the wave; the pitch envelope starts a note
+// high and lets it settle on its pitch.
+DSPARK_TEST(Synth_per_note_expression_and_pitch_envelope)
+{
+    auto hz = [](double pitch) { return 440.0 * std::exp2((pitch - 69.0) / 12.0); };
+    {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::MpeBendRange, 24.0f);
+        s.prepare({ kFs, 256, 2 }, 4);
+        const auto x = left(renderStereo(s, 48000, 256, [&](Synth& sy, int pos, int n) {
+            at(0, pos, n, [&](int o) {
+                sy.noteOnChannel(2, 60, 1.0, o);
+                sy.noteOnChannel(3, 67, 1.0, o);
+                sy.setNotePitchBend(2, 0.5, o);   // half of 24 semitones, on channel 2 only
+            });
+        }));
+        const double bent = std::abs(cents(toneHz(x, 8000, hz(72.0)), hz(72.0)));
+        const double plain = std::abs(cents(toneHz(x, 8000, hz(67.0)), hz(67.0)));
+        std::cout << "  note bend: " << bent << " and " << plain << " cents off\n";
+        EXPECT_LT(bent, 0.01);
+        EXPECT_LT(plain, 0.01);
+    }
+    {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::Mod1Source, choiceOf(synthesizer::ModSource::Timbre));
+        s.setParameter(P::Mod1Destination, choiceOf(synthesizer::ModDest::Pitch));
+        s.setParameter(P::Mod1Amount, 12.0f);
+        s.setParameter(P::Mod2Source, choiceOf(synthesizer::ModSource::Pressure));
+        s.setParameter(P::Mod2Destination, choiceOf(synthesizer::ModDest::Pitch));
+        s.setParameter(P::Mod2Amount, -12.0f);
+        s.prepare({ kFs, 256, 2 }, 4);
+        const auto x = left(renderStereo(s, 48000, 256, [&](Synth& sy, int pos, int n) {
+            at(0, pos, n, [&](int o) {
+                sy.noteOnChannel(2, 60, 1.0, o);
+                sy.noteOnChannel(3, 67, 1.0, o);
+                sy.setNoteTimbre(2, 0.5, o);      // six semitones up, channel 2
+                sy.setNotePressure(3, 0.25, o);   // three semitones down, channel 3
+            });
+        }));
+        const double timbre = std::abs(cents(toneHz(x, 8000, hz(66.0)), hz(66.0)));
+        const double pressure = std::abs(cents(toneHz(x, 8000, hz(64.0)), hz(64.0)));
+        std::cout << "  note timbre and pressure: " << timbre << " and " << pressure << " cents off\n";
+        EXPECT_LT(timbre, 0.01);
+        EXPECT_LT(pressure, 0.01);
+    }
+    {
+        // An octave of bend at once: the sine's steepest step stays that of
+        // its highest pitch, and it arrives there.
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::MpeBendRange, 12.0f);
+        s.prepare({ kFs, 256, 2 }, 4);
+        const auto x = left(renderStereo(s, 60000, 256, [&](Synth& sy, int pos, int n) {
+            at(0, pos, n, [&](int o) { sy.noteOnChannel(2, 69, 1.0, o); });
+            at(12000, pos, n, [&](int o) { sy.setNotePitchBend(2, 1.0, o); });
+        }));
+        double peak = 0.0, step = 0.0;
+        for (size_t i = 6000; i < 24000; ++i)
+        {
+            peak = std::max(peak, std::abs(x[i]));
+            step = std::max(step, std::abs(x[i] - x[i - 1]));
+        }
+        const double steepest = peak * 2.0 * pi<double> * 880.0 / kFs;
+        std::cout << "  bend jump: largest step " << step << ", a sine at the top pitch allows " << steepest << "\n";
+        EXPECT_LT(step, 1.02 * steepest);
+        EXPECT_LT(std::abs(cents(toneHz(x, 27000, 880.0), 880.0)), 0.01);
+    }
+    {
+        // An octave of pitch envelope: high at the start, exactly on pitch later.
+        auto play = [](float decay) {
+            Synth s;
+            sineVoice(s);
+            s.setParameter(P::PitchEnvAmount, 12.0f);
+            s.setParameter(P::PitchEnvAttack, 0.0f);
+            s.setParameter(P::PitchEnvDecay, decay);
+            s.prepare({ kFs, 256, 2 }, 4);
+            return playNote(s, 69, 60000);
+        };
+        const auto slow = play(400.0f);
+        int crossings = 0;
+        for (size_t i = 49; i < 481; ++i)
+            if (slow[i - 1] < 0.0 && slow[i] >= 0.0) ++crossings;
+        std::cout << "  pitch envelope: " << crossings << " cycles in the first 9 ms (4 without it)\n";
+        EXPECT_GT(crossings, 5);
+        const auto fast = play(20.0f);
+        EXPECT_LT(std::abs(cents(toneHz(fast, 24000, 440.0), 440.0)), 0.01);
+    }
+}
+
+// A tuning table handed to the synthesizer moves every key to its pitch;
+// a key the table leaves out does not sound.
+DSPARK_TEST(Synth_tuning_table_retunes_the_keys)
+{
+    synthesizer::Tuning tuning;
+    EXPECT_TRUE(tuning.loadScale("! five equal steps to the octave\nfive\n5\n240.0\n480.0\n720.0\n960.0\n2/1\n"));
+    EXPECT_TRUE(tuning.loadKeyboardMapping("! every key, key 60 at 256 Hz\n0\n0\n127\n60\n60\n256.0\n5\n"));
+    EXPECT_NEAR(tuning.keyFrequency(65), 512.0, 1e-9);
+    double worst = 0.0;
+    for (int key : { 60, 63, 65, 52 })
+    {
+        Synth s;
+        sineVoice(s);
+        s.prepare({ kFs, 256, 2 }, 4);
+        s.setTuning(tuning);
+        const auto x = playNote(s, key, 44000);
+        const double expected = tuning.keyFrequency(key);
+        worst = std::max(worst, std::abs(cents(toneHz(x, 4000, expected), expected)));
+    }
+    std::cout << "  worst pitch error under the table " << worst << " cents\n";
+    EXPECT_LT(worst, 0.01);
+
+    EXPECT_TRUE(tuning.loadKeyboardMapping("! keys 60 to 72 only\n0\n60\n72\n60\n60\n256.0\n5\n"));
+    Synth s;
+    sineVoice(s);
+    s.prepare({ kFs, 256, 2 }, 4);
+    s.setTuning(tuning);
+    const auto silent = playNote(s, 50, 4096);
+    EXPECT_EQ(rms(silent, 0, silent.size()), 0.0);
+    EXPECT_EQ(s.getActiveVoiceCount(), 0);
+    s.clearTuning();
+    const auto x = playNote(s, 69, 44000);
+    EXPECT_LT(std::abs(cents(toneHz(x, 4000, 440.0), 440.0)), 0.01);
+}
+
+// A drawn envelope and the step sequencer as sources. Routed to the
+// amplifier of a 12 kHz sine, whose amplitude two neighbouring samples give:
+// the envelope's lines are lines sample by sample, with no step at the
+// control rate, its loop repeats, and the sequencer holds each step.
+DSPARK_TEST(Synth_drawn_envelopes_and_sequencer_move_without_steps)
+{
+    auto drawn = [](bool loop) {
+        Synth s;
+        const int key = quarterRateVoice(s);
+        s.setParameter(P::Mod1Source, choiceOf(synthesizer::ModSource::Mseg1));
+        s.setParameter(P::Mod1Destination, choiceOf(synthesizer::ModDest::Amp));
+        s.setParameter(P::Mod1Amount, 1.0f);
+        s.setParameter(P::Mseg1Points, 2.0f);
+        s.setParameter(P::Mseg1Time1, 100.0f);
+        s.setParameter(P::Mseg1Level1, 1.0f);
+        s.setParameter(P::Mseg1Time2, 100.0f);
+        s.setParameter(P::Mseg1Level2, 0.0f);
+        s.setParameter(P::Mseg1Loop, loop ? 1.0f : 0.0f);
+        s.setParameter(P::Mseg1LoopStart, 1.0f);
+        s.setParameter(P::Mseg1LoopEnd, 2.0f);
+        s.prepare({ kFs, 256, 2 }, 2);
+        return amplitudeOf(playNote(s, key, 24000));
+    };
+    {
+        // Up to 1 in 100 ms and back in 100 ms: the gain is 1 plus the envelope.
+        const auto a = drawn(false);
+        const double rest = a[20000];
+        EXPECT_GT(rest, 0.01);
+        EXPECT_NEAR(a[2400] / rest, 1.5, 0.02);
+        EXPECT_NEAR(a[4800] / rest, 2.0, 0.02);
+        EXPECT_NEAR(a[7200] / rest, 1.5, 0.02);
+        EXPECT_NEAR(a[12000] / rest, 1.0, 0.01);
+        double biggest = 0.0;
+        for (size_t i = 200; i < 9000; ++i) biggest = std::max(biggest, std::abs(a[i + 1] - a[i]));
+        const double slope = rest / 4800.0;   // the envelope's own change per sample
+        std::cout << "  drawn envelope: largest change per sample " << biggest / slope
+                  << " times its slope (16 would be a step per control period)\n";
+        EXPECT_LT(biggest, 3.5 * slope);
+    }
+    {
+        const auto a = drawn(true);
+        const double low = a[9600];   // back at 0 after 200 ms, then up again
+        EXPECT_NEAR(a[12000] / low, 1.5, 0.03);
+        EXPECT_NEAR(a[14400] / low, 2.0, 0.03);
+        EXPECT_NEAR(a[19200] / low, 1.0, 0.03);
+    }
+    {
+        // Four steps, ten a second: 4800 samples each, and the pattern repeats.
+        Synth s;
+        const int key = quarterRateVoice(s);
+        s.setParameter(P::Mod1Source, choiceOf(synthesizer::ModSource::Sequencer));
+        s.setParameter(P::Mod1Destination, choiceOf(synthesizer::ModDest::Amp));
+        s.setParameter(P::Mod1Amount, 1.0f);
+        s.setParameter(P::SeqSteps, 4.0f);
+        s.setParameter(P::SeqRate, 10.0f);
+        s.setParameter(P::SeqStep1, 0.25f);
+        s.setParameter(P::SeqStep2, 1.0f);
+        s.setParameter(P::SeqStep3, 0.5f);
+        s.setParameter(P::SeqStep4, 0.75f);
+        s.prepare({ kFs, 256, 2 }, 2);
+        const auto a = amplitudeOf(playNote(s, key, 30000));
+        const double first = a[2400] / 1.25;   // the gain is 1 plus the step
+        std::cout << "  sequencer steps: " << a[2400] / first - 1.0 << " " << a[7200] / first - 1.0 << " "
+                  << a[12000] / first - 1.0 << " " << a[16800] / first - 1.0 << " then " << a[21600] / first - 1.0 << "\n";
+        EXPECT_GT(first, 0.01);
+        EXPECT_NEAR(a[7200] / first, 2.0, 0.01);
+        EXPECT_NEAR(a[12000] / first, 1.5, 0.01);
+        EXPECT_NEAR(a[16800] / first, 1.75, 0.01);
+        EXPECT_NEAR(a[21600] / first, 1.25, 0.01);
+    }
+}
+
+// The string engine: in tune whatever the damping and the oversampling, and
+// its fundamental dies away in string.decay.
+DSPARK_TEST(Synth_string_engine_is_in_tune_and_decays_in_its_time)
+{
+    auto pluck = [](int key, float damping, float decayMs, float oversampling) {
+        Synth s;
+        s.setParameter(P::Engine, choiceOf(synthesizer::Engine::String));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::MasterVolume, 0.0f);
+        s.setParameter(P::StringDamping, damping);
+        s.setParameter(P::StringDecay, decayMs);
+        s.setParameter(P::Oversampling, oversampling);
+        s.prepare({ kFs, 256, 2 }, 2);
+        return playNote(s, key, 48000);
+    };
+    double worst = 0.0;
+    for (int key : { 45, 69, 81 })
+        for (float damping : { 0.0f, 0.3f })
+        {
+            const double f = 440.0 * std::exp2((key - 69) / 12.0);
+            worst = std::max(worst, std::abs(cents(toneHz(pluck(key, damping, 8000.0f, 0.0f), 4000, f), f)));
+        }
+    const double twice = std::abs(cents(toneHz(pluck(69, 0.3f, 8000.0f, 1.0f), 4000, 440.0), 440.0));
+    std::cout << "  string pitch: worst " << worst << " cents, " << twice << " cents at 2x\n";
+    EXPECT_LT(worst, 0.1);
+    EXPECT_LT(twice, 0.1);
+
+    // 60 dB in one second: 30 dB between two points half a second apart.
+    const auto x = pluck(57, 0.3f, 1000.0f, 0.0f);
+    const double fall = toDb(levelAt(x, 220.0, 9600, 8192) / levelAt(x, 220.0, 33600, 8192));
+    std::cout << "  string decay: " << fall << " dB in half a second (30 asked)\n";
+    EXPECT_NEAR(fall, 30.0, 1.0);
+    // Nothing is left standing in the output.
+    double mean = 0.0;
+    for (size_t i = 40000; i < 48000; ++i) mean += x[i];
+    EXPECT_LT(std::abs(mean / 8000.0), 1e-3);
+    EXPECT_GT(rms(x, 0, 4800), 0.01);
+}
+
+// The modal engine: the modes of a free bar at their ratios, the first one
+// on the note and dying away in modal.decay.
+DSPARK_TEST(Synth_modal_engine_rings_at_its_modes)
+{
+    Synth s;
+    s.setParameter(P::Engine, choiceOf(synthesizer::Engine::Modal));
+    s.setParameter(P::FilterType, 0.0f);
+    s.setParameter(P::Env1Attack, 0.0f);
+    s.setParameter(P::MasterVolume, 0.0f);
+    s.setParameter(P::ModalMaterial, choiceOf(synthesizer::ModalMaterial::Bar));
+    s.setParameter(P::ModalDecay, 1000.0f);
+    s.setParameter(P::ModalBrightness, 1.0f);   // every mode as long as the first
+    s.setParameter(P::ModalStrike, 0.13f);
+    s.prepare({ kFs, 256, 2 }, 2);
+    const auto x = playNote(s, 57, 48000);
+    const double second = 25.0 / (3.0112 * 3.0112), third = 49.0 / (3.0112 * 3.0112);
+    const double between = levelAt(x, 440.0, 2400, 16384);
+    const double modes[3] = { levelAt(x, 220.0, 2400, 16384), levelAt(x, 220.0 * second, 2400, 16384),
+                              levelAt(x, 220.0 * third, 2400, 16384) };
+    std::cout << "  modes over the gap between them: " << toDb(modes[0] / between) << " " << toDb(modes[1] / between)
+              << " " << toDb(modes[2] / between) << " dB\n";
+    for (double mode : modes)
+    {
+        EXPECT_GT(toDb(mode / between), 30.0);
+    }
+    EXPECT_LT(std::abs(cents(toneHz(x, 2400, 220.0), 220.0)), 0.1);
+    const double fall = toDb(levelAt(x, 220.0, 9600, 8192) / levelAt(x, 220.0, 33600, 8192));
+    std::cout << "  first mode: " << fall << " dB in half a second (30 asked)\n";
+    EXPECT_NEAR(fall, 30.0, 0.5);
+}
+
+// The additive engine: partials at 1 / n, the even ones taken out, the
+// count kept, and stretched partials where the stiffness puts them.
+DSPARK_TEST(Synth_additive_engine_sums_its_partials)
+{
+    auto additive = [](float partials, float oddEven, float stretch) {
+        Synth s;
+        s.setParameter(P::Engine, choiceOf(synthesizer::Engine::Additive));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::MasterVolume, 0.0f);
+        s.setParameter(P::AdditivePartials, partials);
+        s.setParameter(P::AdditiveTilt, 1.0f);
+        s.setParameter(P::AdditiveOddEven, oddEven);
+        s.setParameter(P::AdditiveStretch, stretch);
+        s.prepare({ kFs, 256, 2 }, 2);
+        return playNote(s, 57, 44000);
+    };
+    auto at220 = [](const std::vector<double>& x, double ratio) { return levelAt(x, 220.0 * ratio, 8000, 16384); };
+    {
+        const auto x = additive(8.0f, 0.0f, 0.0f);
+        double worst = 0.0;
+        for (int n = 2; n <= 8; ++n)
+            worst = std::max(worst, std::abs(toDb(at220(x, n) / at220(x, 1)) - toDb(1.0 / n)));
+        std::cout << "  additive: partials within " << worst << " dB of 1 / n, the ninth at "
+                  << toDb(at220(x, 9) / at220(x, 1)) << " dB\n";
+        EXPECT_LT(worst, 0.01);
+        EXPECT_LT(toDb(at220(x, 9) / at220(x, 1)), -100.0);
+        EXPECT_LT(std::abs(cents(toneHz(x, 4000, 220.0), 220.0)), 0.01);
+        EXPECT_GT(rms(x, 8000, 24000), 0.05);
+    }
+    {
+        const auto x = additive(8.0f, 1.0f, 0.0f);   // odd partials only
+        EXPECT_LT(toDb(at220(x, 2) / at220(x, 1)), -100.0);
+        EXPECT_NEAR(toDb(at220(x, 3) / at220(x, 1)), toDb(1.0 / 3.0), 0.01);
+    }
+    {
+        // Full stretch: partial n at n sqrt(1 + 0.004 (n^2 - 1)) times the note.
+        const auto x = additive(8.0f, 0.0f, 1.0f);
+        const double fourth = 4.0 * std::sqrt(1.0 + 0.004 * 15.0);
+        std::cout << "  additive stretch: the fourth partial at " << fourth << " times the note, "
+                  << toDb(at220(x, fourth) / at220(x, 4.0)) << " dB over where a harmonic would be\n";
+        EXPECT_GT(toDb(at220(x, fourth) / at220(x, 4.0)), 20.0);
+        EXPECT_NEAR(toDb(at220(x, fourth) / at220(x, 1)), toDb(0.25), 0.05);
+    }
+}
+
+// The granular engine plays grains of the note's sample at the note's
+// pitch, repeats with its seed, and is silent without a sample.
+DSPARK_TEST(Synth_granular_engine_plays_grains_of_the_sample)
+{
+    std::vector<double> recording(30000);
+    for (size_t i = 0; i < recording.size(); ++i)
+        recording[i] = 0.5 * std::sin(2.0 * pi<double> * 300.0 * static_cast<double>(i) / 44100.0);
+    const double* rec[1] = { recording.data() };
+    auto grains = [&](int key, bool withSample) {
+        Synth s;
+        s.setParameter(P::Engine, choiceOf(synthesizer::Engine::Granular));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Osc1Level, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::MasterVolume, 0.0f);
+        s.prepare({ kFs, 256, 2 }, 2);
+        if (withSample) s.loadSample(AudioBufferView<const double>(rec, 1, 30000), 44100.0, 62);
+        return playNote(s, key, 40000);
+    };
+    const auto root = grains(62, true);
+    const auto octave = grains(74, true);
+    const double atRoot = toDb(levelAt(root, 300.0, 12000, 16384) / levelAt(root, 450.0, 12000, 16384));
+    const double atOctave = toDb(levelAt(octave, 600.0, 12000, 16384) / levelAt(octave, 300.0, 12000, 16384));
+    std::cout << "  grains: the sample's tone " << atRoot << " dB over its surroundings at the root, " << atOctave
+              << " dB an octave up, rms " << rms(root, 12000, 36000) << "\n";
+    EXPECT_GT(atRoot, 20.0);
+    EXPECT_GT(atOctave, 20.0);
+    EXPECT_GT(rms(root, 12000, 36000), 0.01);
+    EXPECT_TRUE(grains(62, true) == root);
+    const auto none = grains(62, false);
+    EXPECT_EQ(rms(none, 0, none.size()), 0.0);
+}
+
+// Every newer engine, filter and source, with notes on their own channels
+// and their bends: the output does not depend on where the blocks begin.
+DSPARK_TEST(Synth_newer_engines_filters_and_sources_ignore_the_block_size)
+{
+    std::vector<double> recording(30000);
+    for (size_t i = 0; i < recording.size(); ++i)
+        recording[i] = 0.4 * std::sin(2.0 * pi<double> * 300.0 * static_cast<double>(i) / 44100.0);
+    const double* rec[1] = { recording.data() };
+    using E = synthesizer::Engine;
+    using FT = synthesizer::FilterType;
+    using MS = synthesizer::ModSource;
+    using MD = synthesizer::ModDest;
+    struct Case
+    {
+        const char* name;
+        std::function<void(Synth&)> setup;
+    };
+    const Case cases[] = {
+        { "six operators, diode ladder", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Fm6));
+            s.setParameter(P::Fm6Algorithm, 3.0f);
+            s.setParameter(P::Op2Level, 0.4f);  s.setParameter(P::Op2Ratio, 2.0f);
+            s.setParameter(P::Op4Level, 0.8f);  s.setParameter(P::Op5Level, 0.3f);
+            s.setParameter(P::Op6Level, 0.5f);  s.setParameter(P::Op6Ratio, 3.0f);
+            s.setParameter(P::FmFeedback, 0.6f);
+            s.setParameter(P::Unison, 2.0f);
+            s.setParameter(P::FilterType, choiceOf(FT::DiodeLp));
+            s.setParameter(P::FilterCutoff, 900.0f);
+            s.setParameter(P::FilterResonance, 0.8f);
+            s.setParameter(P::FilterEnvAmount, 2.0f);
+            s.setParameter(P::PitchEnvAmount, 7.0f);
+            s.setParameter(P::PitchEnvDecay, 150.0f);
+        } },
+        { "string, K35 and a second filter", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::String));
+            s.setParameter(P::Glide, 60.0f);
+            s.setParameter(P::FilterType, choiceOf(FT::K35Lp));
+            s.setParameter(P::FilterCutoff, 3000.0f);
+            s.setParameter(P::FilterResonance, 0.5f);
+            s.setParameter(P::Filter2Type, 3.0f);
+            s.setParameter(P::Filter2Cutoff, 1200.0f);
+            s.setParameter(P::Filter2Resonance, 0.4f);
+            s.setParameter(P::FilterRouting, 1.0f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::NoteBend));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::Filter2Cutoff));
+            s.setParameter(P::Mod1Amount, 2.0f);
+        } },
+        { "modal, comb and saturation", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Modal));
+            s.setParameter(P::ModalMaterial, 3.0f);
+            s.setParameter(P::FilterType, choiceOf(FT::Comb));
+            s.setParameter(P::FilterCutoff, 300.0f);
+            s.setParameter(P::FilterResonance, 0.7f);
+            s.setParameter(P::FilterMorph, 0.3f);
+            s.setParameter(P::FilterSaturation, 0.5f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Timbre));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::EngineColor));
+            s.setParameter(P::Mod1Amount, 0.5f);
+        } },
+        { "additive, formant and filter FM", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Additive));
+            s.setParameter(P::AdditiveStretch, 0.5f);
+            s.setParameter(P::AdditiveOddEven, -0.5f);
+            s.setParameter(P::FilterType, choiceOf(FT::Formant));
+            s.setParameter(P::FilterCutoff, 1200.0f);
+            s.setParameter(P::FilterResonance, 0.5f);
+            s.setParameter(P::FilterFm, 1.0f);
+            s.setParameter(P::FilterFmRatio, 2.0f);
+            s.setParameter(P::Lfo3Rate, 3.0f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Lfo3));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::FilterMorph));
+            s.setParameter(P::Mod1Amount, 0.5f);
+            s.setParameter(P::Mod9Source, choiceOf(MS::Lfo4));
+            s.setParameter(P::Mod9Destination, choiceOf(MD::EngineColor));
+            s.setParameter(P::Mod9Amount, 0.4f);
+        } },
+        { "granular, SEM, drawn envelope and sequencer", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Granular));
+            s.setParameter(P::GrainDensity, 60.0f);
+            s.setParameter(P::GrainSpray, 0.4f);
+            s.setParameter(P::FilterType, choiceOf(FT::Sem));
+            s.setParameter(P::FilterCutoff, 1500.0f);
+            s.setParameter(P::FilterResonance, 0.6f);
+            s.setParameter(P::FilterMorph, 0.5f);
+            s.setParameter(P::Mseg1Loop, 1.0f);
+            s.setParameter(P::Mseg1Time1, 30.0f);
+            s.setParameter(P::Mseg1Time2, 45.0f);
+            s.setParameter(P::Mseg1Curve1, 0.6f);
+            s.setParameter(P::Mseg1Curve2, -0.6f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Mseg1));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::Cutoff));
+            s.setParameter(P::Mod1Amount, 2.0f);
+            s.setParameter(P::SeqRate, 25.0f);
+            s.setParameter(P::SeqGlide, 0.5f);
+            s.setParameter(P::SeqStep1, 0.8f);
+            s.setParameter(P::SeqStep3, -0.6f);
+            s.setParameter(P::SeqStep6, 0.4f);
+            s.setParameter(P::Mod16Source, choiceOf(MS::Sequencer));
+            s.setParameter(P::Mod16Destination, choiceOf(MD::Amp));
+            s.setParameter(P::Mod16Amount, 0.5f);
+        } },
+        { "analog, oscillator 2 into 1", [](Synth& s) {
+            s.setParameter(P::Unison, 3.0f);
+            s.setParameter(P::Drift, 0.5f);
+            s.setParameter(P::Osc1Wave, 2.0f);
+            s.setParameter(P::Osc2Wave, 1.0f);
+            s.setParameter(P::Osc2Level, 0.3f);
+            s.setParameter(P::Osc2Semitone, 7.0f);
+            s.setParameter(P::Osc3Level, 0.2f);
+            s.setParameter(P::OscFm, 1.5f);
+            s.setParameter(P::OscRing, 0.5f);
+            s.setParameter(P::Mseg2Time1, 60.0f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Mseg2));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::OscFm));
+            s.setParameter(P::Mod1Amount, 1.0f);
+            s.setParameter(P::Mod2Source, choiceOf(MS::Pressure));
+            s.setParameter(P::Mod2Destination, choiceOf(MD::RingLevel));
+            s.setParameter(P::Mod2Amount, 0.5f);
+            s.setParameter(P::FilterCutoff, 4000.0f);
+        } },
+        { "wavetable, two tables and a moving position", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Wavetable));
+            s.setParameter(P::Unison, 3.0f);
+            s.setParameter(P::Wt2Level, 0.6f);
+            s.setParameter(P::Wt2Position, 0.7f);
+            s.setParameter(P::Lfo1Rate, 3.0f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Lfo1));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::WtPosition));
+            s.setParameter(P::Mod1Amount, 0.4f);
+            s.setParameter(P::FilterCutoff, 5000.0f);
+        } },
+        { "wavetable warps at 2x", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Wavetable));
+            s.setParameter(P::Unison, 2.0f);
+            s.setParameter(P::PhaseMode, 1.0f);
+            s.setParameter(P::Wt1Warp, 1.0f);
+            s.setParameter(P::Wt1WarpAmount, 0.4f);
+            s.setParameter(P::Wt2Warp, 4.0f);
+            s.setParameter(P::Wt2WarpAmount, 0.6f);
+            s.setParameter(P::Wt2Level, 0.5f);
+            s.setParameter(P::Wt1Position, 0.3f);
+            s.setParameter(P::OscFm, 0.7f);
+            s.setParameter(P::OscRing, 0.3f);
+            s.setParameter(P::Lfo4Rate, 7.0f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Lfo4));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::WtWarp));
+            s.setParameter(P::Mod1Amount, 0.4f);
+            s.setParameter(P::Oversampling, 1.0f);
+            s.setParameter(P::FilterCutoff, 6000.0f);
+        } },
+    };
+    auto events = [](Synth& sy, int pos, int n) {
+        static const int times[] = { 100, 2500, 9000, 9001, 15000, 21000 };
+        static const int keys[] = { 45, 57, 60, 64, 69, 76 };
+        for (int i = 0; i < 6; ++i)
+        {
+            const int channel = 2 + i % 3;
+            at(times[i], pos, n, [&](int o) { sy.noteOnChannel(channel, keys[i], 0.5 + 0.08 * i, o); });
+            at(times[i] + 9000, pos, n, [&](int o) { sy.noteOffChannel(channel, keys[i], 0.3, o); });
+        }
+        at(5000, pos, n, [&](int o) { sy.setNotePitchBend(2, 0.25, o); });
+        at(12345, pos, n, [&](int o) { sy.setNotePressure(3, 0.7, o); });
+        at(17000, pos, n, [&](int o) { sy.setNoteTimbre(4, 0.6, o); });
+        at(19000, pos, n, [&](int o) { sy.setPitchBend(-0.5, o); });
+    };
+    for (const Case& c : cases)
+    {
+        std::vector<double> reference;
+        bool identical = true;
+        for (int block : { 512, 1, 7, 64, 333 })
+        {
+            Synth s;
+            c.setup(s);
+            s.prepare({ kFs, 512, 2 }, 6);
+            s.loadSample(AudioBufferView<const double>(rec, 1, 30000), 44100.0, 62);
+            const auto out = renderStereo(s, 36000, block, events);
+            if (reference.empty()) reference = out;
+            else identical = identical && out == reference;
+        }
+        std::cout << "  " << c.name << ": " << (identical ? "identical" : "DIFFERENT") << ", rms "
+                  << rms(reference, 0, reference.size()) << "\n";
+        EXPECT_TRUE(identical);
+        EXPECT_GT(rms(reference, 0, reference.size()), 1e-3);
+    }
+}
+
+// Every engine through every filter with everything at its end stop, at
+// each oversampling: the output stays finite.
+DSPARK_TEST(Synth_newer_engines_and_filters_stay_finite_at_their_extremes)
+{
+    std::vector<double> recording(8000);
+    for (size_t i = 0; i < recording.size(); ++i)
+        recording[i] = 0.9 * std::sin(2.0 * pi<double> * 500.0 * static_cast<double>(i) / 44100.0);
+    const double* rec[1] = { recording.data() };
+    static const P levels[6] = { P::Op1Level, P::Op2Level, P::Op3Level, P::Op4Level, P::Op5Level, P::Op6Level };
+    bool finite = true;
+    double loudest = 0.0;
+    for (int engine = 0; engine < 8; ++engine)
+        for (int filter = 0; filter < 15; ++filter)
+        {
+            Synth s;
+            s.setParameter(P::Engine, static_cast<float>(engine));
+            s.setParameter(P::FilterType, static_cast<float>(filter));
+            s.setParameter(P::FilterCutoff, filter % 2 == 0 ? 20.0f : 20000.0f);
+            s.setParameter(P::FilterResonance, 1.0f);
+            s.setParameter(P::FilterDrive, 10.0f);
+            s.setParameter(P::FilterMorph, 1.0f);
+            s.setParameter(P::FilterSaturation, 1.0f);
+            s.setParameter(P::FilterFm, 4.0f);
+            s.setParameter(P::FilterFmRatio, 16.0f);
+            s.setParameter(P::FilterRouting, static_cast<float>(filter % 2));
+            s.setParameter(P::Filter2Type, static_cast<float>(1 + filter % 4));
+            s.setParameter(P::Filter2Cutoff, engine % 2 == 0 ? 20.0f : 20000.0f);
+            s.setParameter(P::Filter2Resonance, 1.0f);
+            s.setParameter(P::Osc2Level, 1.0f);
+            s.setParameter(P::Osc3Level, 1.0f);
+            s.setParameter(P::NoiseLevel, 1.0f);
+            s.setParameter(P::SampleLevel, 1.0f);
+            s.setParameter(P::OscFm, 4.0f);
+            s.setParameter(P::OscRing, 1.0f);
+            s.setParameter(P::Wt2Level, 1.0f);
+            s.setParameter(P::Wt1Warp, static_cast<float>(1 + filter % 6));
+            s.setParameter(P::Wt1WarpAmount, 1.0f);
+            s.setParameter(P::Wt2Warp, static_cast<float>(1 + (filter + 3) % 6));
+            s.setParameter(P::Wt2WarpAmount, 1.0f);
+            s.setParameter(P::FmFeedback, 1.0f);
+            s.setParameter(P::Fm6Algorithm, static_cast<float>((5 * engine + filter) % 32));
+            for (P level : levels) s.setParameter(level, 1.0f);
+            s.setParameter(P::PitchEnvAmount, 48.0f);
+            s.setParameter(P::MpeBendRange, 96.0f);
+            s.setParameter(P::StringDamping, filter % 2 == 0 ? 0.0f : 1.0f);
+            s.setParameter(P::StringDecay, 20000.0f);
+            s.setParameter(P::ModalDecay, 20000.0f);
+            s.setParameter(P::ModalMaterial, static_cast<float>(filter % 4));
+            s.setParameter(P::AdditivePartials, 64.0f);
+            s.setParameter(P::AdditiveStretch, 1.0f);
+            s.setParameter(P::GrainDensity, 200.0f);
+            s.setParameter(P::GrainSize, 500.0f);
+            s.setParameter(P::GrainSpray, 1.0f);
+            s.setParameter(P::Oversampling, static_cast<float>((engine + filter) % 3));
+            s.prepare({ kFs, 128, 2 }, 4);
+            s.loadSample(AudioBufferView<const double>(rec, 1, 8000), 44100.0, 60);
+            const auto x = renderStereo(s, 6000, 128, [](Synth& sy, int pos, int n) {
+                at(0, pos, n, [&](int o) {
+                    sy.noteOnChannel(1, 0, 1.0, o);
+                    sy.noteOnChannel(2, 64, 1.0, o);
+                    sy.noteOnChannel(3, 127, 1.0, o);
+                    sy.setNotePitchBend(2, 1.0, o);
+                    sy.setNotePitchBend(3, -1.0, o);
+                    sy.setNotePressure(2, 1.0, o);
+                    sy.setNoteTimbre(3, 1.0, o);
+                });
+                at(3000, pos, n, [&](int o) { sy.noteOffChannel(2, 64, 1.0, o); });
+            });
+            for (double v : x)
+            {
+                finite = finite && std::isfinite(v);
+                loudest = std::max(loudest, std::abs(v));
+            }
+        }
+    std::cout << "  loudest sample at the end stops " << loudest << "\n";
+    EXPECT_TRUE(finite);
+    EXPECT_LT(loudest, 1.0e6);
+}
+
+// The voices' filters run interleaved, several in flight at a time (two, or
+// four for the models and the cores that gain from it), each voice with its
+// own arithmetic: a chord is the sum of its notes played alone, to the
+// rounding of the master gain, for every filter model, with and without the
+// second filter, with voices that start and end at different times.
+DSPARK_TEST(Synth_voices_filtered_together_equal_the_voices_alone)
+{
+    static const int keys[7] = { 40, 47, 52, 55, 59, 64, 67 };
+    static const int starts[7] = { 0, 0, 0, 0, 300, 1700, 1701 };
+    static const int stops[7] = { 5200, 2100, 3900, 2101, 4700, 5000, 2600 };
+    double worst = 0.0;
+    for (int filter = 1; filter <= 14; ++filter)
+        for (int second = 0; second < 2; ++second)
+        {
+            const auto render = [&](int only) {
+                Synth s;
+                s.setParameter(P::Drift, 0.0f);
+                s.setParameter(P::FilterType, static_cast<float>(filter));
+                s.setParameter(P::FilterCutoff, 1500.0f);
+                s.setParameter(P::FilterResonance, 0.5f);
+                s.setParameter(P::FilterEnvAmount, 2.0f);
+                s.setParameter(P::Filter2Type, second != 0 ? 2.0f : 0.0f);
+                s.setParameter(P::Filter2Cutoff, 900.0f);
+                s.setParameter(P::Env1Release, 20.0f);
+                s.prepare({ kFs, 512, 2 }, 16);
+                return renderStereo(s, 7000, 512, [&](Synth& sy, int pos, int n) {
+                    for (int i = 0; i < 7; ++i)
+                    {
+                        if (only >= 0 && i != only) continue;
+                        at(starts[i], pos, n, [&](int o) { sy.noteOn(keys[i], 0.7, o); });
+                        at(stops[i], pos, n, [&](int o) { sy.noteOff(keys[i], 0.3, o); });
+                    }
+                });
+            };
+            const auto together = render(-1);
+            std::vector<double> sum(together.size(), 0.0);
+            for (int i = 0; i < 7; ++i)
+            {
+                const auto alone = render(i);
+                for (size_t k = 0; k < sum.size(); ++k) sum[k] += alone[k];
+            }
+            double peak = 0.0, apart = 0.0;
+            for (size_t k = 0; k < sum.size(); ++k)
+            {
+                peak = std::max(peak, std::abs(together[k]));
+                apart = std::max(apart, std::abs(together[k] - sum[k]));
+            }
+            EXPECT_GT(peak, 1e-3);
+            worst = std::max(worst, apart / std::max(peak, 1e-30));
+        }
+    std::cout << "  seven voices against each alone, every filter model, with and without the second: worst "
+              << worst << " of the peak\n";
+    EXPECT_LT(worst, 1e-12);
+}

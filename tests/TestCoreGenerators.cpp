@@ -3964,6 +3964,184 @@ DSPARK_TEST(Oscillator_linear_triangle_on_the_table_is_read_late_as_it_was_playe
     EXPECT_LT(allowed, 1e-10);
 }
 
+// Under hard sync the sine and the linear triangle are the slave's waveform
+// read dcDelay() samples late plus the delayed corrections of every reset
+// (its jump and its kink) and of every corner of the triangle (see
+// MinBlepTable::addDelayedStepAt() and addDelayedRampAt()). Read late as
+// the slave was played: with the master's pitch and the ratio stepping,
+// gliding and changing on every sample, and with two resets inside the
+// delay, the samples are those rebuilt here from the phases the master went
+// through, the slave's that follow from them and the table alone, the first
+// four from the start of the stream among them. (Read at the slave's phase
+// and increment of the moment, the samples after a change of pitch or of
+// ratio were not the waveform that had been played.) The kernels' places in
+// a group are allowed for as in
+// Oscillator_linear_triangle_on_the_table_is_read_late_as_it_was_played.
+DSPARK_TEST(Oscillator_synced_sine_and_linear_triangle_are_read_late_as_they_were_played)
+{
+    using Osc = Oscillator<double>;
+    using Tab = MinBlepTable<double>;
+    const auto& tab = Tab::instance();
+    const double delay = tab.dcDelay();
+    // The history the oscillator reads late keeps four samples.
+    EXPECT_TRUE(delay > 3.0 && delay < 4.0);
+    // How far through a step the instant lies that the sample four on reads.
+    const double spot = 4.0 - delay;
+    constexpr int kN = 7000;
+    constexpr int kGroup = detail::kBlepGroup<double>;
+    const auto lineOf = [](double p) { return (p < 0.5) ? 4.0 * p - 1.0 : 3.0 - 4.0 * p; };
+    for (const bool line : { false, true })
+    {
+        Osc osc;
+        osc.prepare(48000.0);
+        osc.setWaveform(line ? Osc::Waveform::Triangle : Osc::Waveform::Sine);
+        if (line) osc.setTriangleShape(Osc::TriangleShape::Linear);
+        osc.setFrequency(220.0);
+        osc.setSyncRatio(2.7);
+        osc.reset();
+        std::vector<double> ph(kN + 1), ratio(kN), y(kN);
+        for (int i = 0; i < kN; ++i)
+        {
+            // A step of the master, a step of the ratio, a vibrato, a glide
+            // of the ratio, a pitch that changes on every sample, a slave
+            // near the top of the band and a master with two resets inside
+            // the delay.
+            double f = 220.0, r = 2.7;
+            if (i >= 1000) f = 660.0;
+            if (i >= 1700) r = 1.63;
+            if (i >= 2400) f = 440.0 * (1.0 + 0.05 * std::sin(0.01 * i));
+            if (i >= 3200) r = 3.1 + 1.2 * std::sin(0.003 * i);
+            if (i >= 4200)
+            {
+                f = (i % 2 == 0) ? 2500.0 : 2900.0;
+                r = 2.2;
+            }
+            if (i >= 5000) f = 9000.0;
+            if (i >= 6000)
+            {
+                f = 16500.0 + 300.0 * std::sin(0.02 * i);
+                r = 1.3;
+            }
+            osc.setFrequency(f);
+            osc.setSyncRatio(r);
+            ph[static_cast<size_t>(i)] = osc.getPhase();
+            ratio[static_cast<size_t>(i)] = r;
+            y[static_cast<size_t>(i)] = osc.getNextSample();
+        }
+        ph[static_cast<size_t>(kN)] = osc.getPhase();
+        const auto stepOf = [&](int i) {
+            double d = ph[static_cast<size_t>(i + 1)] - ph[static_cast<size_t>(i)];
+            return (d < 0.0) ? d + 1.0 : d;
+        };
+        std::vector<double> store(static_cast<size_t>(kN + 2 * Tab::kTaps + 4 * Tab::kStoreMargin), 0.0);
+        std::vector<double> slack(store.size(), 0.0);
+        std::vector<double> scratch(static_cast<size_t>(Tab::kTaps + 4 * Tab::kStoreMargin + kGroup));
+        std::array<double, Tab::kTaps> lo {}, hi {};
+        // How far apart a correction's kernel is from one place in a group
+        // to another, on every slot it reaches.
+        const auto spread = [&](int at, const auto& add) {
+            lo.fill(1.0e300);
+            hi.fill(-1.0e300);
+            for (int place = 0; place < kGroup; ++place)
+            {
+                std::fill(scratch.begin(), scratch.end(), 0.0);
+                add(scratch.data(), place);
+                for (int j = 0; j < Tab::kTaps; ++j)
+                {
+                    const double v = scratch[static_cast<size_t>(place + j)];
+                    lo[static_cast<size_t>(j)] = std::min(lo[static_cast<size_t>(j)], v);
+                    hi[static_cast<size_t>(j)] = std::max(hi[static_cast<size_t>(j)], v);
+                }
+            }
+            for (int j = 0; j < Tab::kTaps; ++j)
+                slack[static_cast<size_t>(at + j)] += hi[static_cast<size_t>(j)] - lo[static_cast<size_t>(j)];
+        };
+        const auto ramp = [&](int at, double slopeJump, double frac) {
+            tab.addDelayedRampAt(store.data(), at, slopeJump, frac);
+            spread(at, [&](double* to, int place) { tab.addDelayedRampAt(to, place, slopeJump, frac); });
+        };
+        const auto step = [&](int at, double jump, double frac) {
+            tab.addDelayedStepAt(store.data(), at, jump, frac);
+            spread(at, [&](double* to, int place) { tab.addDelayedStepAt(to, place, jump, frac); });
+        };
+        // The slave's phase at the instant each sample reads, kept by the
+        // step that holds that instant; the first four from the stream's
+        // start, the slave continued backwards from its phase.
+        std::vector<double> late(kN);
+        const double first = std::min(stepOf(0) * ratio[0], 0.5);
+        double slave = 0.0, off = 0.0, allowed = 0.0, beyond = 0.0;
+        for (int i = 0; i < kN; ++i)
+        {
+            const double now = ph[static_cast<size_t>(i)], inc = stepOf(i);
+            const double slaveInc = std::min(inc * ratio[static_cast<size_t>(i)], 0.5);
+            double lateNow;
+            if (i >= 4)
+            {
+                lateNow = late[static_cast<size_t>(i - 4)];
+            }
+            else
+            {
+                lateNow = -first * (delay - static_cast<double>(i));
+                lateNow -= std::floor(lateNow);
+            }
+            const double naive = line ? lineOf(lateNow) : fastSin(lateNow * twoPi<double>);
+            const double d = std::abs(y[static_cast<size_t>(i)] - (naive + store[static_cast<size_t>(i)]));
+            off = std::max(off, d);
+            allowed = std::max(allowed, slack[static_cast<size_t>(i)]);
+            beyond = std::max(beyond, d - slack[static_cast<size_t>(i)]);
+            // The step to the next sample: the master's reset, if it holds
+            // one, at alphaSync of it.
+            const bool wrap = now + inc >= 1.0;
+            const double alphaSync = wrap ? (1.0 - now) / inc : 2.0;
+            const double slaveOld = slave;
+            slave += slaveInc;
+            double at = (spot < alphaSync) ? slaveOld + spot * slaveInc : (spot - alphaSync) * slaveInc;
+            if (at >= 1.0) at -= 1.0;
+            late[static_cast<size_t>(i)] = at;
+            if (line)
+            {
+                // The triangle's corners before the reset.
+                const auto corner = [&](double where, double slopeJump) {
+                    const double alphaEdge = (where - slaveOld) / slaveInc;
+                    if (alphaEdge <= alphaSync && alphaEdge <= 1.0) ramp(i + 1, slopeJump, 1.0 - alphaEdge);
+                };
+                if (slaveOld < 0.5 && slave >= 0.5) corner(0.5, -8.0 * slaveInc);
+                if (slave >= 1.0) corner(1.0, 8.0 * slaveInc);
+            }
+            if (slave >= 1.0) slave -= 1.0;
+            if (wrap)
+            {
+                // The reset: the jump to the waveform's start and the change
+                // of slope there.
+                double atJump = slaveOld + alphaSync * slaveInc;
+                atJump -= std::floor(atJump);
+                double jump, slopeJump;
+                if (line)
+                {
+                    jump = lineOf(0.0) - lineOf(atJump);
+                    slopeJump = (atJump < 0.5) ? 0.0 : 8.0 * slaveInc;
+                }
+                else
+                {
+                    jump = fastSin(0.0 * twoPi<double>) - fastSin(atJump * twoPi<double>);
+                    slopeJump = twoPi<double> * slaveInc * (1.0 - std::cos(twoPi<double> * atJump));
+                }
+                step(i + 1, jump, 1.0 - alphaSync);
+                ramp(i + 1, slopeJump, 1.0 - alphaSync);
+                slave = (ph[static_cast<size_t>(i + 1)] / std::max(inc, 1e-12)) * slaveInc;
+                slave -= std::floor(slave);
+            }
+        }
+        std::cout << "  synced " << (line ? "linear triangle" : "sine") << ", off its rebuilt samples: " << off
+                  << " (the kernels' places in a group " << allowed << "), beyond them " << beyond << "\n";
+        // Rounding of the phases and of the sums alone beyond the places in
+        // a group, and those places far below what a late phase read at the
+        // wrong increment puts on a sample (0.05 and more).
+        EXPECT_LT(beyond, 1e-13);
+        EXPECT_LT(allowed, 1e-7);
+    }
+}
+
 // MinBlepTable::addStepAt() adds its kernel in whole 32-byte groups counted
 // from the store's slot 0, as many for every correction: whatever slot it
 // starts at, the kTaps slots must receive jump * residual(j + frac) and the

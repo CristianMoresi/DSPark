@@ -500,9 +500,10 @@ inline int movingBlepRun(Out* out, int n, const F* f, const MovingBlepSetup& s, 
  * each corner corrected as a band-limited change of slope. Under hard sync
  * (setSyncRatio) the same kernel corrects the slave edges and the reset jumps.
  * A hard-synced Sine also changes slope at every reset (a kink); it is
- * rendered dcDelay() samples late and both its jump and its kink are
- * corrected against that delayed reference (MinBlepTable's delayed step and
- * minimum-phase band-limited ramp), so it is band-limited too.
+ * rendered dcDelay() samples late, at the phases the slave went through,
+ * and both its jump and its kink are corrected against that delayed
+ * reference (MinBlepTable's delayed step and minimum-phase band-limited
+ * ramp), so it is band-limited too.
  *
  * A band-limited step rings (Gibbs), and a minimum-phase one puts all of that
  * ringing after the edge: minBLEP saw and square peaks reach about 1.45x full
@@ -574,6 +575,9 @@ public:
         setFrequency(frequency_);
         clearStep();
         if (!syncOn_) primeMinBlep();
+        // Under hard sync the slave's late history takes the delay and the
+        // increment as they now are.
+        else seedSyncPast();
         markPrimed();
     }
 
@@ -618,6 +622,7 @@ public:
     {
         if (w == waveform_) return;
         if (harmonic_) leaveHarmonic(phaseInc_);
+        const bool wasLate = lateOnSync();
         waveform_ = w;
         stepPending_ = false;
         refreshBlockPath();
@@ -631,6 +636,8 @@ public:
         refreshEdgeUnits();
         // The pending minBLEP tails belong to the previous waveform's edges.
         if (!syncOn_) primeMinBlep();
+        // Under hard sync a waveform read late starts its history here.
+        else if (!wasLate && lateOnSync()) seedSyncPast();
         markPrimed();
     }
 
@@ -674,10 +681,11 @@ public:
      * ramp through the parabolic kernel 3/4 (1 - t^2) (a PolyBLAMP), on the
      * table and under hard sync with the minimum-phase band-limited ramp,
      * the segments read dcDelay() samples late as the synced sine reads its
-     * waveform (see MinBlepTable::addDelayedRampAt()); on the table from the
-     * phases of the samples before, so that a pitch that moves is read late
-     * as it was played (see lineLatePhase()). The linear triangle
-     * keeps no integrator: processBlock() writes its segments as ramps.
+     * waveform (see MinBlepTable::addDelayedRampAt()), from the phases the
+     * oscillator went through, so that a pitch or a sync ratio that moves is
+     * read late as it was played (see lineLatePhase() and nextSyncSample()).
+     * The linear triangle keeps no integrator: processBlock() writes its
+     * segments as ramps.
      * Under PolyBLEP both shapes are their ideal waveform smoothed by a
      * kernel two samples wide and sampled at each sample's own phase: the
      * line by the parabolic kernel, which lowers a harmonic at a quarter of
@@ -708,6 +716,8 @@ public:
         if (!line) seedTriangle();
         // The pending corrections belong to the other shape.
         if (!syncOn_) primeMinBlep();
+        // Under hard sync the segments are read late from here on.
+        else if (line) seedSyncPast();
         markPrimed();
     }
 
@@ -846,8 +856,8 @@ public:
         slavePhase_ = 0.0;
         clearStep();
         clearCorrections();
-        resetAge(0) = resetAge(1) = kNoReset;
-        if (!syncOn_) primeMinBlep();
+        if (syncOn_) seedSyncPast();
+        else primeMinBlep();
         seedTriangle();
         markPrimed();
     }
@@ -6276,19 +6286,20 @@ private:
         const bool line = lineOn();
         const bool squareLike =
             waveform_ == Waveform::Square || (waveform_ == Waveform::Triangle && !line);
-        // The sine and the linear triangle are read dcDelay() samples late
-        // (see delayedSinePhase()), and both their jumps and their kinks are
-        // corrected against that.
+        // The sine and the linear triangle are read dcDelay() samples late,
+        // at the phase the slave had then (see past_), and both their jumps
+        // and their kinks are corrected against that.
         const bool late = waveform_ == Waveform::Sine || line;
 
         // --- emit: raw value plus the pending band-limiting correction ------
         T naive;
-        if (waveform_ == Waveform::Sine) naive = static_cast<T>(fastSin(delayedSinePhase() * twoPi<Phase>));
-        else if (line) naive = static_cast<T>(lineNaive(delayedSinePhase()));
+        if (late)
+        {
+            const Phase ph = past_[lateAt_];
+            naive = static_cast<T>(line ? lineNaive(ph) : fastSin(ph * twoPi<Phase>));
+        }
         else naive = rawSlaveValue(slavePhase_);
         T raw = naive + takeCorrection();
-        resetAge(0) += 1.0;
-        resetAge(1) += 1.0;
 
         T out = raw;
         if (waveform_ == Waveform::Saw)
@@ -6320,6 +6331,20 @@ private:
 
         const bool masterWrap = phase_ >= 1.0;
         const Phase alphaSync = masterWrap ? (1.0 - masterOld) / phaseInc_ : 2.0;
+
+        if (late)
+        {
+            // The slave lateSpot() of the way through this step, which the
+            // sample kLineLateWhole + 1 from this one reads: before the
+            // master's reset from the phase the step started at, from the
+            // reset on from its zero, at this step's increment either way.
+            // A pitch or a ratio that moves is read late as it was played.
+            const Phase spot = lateSpot();
+            Phase at = (spot < alphaSync) ? slaveOld + spot * slaveInc_ : (spot - alphaSync) * slaveInc_;
+            if (at >= 1.0) at -= 1.0;
+            past_[lateAt_] = at;
+            lateAt_ = static_cast<std::uint8_t>((lateAt_ + 1) & kLineLateWhole);
+        }
 
         // Natural slave edge inside this interval (at most one: slaveInc_ is
         // clamped to 0.5). It only happens if the reset does not pre-empt it;
@@ -6384,10 +6409,6 @@ private:
                 table.addDelayedStepAt(corrBase(), corrHead_, jump, age);
                 table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age);
                 corrEnd_ = corrHead_ + kCorrLen;
-                resetAge(1) = resetAge(0);
-                prePhase(1) = prePhase(0);
-                resetAge(0) = age;
-                prePhase(0) = atJump;
             }
             else
             {
@@ -6545,36 +6566,51 @@ private:
         slavePhase_ = phase_ * r;
         slavePhase_ -= std::floor(slavePhase_);
         clearCorrections();
-        resetAge(0) = resetAge(1) = kNoReset;
+        seedSyncPast();
     }
+
+    /** @brief Whether hard sync reads the waveform dcDelay() samples late:
+     *         the sine and the linear triangle (see nextSyncSample()). */
+    [[nodiscard]] bool lateOnSync() const noexcept { return waveform_ == Waveform::Sine || lineOn(); }
 
     /**
-     * @brief Phase of the synced slave dcDelay() samples ago, where the
-     *        synced sine and linear triangle are read.
+     * @brief How far through a step of the slave, from its start, the
+     *        instant lies that the sample kLineLateWhole + 1 from that step's
+     *        reads: that sample reads blepDelay_ samples back.
      *
      * The minimum-phase ramp correction settles only against a waveform that
-     * is that much late, so the synced waveform is read on the segment the
-     * delayed instant falls in: the current one, or one of the two before it
-     * (resets are at least two samples apart: the master increment is at
-     * most 0.5).
+     * is that much late, so the synced sine and linear triangle are read at
+     * the phase the slave had at that instant. Every step works the phase of
+     * its own instant out, with its own increment and on its own side of the
+     * master's reset, and keeps it in past_ for the sample that reads it
+     * (see nextSyncSample()): no late sample takes the increment or the
+     * ratio of a later one. An oscillator that was never prepared has no
+     * delay yet and reads the end of the step.
      */
-    [[nodiscard]] Phase delayedSinePhase() const noexcept
+    [[nodiscard]] Phase lateSpot() const noexcept
     {
-        const Phase d = blepDelay_;
-        Phase ph;
-        if (resetAge(0) >= d)      ph = slavePhase_ - slaveInc_ * d;
-        else if (resetAge(1) >= d) ph = prePhase(0) - slaveInc_ * (d - resetAge(0));
-        else                       ph = prePhase(1) - slaveInc_ * (d - resetAge(1));
-        return ph - std::floor(ph);
+        const Phase spot = static_cast<Phase>(kLineLateWhole + 1) - blepDelay_;
+        return (spot < 1.0) ? spot : 1.0;
     }
 
-    /** @brief Under hard sync, the samples since the slave's @p k-th last
-     *         reset (see past_). */
-    [[nodiscard]] Phase& resetAge(std::size_t k) noexcept { return past_[k]; }
-    [[nodiscard]] Phase resetAge(std::size_t k) const noexcept { return past_[k]; }
-    /** @brief Under hard sync, the slave's phase just before that reset. */
-    [[nodiscard]] Phase& prePhase(std::size_t k) noexcept { return past_[2 + k]; }
-    [[nodiscard]] Phase prePhase(std::size_t k) const noexcept { return past_[2 + k]; }
+    /** @brief The history the synced sine and linear triangle read late (see
+     *         lateSpot()), for a slave that reached its phase at its
+     *         increment with no reset on the way: the start of a stream, or
+     *         of a waveform read late. The sample @c k from now reads the
+     *         slave blepDelay_ - k samples ago. */
+    void seedSyncPast() noexcept
+    {
+        static_assert(kLineLateWhole + 1 == 4, "past_ is a ring of four, lateAt_ its place");
+        lateAt_ = 0;
+        // blepDelay_, as the steps take it (see lateSpot()).
+        const Phase back = static_cast<Phase>(kLineLateWhole + 1) - lateSpot();
+        for (std::size_t k = 0; k < past_.size(); ++k)
+        {
+            Phase ph = slavePhase_ - slaveInc_ * (back - static_cast<Phase>(k));
+            ph -= std::floor(ph);
+            past_[k] = ph;
+        }
+    }
 
     /**
      * @brief Computes the PolyBLEP residual.
@@ -6713,8 +6749,6 @@ private:
         crossTriangleSingle(held, antiAliasing_);
     }
 
-    /** @brief The slave's increment, the synced square's DC and the sync state
-     *         for the current increment and ratio (see setSyncRatio()). */
     /** @brief updatePhaseInc() without sync asked for, while the samples
      *         come from nextSpecialSample(): sync ends, and so does the sum
      *         of harmonics when the increment is no longer the one it held
@@ -6728,7 +6762,7 @@ private:
             refreshBlockPath();
             // The synced triangle steps its integrator one sample at a time.
             tri_.align(phaseInc_);
-            // The history the linear triangle reads late held the resets.
+            // The history the linear triangle reads late held the slave's.
             if (lineOn()) seedLinePast(phaseInc_);
         }
         else if (harmonic_ && phaseInc_ != held)
@@ -6737,6 +6771,8 @@ private:
         }
     }
 
+    /** @brief The slave's increment, the synced square's DC and the sync state
+     *         for the current increment and ratio (see setSyncRatio()). */
     DSPARK_NOINLINE void updateSync() noexcept
     {
         const bool wasOn = syncOn_;
@@ -7014,6 +7050,7 @@ private:
     int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
     bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
     bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).
+    std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
     bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().
@@ -7078,14 +7115,13 @@ private:
     Phase    slavePhase_ = 0.0;
     Phase    slaveInc_   = 0.0;
     Phase    syncSquareDc_ = 0.0;      ///< Analytic duty-cycle DC of the synced square.
-    static constexpr Phase kNoReset = 1e9;
     /// What a waveform read dcDelay() samples late keeps of its past.
-    /// Under hard sync, for the synced sine and linear triangle: the samples
-    /// since the slave's last two resets (resetAge()) and its phase just
-    /// before each (prePhase()). The free-running linear triangle on the
-    /// table: its phase at the last four samples, the newest first (see
-    /// lineLatePhase()).
-    std::array<Phase, 4> past_{ kNoReset, kNoReset, 0.0, 0.0 };
+    /// Under hard sync, for the synced sine and linear triangle: the phase
+    /// the slave had at the instant each of the next four samples reads, a
+    /// ring whose slot lateAt_ the next sample takes (see lateSpot()). The
+    /// free-running linear triangle on the table: its phase at the last
+    /// four samples, the newest first (see lineLatePhase()).
+    std::array<Phase, 4> past_{};
     /// Slots kept free beyond the store's last one: a correction is added
     /// in whole groups of 32 bytes counted from slot 0.
     static constexpr int kCorrMargin = MinBlepTable<T>::kStoreMargin;

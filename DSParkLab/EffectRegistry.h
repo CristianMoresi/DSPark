@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <complex>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -38,6 +39,13 @@ inline void readDisplayCurve(ValueAt valueAt, const float* f, float* out, int n)
 /// that comes in: a held chord, an arpeggio or a single note, each note
 /// started and ended at its own sample of the block.
 ///
+/// Level. The synthesizer adds its voices and limits nothing, and what this
+/// slot renders goes to the converter: the slot keeps the level it reached
+/// for the status line (peakHeld) and, with Output Limiter on, passes the sum
+/// through a limiter with its ceiling at kCeilingDb. The presets are set so
+/// that the limiter has nothing to do; it is there for what the controls can
+/// reach from them.
+///
 /// Threading. The interface thread writes the settings, each a word of its
 /// own published with relaxed order (no setting is ordered against another);
 /// the audio thread reads each once per block and owns the rest of the state.
@@ -53,7 +61,10 @@ struct SynthesizerPlayer
 
     /// The controls of the "Play" tab, in the order the slot declares them.
     enum PlayControl : int { kPattern, kRootNote, kChord, kTempo, kNoteLength, kVelocity, kInputMix,
-                             kTuning, kRootBend, kRootPressure, kRootTimbre };
+                             kTuning, kRootBend, kRootPressure, kRootTimbre, kOutputLimiter };
+
+    /// The ceiling of the output limiter, dBFS.
+    static constexpr float kCeilingDb = -1.0f;
 
     /// The expression channel of the chord's root, the one the Root controls
     /// reach; every other note plays on kOtherChannel.
@@ -72,7 +83,20 @@ struct SynthesizerPlayer
     std::atomic<float> rootBend { 0.0f };      // per-note bend of the root, -1..1
     std::atomic<float> rootPressure { 0.0f };  // per-note pressure of the root, 0..1
     std::atomic<float> rootTimbre { 0.0f };    // per-note timbre of the root, 0..1
+    std::atomic<bool>  limiterOn { true };     // the output limiter
     std::atomic<bool>  resetWanted { false };  // adopted by the audio thread
+
+    // --- Readouts: audio thread to interface thread ------------------------------
+
+    /// The highest sample of the last two seconds, before the limiter (linear).
+    std::atomic<float> peakHeld { 0.0f };
+
+    /// The gain the limiter applies now, in dB (0: none; negative: it is
+    /// holding the level under the ceiling). Any thread.
+    [[nodiscard]] float limiterGainDb() const noexcept
+    {
+        return limiterOn.load(std::memory_order_relaxed) ? static_cast<float>(limiter_.getGainReductionDb()) : 0.0f;
+    }
 
     /// Setup: sizes the channels the synthesizer renders into and puts the
     /// player at the start of its pattern. No audio device is running.
@@ -82,6 +106,11 @@ struct SynthesizerPlayer
         sampleRate_ = spec.sampleRate > 0.0 ? spec.sampleRate : 48000.0;
         mixNow_ = inputMix.load(std::memory_order_relaxed);
         resetWanted.store(false, std::memory_order_relaxed);
+        limiter_.prepare(spec);
+        limiter_.setCeiling(kCeilingDb);
+        holdPeak_ = 0.0f;
+        holdLeft_ = 0;
+        peakHeld.store(0.0f, std::memory_order_relaxed);
         restart();
     }
 
@@ -99,6 +128,7 @@ struct SynthesizerPlayer
         if (resetWanted.exchange(false, std::memory_order_relaxed))
         {
             synth.reset();
+            limiter_.reset();
             restart();
         }
 
@@ -168,6 +198,24 @@ struct SynthesizerPlayer
             done += len;
         }
         mixNow_ = mixTarget;
+
+        // The level reached, before the limiter: the highest sample of the
+        // last two seconds, for the status line.
+        float peak = 0.0f;
+        for (int ch = 0; ch < std::min(numCh, 2); ++ch)
+        {
+            const float* x = io.getChannel(ch);
+            for (int i = 0; i < total; ++i) peak = std::max(peak, std::abs(x[i]));
+        }
+        holdLeft_ -= total;
+        if (peak >= holdPeak_ || holdLeft_ <= 0)
+        {
+            holdPeak_ = peak;
+            holdLeft_ = static_cast<int>(2.0 * sampleRate_);
+        }
+        peakHeld.store(holdPeak_, std::memory_order_relaxed);
+
+        if (limiterOn.load(std::memory_order_relaxed)) limiter_.processBlock(io);
     }
 
 private:
@@ -280,6 +328,9 @@ private:
     // --- Audio thread ---------------------------------------------------------------
 
     dspark::AudioBuffer<float> scratch_;   // the two channels the synthesizer renders into
+    dspark::Limiter<float> limiter_;       // the output limiter (its readout is read by any thread)
+    float holdPeak_ = 0.0f;                // the peak peakHeld publishes
+    int   holdLeft_ = 0;                   // samples until that peak is let go
     double sampleRate_ = 48000.0;
     double stepLeft_ = 0.0;                // samples until the next step starts
     double gateLeft_ = 0.0;                // samples until the notes sounding end
@@ -371,6 +422,7 @@ inline EffectSlot makeSynthesizer()
     s.addSlider("Root Bend", -1, 1, 0, "");                                     // the root alone, by Note Bend Range
     s.addSlider("Root Pressure", 0, 1, 0, "");                                  // the root alone: the Pressure source
     s.addSlider("Root Timbre", 0, 1, 0, "");                                    // the root alone: the Timbre source
+    s.addToggle("Output Limiter", true);                                        // holds the sum under Player::kCeilingDb
     const int first = static_cast<int>(s.params.size());                        // the control of the table's first parameter
     for (int i = 0; i < first; ++i) s.params[static_cast<size_t>(i)].group = "Play";
 
@@ -406,6 +458,15 @@ inline EffectSlot makeSynthesizer()
             s.addSlider(name.c_str(), info.minValue, info.maxValue, info.defValue, unit, logarithmic);
         }
         s.params.back().group = synthesizerTab(info.id);
+    }
+
+    // The slot plays chords by itself, and the synthesizer's own Volume
+    // leaves room for one voice: here it starts at the level the default
+    // chord needs (see addSynthesizerPresets()).
+    if (const int volume = s.indexOf("Volume"); volume >= 0)
+    {
+        s.params[static_cast<size_t>(volume)].defaultVal = kSynthesizerSlotVolumeDb;
+        s.values[static_cast<size_t>(volume)] = kSynthesizerSlotVolumeDb;
     }
 
     // Tabs: Play, then the synthesizer's in this order. One with no control
@@ -489,6 +550,9 @@ inline EffectSlot makeSynthesizer()
             case Player::kRootTimbre:
                 player->rootTimbre.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed);
                 return;
+            case Player::kOutputLimiter:
+                player->limiterOn.store(value > 0.5f, std::memory_order_relaxed);
+                return;
             default:
                 break;
         }
@@ -496,8 +560,25 @@ inline EffectSlot makeSynthesizer()
         const int param = index - first;
         if (param >= 0 && param < Synth::kNumParams) synth->setParameter(static_cast<Synth::Param>(param), value);
     };
-    // Over the scope: the voices sounding after the last block.
-    s.statusFn = [synth]() { return "Voices " + std::to_string(synth->getActiveVoiceCount()); };
+    // Over the scope: the voices sounding after the last block, the level the
+    // synthesizer reached before the limiter and what the limiter does to it.
+    s.statusFn = [synth, player]() {
+        const float peak = player->peakHeld.load(std::memory_order_relaxed);
+        const float peakDb = 20.0f * std::log10(std::max(peak, 1.0e-6f));
+        const float limiterDb = player->limiterGainDb();
+        char text[128];
+        if (peak <= 1.0e-6f)
+            std::snprintf(text, sizeof text, "Voices %d", synth->getActiveVoiceCount());
+        else if (limiterDb < -0.05f)
+            std::snprintf(text, sizeof text, "Voices %d   Peak %+.1f dBFS   Limiter %.1f dB: turn Volume down",
+                          synth->getActiveVoiceCount(), peakDb, limiterDb);
+        else if (peakDb > Player::kCeilingDb && !player->limiterOn.load(std::memory_order_relaxed))
+            std::snprintf(text, sizeof text, "Voices %d   Peak %+.1f dBFS, over the ceiling: turn Volume down",
+                          synth->getActiveVoiceCount(), peakDb);
+        else
+            std::snprintf(text, sizeof text, "Voices %d   Peak %+.1f dBFS", synth->getActiveVoiceCount(), peakDb);
+        return std::string(text);
+    };
     return s;
 }
 

@@ -56,6 +56,22 @@ All notable user-facing changes to DSPark are documented here.
   table, a recording of its own for the sample source and the grains,
   tunings, the root note's own bend, pressure and timbre, and a preset for
   each part named above. `build.bat` compiles with `/bigobj`.
+  - 62 presets: the sounds a synthesizer is judged by (basses, leads, pads,
+    keys, drums, effects), ten settings that push it to its limits (every
+    voice with eight copies in unison, the top and the bottom of the keyboard,
+    full FM depth, resonance and drive at the top, modulation at 100 Hz, voice
+    stealing, glide, every part at once, 4x oversampling), and one for each
+    part. Each note says what to listen for.
+  - Level: the synthesizer adds its voices and limits nothing, so every preset
+    carries a Volume measured from what the slot renders (highest sample at
+    -6 dBFS, or lower where the loudest second would pass -16 dBFS RMS), the
+    slot's own Volume starts at the level its default chord needs, an Output
+    Limiter (on by default, ceiling -1 dBFS) holds what the controls can
+    reach from there, and the status line shows the peak before the limiter
+    and the gain the limiter applies.
+  - `DSParkLab/CheckSynthesizerPresets.cpp` renders every preset and fails
+    when one names a control the slot does not have or leaves that level; a
+    build check compiles the laboratory and runs it on every push.
 - `Oscillator::setTriangleShape()` and the synthesizer's `osc.triangleShape`
   (Triangle Shape: Analog, Linear): the triangle as straight segments from
   -1 to 1 and back, beside the analog-style curve that stays the default.

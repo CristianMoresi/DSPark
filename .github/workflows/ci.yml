@@ -869,6 +869,39 @@ jobs:
           g++ -std=c++20 -O1 -mavx2 -c -I . conformance/dspark_conformance.cpp -o /dev/null
 
   # ---------------------------------------------------------------------------
+  # The laboratory stays buildable, and the presets of its synthesizer slot
+  # stay at the level they are set to: the synthesizer limits nothing, so a
+  # preset out of place would reach the converter over full scale.
+  # ---------------------------------------------------------------------------
+  laboratory:
+    name: Laboratory (build + synthesizer preset levels)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build the laboratory
+        shell: bash
+        run: >
+          cl -nologo -std:c++20 -O2 -W4 -EHsc -MP -bigobj -DUNICODE -DNOMINMAX
+          -I . -I DSParkLab/vendor -I DSParkLab/vendor/imgui
+          DSParkLab/main.cpp
+          DSParkLab/vendor/imgui/imgui.cpp
+          DSParkLab/vendor/imgui/imgui_draw.cpp
+          DSParkLab/vendor/imgui/imgui_tables.cpp
+          DSParkLab/vendor/imgui/imgui_widgets.cpp
+          DSParkLab/vendor/imgui/imgui_impl_win32.cpp
+          DSParkLab/vendor/imgui/imgui_impl_dx11.cpp
+          -Fe:lab.exe
+          -link d3d11.lib d3dcompiler.lib user32.lib gdi32.lib ole32.lib comdlg32.lib
+      - name: Check the synthesizer presets
+        shell: bash
+        run: |
+          cl -nologo -std:c++20 -O2 -W4 -EHsc -bigobj -DUNICODE -DNOMINMAX -I . DSParkLab/CheckSynthesizerPresets.cpp -Fe:check_presets.exe
+          ./check_presets.exe table
+
+  # ---------------------------------------------------------------------------
   # EBU R128 conformance against the official EBU loudness test set
   # (downloaded from tech.ebu.ch with caching; never redistributed in-repo).
   # Best effort: GitHub runners are usually refused, so this job normally

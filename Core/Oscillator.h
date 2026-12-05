@@ -105,6 +105,9 @@
 // Clang inline all three by themselves until the code grows past their
 // limits, and then leave a call in every sample: there getNextSample() and
 // the minBLEP path are forced into their callers (DSPARK_OSC_GNU_INLINE).
+// setFrequency() is forced into its caller on every compiler for the same
+// reason: a pitch that moves every sample runs it every sample, and a few
+// statements more in it left a call there (GCC at -O2, MSVC).
 #if defined(_MSC_VER) && !defined(__clang__)
   #define DSPARK_OSC_OUTLINE DSPARK_NOINLINE
   #define DSPARK_OSC_MSVC_INLINE __forceinline
@@ -577,9 +580,12 @@ public:
      * took, whatever increment it has itself: a change of the frequency
      * between the two leaves the edge in one place.
      *
+     * Always inlined into the caller, like getNextSample(): a pitch moved
+     * every sample runs both in the caller's loop.
+     *
      * @param freq Frequency in Hz. Will be clamped between 0 and Nyquist.
      */
-    void setFrequency(T freq) noexcept
+    DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE void setFrequency(T freq) noexcept
     {
         // Reject NaN before clamp: std::clamp(NaN, ...) returns NaN (all
         // comparisons false), which would poison phaseInc_ and the phase
@@ -6382,7 +6388,7 @@ private:
 
 
     /** @brief Centralized method to update phase increment and normalization. */
-    void updatePhaseInc() noexcept
+    DSPARK_OSC_INLINE void updatePhaseInc() noexcept
     {
         // Defensive Nyquist clamp. setFrequency() already clamps, but prepare()
         // can lower the sample rate afterwards (it re-clamps too), and the
@@ -6415,7 +6421,9 @@ private:
         // under PolyBLEP alone, which keeps it out of line (see
         // moveTriCurve()): a change of pitch on the correction table or of
         // the linear triangle runs the statements it ran before the decay
-        // existed, and setFrequency() stays as small for them.
+        // existed. This function is inside setFrequency(), and that inside
+        // its caller: what a change of pitch always runs stays in line and
+        // short, the rest behind calls.
         if (waveform_ == Waveform::Triangle)
         {
             if (antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_)
@@ -6424,19 +6432,11 @@ private:
             }
             else
             {
-                moveTriNorm();
+                // Under hard sync the integrator runs at the slave rate.
+                updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, false);
                 crossTriangleSingle(held, antiAliasing_);
             }
         }
-    }
-
-    /** @brief updatePhaseInc() for the Triangle without the curve's decay
-     *         (the correction table, the linear triangle): the
-     *         normalization at the integrator's increment. */
-    void moveTriNorm() noexcept
-    {
-        // Under hard sync the integrator runs at the slave rate.
-        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, false);
     }
 
     /** @brief updatePhaseInc() for the analog curve under PolyBLEP, out of

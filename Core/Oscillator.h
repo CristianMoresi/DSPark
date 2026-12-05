@@ -6418,35 +6418,18 @@ private:
         // from the same pure function of the increment. (The linear triangle
         // reads neither, but keeps them current at no cost to the analog
         // curve's test here.) The curve's decay is read by the analog curve
-        // under PolyBLEP alone, which keeps it out of line (see
-        // moveTriCurve()): a change of pitch on the correction table or of
-        // the linear triangle runs the statements it ran before the decay
-        // existed. This function is inside setFrequency(), and that inside
-        // its caller: what a change of pitch always runs stays in line and
-        // short, the rest behind calls.
+        // under PolyBLEP alone and worked out there alone: on the correction
+        // table and for the linear triangle a change of pitch keeps the
+        // normalization. This function is inside setFrequency(), and that
+        // inside its caller: what a change of pitch runs stays in line, the
+        // rare parts behind calls.
         if (waveform_ == Waveform::Triangle)
         {
-            if (antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_)
-            {
-                moveTriCurve(held);
-            }
-            else
-            {
-                // Under hard sync the integrator runs at the slave rate.
-                updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, false);
-                crossTriangleSingle(held, antiAliasing_);
-            }
+            // Under hard sync the integrator runs at the slave rate.
+            updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,
+                            antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);
+            crossTriangleSingle(held, antiAliasing_);
         }
-    }
-
-    /** @brief updatePhaseInc() for the analog curve under PolyBLEP, out of
-     *         line: the normalization with the curve's decay, and the state
-     *         ready for two chains when the increment, @p held before, has
-     *         just left single(). */
-    DSPARK_NOINLINE void moveTriCurve(Phase held) noexcept
-    {
-        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, true);
-        crossTriangleSingle(held, antiAliasing_);
     }
 
     /** @brief The slave's increment, the synced square's DC and the sync state

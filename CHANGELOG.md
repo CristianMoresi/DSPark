@@ -386,6 +386,12 @@ All notable user-facing changes to DSPark are documented here.
   sub 36.3 -> 26.0 and 42.2 -> 27.6; the default patch 41.8 -> 39.7 and
   45.0 -> 42.6; one saw with analog drift, whose pitch moves every sample and
   stays on the per-sample path, 24.7 -> 24.3 and 28.2 -> 28.0.
+- `Oscillator::setFrequency()` is always inlined into its caller, as
+  `getNextSample()` is: a pitch moved every sample no longer pays a call. A
+  loop of `setFrequency()` and `getNextSample()` takes 0.85 to 0.91 of what
+  it did for the saw, the square and the sine on Apple M1 (Clang), 0.94 to
+  0.98 on Neoverse N2 (GCC) and 0.97 to 1.03 on x64 (GCC and MSVC), with the
+  same samples bit for bit.
 
 ### Fixed
 
@@ -413,9 +419,15 @@ All notable user-facing changes to DSPark are documented here.
   residuals took a dozen, so the cost follows the pitch: a block at a held
   pitch takes 1.01 to 1.05 times what it did at 110 Hz, 1.04 to 1.16 at
   440 Hz, 1.2 to 1.7 at 3.5 kHz and 1.4 to 3.1 at 14 kHz (x64 with AVX2,
-  Neoverse N2, MSVC x64 and Apple M1; 1.5 -> 4.0 ns a sample at 14 kHz on
-  x64). The triangle on the correction table (MinBLEP, the default) is
-  untouched: the curve's decay is worked out under PolyBLEP alone.
+  Neoverse N2, MSVC x64 and Apple M1; 1.7 -> 5.0 ns a sample at 14 kHz in
+  blocks of 512 on x64). With MSVC the sine through `getNextSample()` alone
+  measured 5 % slower than before (5.3 -> 5.6 ns a sample): the loop
+  measured keeps its output pointer in memory once the triangle's code is
+  inside it. The triangle on the correction table (MinBLEP, the default)
+  keeps its formula and its cost, the curve's decay being worked out under
+  PolyBLEP alone; its seed takes the integrator's exact peak, where it took
+  a first-order estimate in single precision, so its samples after a reset
+  or a re-phase differ from before at rounding level.
 - `Oscillator`, PolyBLEP saw, pulse and triangle under a pitch that moves
   (`setFrequency()` between samples, `processBlock()` with frequencies): the
   sample just past an edge took its residual from its own increment, while

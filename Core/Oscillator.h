@@ -6560,7 +6560,8 @@ private:
         {
             // Falling edge, wrap, and (narrow pulse) the next falling edge,
             // in time order; the symmetric square crosses at most one.
-            const Phase edge = (Kind == kSyncSquare) ? static_cast<Phase>(pulseWidth_) : 0.5;
+            Phase edge = 0.5;
+            if constexpr (Kind == kSyncSquare) edge = static_cast<Phase>(pulseWidth_);
             if (slaveOld < edge && s.slave >= edge)
                 s.end = syncEdge<-1>(s.head, s.end, edge, slaveOld, s.slaveInc, alphaSync);
             if (s.slave >= 1.0)

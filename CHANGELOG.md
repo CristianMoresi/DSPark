@@ -402,12 +402,20 @@ All notable user-facing changes to DSPark are documented here.
   above -160 dB, and rises nowhere:
   10560 Hz at 44.1 kHz -27.5 -> -66.0 dB, 3520 Hz at 48 kHz -45.5 ->
   -62.6 dB, 13.7 kHz at 48 kHz -34 -> -78 dB, 110 Hz at 48 kHz -102 ->
-  -112 dB. The kernel lowers harmonics near a quarter of the rate by up to
-  2.2 dB, 0.4 dB more than before below about 4 kHz and less above; the
-  curve now lies at each sample's own phase, where it ran half a sample
-  ahead, in step with the square and the saw. A re-phase still continues
-  the free-running waveform (the seed is the curve through the kernel), and
-  every block form gives the per-sample samples bit for bit.
+  -112 dB. The kernel lowers what lies near the top of the band: against
+  the curve before, the fundamental is level up to 1 kHz and 0.1 dB lower
+  at 3.6 kHz, 0.4 dB at 6.5 kHz, 0.8 dB at 8.8 kHz, 1.3 dB at 11.8 kHz and
+  2.0 dB at 15.9 kHz (44.1 kHz). The curve now lies at each sample's own
+  phase, where it ran half a sample ahead, in step with the square and the
+  saw. A re-phase still continues the free-running waveform (the seed is
+  the curve through the kernel), and every block form gives the per-sample
+  samples bit for bit. Each edge now takes some fifty operations where the
+  residuals took a dozen, so the cost follows the pitch: a block at a held
+  pitch takes 1.01 to 1.05 times what it did at 110 Hz, 1.04 to 1.16 at
+  440 Hz, 1.2 to 1.7 at 3.5 kHz and 1.4 to 3.1 at 14 kHz (x64 with AVX2,
+  Neoverse N2, MSVC x64 and Apple M1; 1.5 -> 4.0 ns a sample at 14 kHz on
+  x64). The triangle on the correction table (MinBLEP, the default) is
+  untouched: the curve's decay is worked out under PolyBLEP alone.
 - `Oscillator`, PolyBLEP saw, pulse and triangle under a pitch that moves
   (`setFrequency()` between samples, `processBlock()` with frequencies): the
   sample just past an edge took its residual from its own increment, while

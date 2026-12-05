@@ -174,19 +174,29 @@
 // How renderPoly() is laid out, by the build (each measured against the
 // others): processBlock()'s own loop over a PolyBLEP block in a function of
 // its own, reached by a tail call, except on MSVC, where it ran faster in
-// line; the triangle's block in a function of its own too in x86 builds
-// without the AVX2 kernels. Each keeps the triangle's loop with the
-// registers it had.
+// line; the triangle's block in a function of its own too wherever the
+// saw's and the pulse's per-sample loops are in line there (every such build
+// but x86 with the AVX2 kernels, see DSPARK_OSC_UNITS_APART). The triangle's
+// loop keeps its registers, and the other waveforms' loops theirs (they ran
+// slower with the triangle's curve in the same function).
 #if defined(_MSC_VER) && !defined(__clang__)
   #define DSPARK_OSC_QUIET_APART 0
 #else
   #define DSPARK_OSC_QUIET_APART 1
 #endif
-#if DSPARK_OSC_QUIET_APART && (defined(__x86_64__) || defined(__i386__)) && !defined(__AVX2__) \
-    && !defined(DSPARK_SIMD_DISPATCH_AVX2)
+#if DSPARK_OSC_QUIET_APART \
+    && !((defined(__x86_64__) || defined(__i386__)) && (defined(__AVX2__) || defined(DSPARK_SIMD_DISPATCH_AVX2)))
   #define DSPARK_OSC_TRIANGLE_APART 1
 #else
   #define DSPARK_OSC_TRIANGLE_APART 0
+#endif
+// processBlock()'s samples next to a discontinuity are a function on MSVC
+// (Oscillator::nextPlainEdge()), and there the triangle's is one of its own
+// behind it: in line, its frame was every waveform's.
+#if defined(_MSC_VER) && !defined(__clang__)
+  #define DSPARK_OSC_EDGE_APART 1
+#else
+  #define DSPARK_OSC_EDGE_APART 0
 #endif
 // Where the PolyBLEP block by the per-sample formula on the phase in units
 // goes (see polyLoopUnits()): in line in renderPolyOf(), except on MSVC,
@@ -876,25 +886,28 @@ private:
         Phase next = ph + inc;
         if (next >= 1.0) [[unlikely]] next -= 1.0;
         phase_ = next;
-        return plainValue<W>(ph, inc, pulseWidth_, pulseDc_, triNorm_, triEll_, triBlend_, tri_);
+        // The triangle's formula takes its integrator, its decay and its
+        // kernel besides (see triangleValue()): the other waveforms' stays
+        // clear of them, in what it is handed too.
+        if constexpr (W == Waveform::Triangle)
+            return triangleValue(ph, inc, inc, triEll_, triBlend_, triNorm_, tri_);
+        else
+            return plainValue<W>(ph, inc, pulseWidth_, pulseDc_);
     }
 
     /**
-     * @brief plainSample()'s waveform W at the phase @p ph and the increment
-     *        @p inc: the pulse of @p width less its @p dc, the triangle
-     *        through its integrator @p tri, normalized by @p norm, with the
-     *        decay @p ell and the kernel's weight @p blend (see
-     *        triangleValue()).
+     * @brief plainSample()'s sine, saw or pulse (W) at the phase @p ph and
+     *        the increment @p inc: the pulse of @p width less its @p dc. The
+     *        triangle's is triangleValue().
      *
      * One formula for getNextSample() and for processBlock() (see
      * renderPolyRun()), so that the two agree bit for bit.
      */
-    template <Waveform W, class Tri>
+    template <Waveform W>
     [[nodiscard]] static DSPARK_OSC_INLINE T plainValue(Phase ph, Phase inc, [[maybe_unused]] T width,
-                                                        [[maybe_unused]] T dc, [[maybe_unused]] T norm,
-                                                        [[maybe_unused]] Phase ell, [[maybe_unused]] Phase blend,
-                                                        [[maybe_unused]] Tri& tri) noexcept
+                                                        [[maybe_unused]] T dc) noexcept
     {
+        static_assert(W != Waveform::Triangle, "the triangle's sample is triangleValue()");
         if constexpr (W == Waveform::Sine)
         {
             // fastSin: minimax error ~2e-7 in float / 4e-9 in double
@@ -906,7 +919,7 @@ private:
         {
             return static_cast<T>(2.0 * ph - 1.0 - polyBlep(ph, inc));
         }
-        else if constexpr (W == Waveform::Square)
+        else
         {
             Phase raw = (ph < width) ? 1.0 : -1.0;
             raw += polyBlep(ph, inc);
@@ -918,10 +931,6 @@ private:
 
             raw -= polyBlep(halfPhase, inc);
             return static_cast<T>(raw - static_cast<Phase>(dc));
-        }
-        else
-        {
-            return triangleValue(ph, inc, inc, ell, blend, norm, tri);
         }
     }
 
@@ -938,6 +947,10 @@ private:
         Phase k1 = 0.0;       ///< 2 (lam (1 - ell (1 - inc) lam m) - ell).
         Phase per = 0.0;      ///< 1 / inc: the samples a cycle, which place an edge in its interval.
     };
+
+    /// What stands for the kernel where a block's waveform is not the
+    /// triangle (see polyStretches()).
+    struct NoKernel {};
 
     /** @brief The kernel of triangleCorners() at the increment @p inc, the
      *         decay @p ell and the weight @p blend of the triangular kernel.
@@ -1177,21 +1190,6 @@ private:
         const Phase m1 = (1.0 / 280.0) - blend * (1.0 / 1260.0);
         const Phase m2 = (1.0 / 15120.0) - blend * (1.0 / 60480.0);
         return m0 + lam2 * (m1 + lam2 * m2);
-    }
-
-    /** @brief One sample of plainValue() from the phase @p ph, which moves
-     *         on by @p inc: getNextSample()'s steps with the state in the
-     *         caller's registers (always in line: as a lambda Clang called it
-     *         at every sample). */
-    template <Waveform W, class Tri>
-    [[nodiscard]] static DSPARK_OSC_INLINE T plainNext(Phase& ph, Phase inc, T width, T dc, T norm, Phase ell,
-                                                       Phase blend, Tri& tri) noexcept
-    {
-        const Phase now = ph;
-        Phase next = ph + inc;
-        if (next >= 1.0) [[unlikely]] next -= 1.0;
-        ph = next;
-        return plainValue<W>(now, inc, width, dc, norm, ell, blend, tri);
     }
 
     /// The ways renderPoly() writes a PolyBLEP block (see polyWay()): by
@@ -1472,8 +1470,9 @@ private:
         // and the quotient the sample after an edge takes from the one before
         // (see triangleCorners()). The drives and corrections of the two
         // samples a stretch ends before are worked out ahead of the stretch:
-        // those of sample aheadAt and of the next, up to aheadEnd.
-        [[maybe_unused]] TriangleKernel kn;
+        // those of sample aheadAt and of the next, up to aheadEnd. (The
+        // kernel is an empty object in the other waveforms' block.)
+        [[maybe_unused]] std::conditional_t<W == Waveform::Triangle, TriangleKernel, NoKernel> kn;
         [[maybe_unused]] bool known = false;
         [[maybe_unused]] Phase carry = -1.0;
         [[maybe_unused]] Phase aheadRaw = 0.0, aheadShape = 0.0;
@@ -1549,7 +1548,7 @@ private:
             const Phase ph = phaseOf((u + static_cast<std::uint64_t>(k) * du) & kMask);
             if constexpr (W == Waveform::Saw)
             {
-                out[k] = plainValue<W>(ph, inc, width, dc, norm, ell, blend, tri);
+                out[k] = plainValue<W>(ph, inc, width, dc);
             }
             else if constexpr (W == Waveform::Triangle)
             {
@@ -1603,28 +1602,10 @@ private:
     }
 
     /**
-     * @brief renderPolyRun() through getNextSample()'s formula one sample at
-     *        a time, two a turn, with the state in registers: @p n samples
-     *        from the phase @p ph on.
-     */
-    template <Waveform W, class Tri>
-    DSPARK_OSC_INLINE void polyLoop(T* out, int n, Phase& ph, Phase inc, Tri& tri) noexcept
-    {
-        const T width = pulseWidth_, dc = pulseDc_, norm = triNorm_;
-        const Phase ell = triEll_, blend = triBlend_;
-        int i = 0;
-        for (; i + 1 < n; i += 2)
-        {
-            out[i] = plainNext<W>(ph, inc, width, dc, norm, ell, blend, tri);
-            out[i + 1] = plainNext<W>(ph, inc, width, dc, norm, ell, blend, tri);
-        }
-        if (i < n) out[i] = plainNext<W>(ph, inc, width, dc, norm, ell, blend, tri);
-    }
-
-    /**
-     * @brief polyLoop() on the phase in units of the grid: @p n samples from
-     *        the units @p at on (left at the phase after them), by @p du a
-     *        sample, the increment @p inc.
+     * @brief A PolyBLEP block through getNextSample()'s formula one sample
+     *        at a time, the state in registers and the phase in units of the
+     *        grid: @p n samples from the units @p at on (left at the phase
+     *        after them), by @p du a sample, the increment @p inc.
      *
      * Every sample is what plainValue() returns for it, bit for bit. Where
      * its phase lies more than an increment from every edge, all its
@@ -2071,10 +2052,23 @@ private:
             case Waveform::Sine:     return plainSample<Waveform::Sine>();
             case Waveform::Saw:      return plainSample<Waveform::Saw>();
             case Waveform::Square:   return plainSample<Waveform::Square>();
+#if DSPARK_OSC_EDGE_APART
+            case Waveform::Triangle: return triangleEdge();
+#else
             case Waveform::Triangle: return plainSample<Waveform::Triangle>();
+#endif
         }
         return T(0);
     }
+
+#if DSPARK_OSC_EDGE_APART
+    /** @brief nextPlainEdge() for the triangle, in a function of its own
+     *         (see DSPARK_OSC_EDGE_APART). */
+    [[nodiscard]] DSPARK_NOINLINE T triangleEdge() noexcept
+    {
+        return plainSample<Waveform::Triangle>();
+    }
+#endif
 
     /**
      * @brief How many of the next samples (at most @p cap) advance without
@@ -2839,7 +2833,7 @@ private:
         TriangleRun tri(tri_);
         Phase ph = phase_, inc = phaseInc_, ell = triEll_, blend = triBlend_;
         T freq = frequency_, norm = triNorm_;
-        const T top = nyquist_, width = pulseWidth_, dc = pulseDc_;
+        const T top = nyquist_;
         const double perSample = invSampleRate_;
         for (size_t i = 0; i < n; ++i)
         {
@@ -2862,7 +2856,7 @@ private:
             }
             Phase next = ph + inc;
             if (next >= 1.0) [[unlikely]] next -= 1.0;
-            out[i] = stepValue<Waveform::Triangle>(ph, inc, in, width, dc, norm, ell, blend, tri);
+            out[i] = triangleValue(ph, inc, in, ell, blend, norm, tri);
             ph = next;
         }
         phase_ = ph;
@@ -5379,38 +5373,35 @@ private:
         phase_ = next;
         switch (waveform_)
         {
-            case Waveform::Saw:
-                return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, triEll_, triBlend_, tri_);
-            case Waveform::Square:
-                return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, triEll_, triBlend_, tri_);
+            case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_);
+            case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
             case Waveform::Triangle:
                 if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
-                return stepValue<Waveform::Triangle>(ph, inc, in, pulseWidth_, pulseDc_, triNorm_, triEll_, triBlend_, tri_);
+                // Placed by the step into it, with the decay and the kernel
+                // of its own increment (see triangleValue()).
+                return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
             case Waveform::Sine:   break;
         }
-        return plainValue<Waveform::Sine>(ph, inc, pulseWidth_, pulseDc_, triNorm_, triEll_, triBlend_, tri_);
+        return plainValue<Waveform::Sine>(ph, inc, pulseWidth_, pulseDc_);
     }
 
     /**
-     * @brief plainValue() of the saw, the pulse or the triangle at the phase
-     *        @p ph and the increment @p inc, the residual of a sample past an
-     *        edge from @p in, the increment of the step into it (see
-     *        polyBlepStep()): the per-sample formula of a pitch that moves.
-     *        The triangle's sample after an edge is placed by @p in, its decay
-     *        over the sample (@p ell) and its kernel (@p blend) are those of
-     *        its own increment (see triangleValue()).
+     * @brief plainValue() of the saw or the pulse at the phase @p ph and the
+     *        increment @p inc, the residual of a sample past an edge from
+     *        @p in, the increment of the step into it (see polyBlepStep()):
+     *        the per-sample formula of a pitch that moves. The triangle's is
+     *        triangleValue() with that increment.
      */
-    template <Waveform W, class Tri>
+    template <Waveform W>
     [[nodiscard]] static DSPARK_OSC_INLINE T stepValue(Phase ph, Phase inc, Phase in, [[maybe_unused]] T width,
-                                                       [[maybe_unused]] T dc, [[maybe_unused]] T norm,
-                                                       [[maybe_unused]] Phase ell, [[maybe_unused]] Phase blend,
-                                                       [[maybe_unused]] Tri& tri) noexcept
+                                                       [[maybe_unused]] T dc) noexcept
     {
+        static_assert(W == Waveform::Saw || W == Waveform::Square, "the saw's and the pulse's alone");
         if constexpr (W == Waveform::Saw)
         {
             return static_cast<T>(2.0 * ph - 1.0 - polyBlepStep(ph, inc, in));
         }
-        else if constexpr (W == Waveform::Square)
+        else
         {
             Phase raw = (ph < width) ? 1.0 : -1.0;
             raw += polyBlepStep(ph, inc, in);
@@ -5418,10 +5409,6 @@ private:
             if (halfPhase >= 1.0) halfPhase -= 1.0;
             raw -= polyBlepStep(halfPhase, inc, in);
             return static_cast<T>(raw - static_cast<Phase>(dc));
-        }
-        else
-        {
-            return triangleValue(ph, inc, in, ell, blend, norm, tri);
         }
     }
 

@@ -26,9 +26,135 @@ inline EffectSlot* findSlot(std::vector<EffectSlot>& all, const char* name)
     return nullptr;
 }
 
+/// Adds the presets of the Synthesizer slot.
+///
+/// A preset names its controls as the interface does: those of the Play tab
+/// ("Pattern", "Root Note", "Chord", "Tempo", "Note Length", "Velocity",
+/// "Input Mix") and those of the synthesizer by the display names of its
+/// parameter table ("Osc 1 Wave", "Cutoff", "Env 1 Attack", ...). A choice
+/// takes the index of its option, a switch 0 or 1, a knob its value in the
+/// unit shown. Every control a preset does not name is at its default, the
+/// Play tab's included.
+inline void addSynthesizerPresets(EffectSlot& s)
+{
+    s.addPreset("Init saw", "Every control at its default: one saw through the open filter, as a held chord.", {});
+    s.addPreset("Soft pad", "Two saws a few cents apart, three in unison, through a low-pass, with a slow attack and a long release.",
+        { { "Osc 1 Wave", 2 }, { "Osc 2 Level", 0.7f }, { "Osc 2 Fine", 9 }, { "Cutoff", 1400 }, { "Resonance", 0.15f },
+          { "Env 1 Attack", 600 }, { "Env 1 Release", 1800 }, { "Unison", 3 }, { "Unison Detune", 14 }, { "Volume", -12 } });
+    // Filters.
+    s.addPreset("Diode ladder acid", "The diode ladder near self-oscillation, opened by its envelope on every note of the arpeggio. Move Resonance to 1: it sings at the cutoff.",
+        { { "Pattern", 1 }, { "Root Note", 36 }, { "Voice Mode", 2 }, { "Glide", 60 }, { "Filter Type", 9 }, { "Cutoff", 300 },
+          { "Resonance", 0.85f }, { "Env Amount", 4 }, { "Env 2 Decay", 180 }, { "Env 2 Sustain", 0 }, { "Drive", 2 } });
+    s.addPreset("K35 bite", "The K35 low-pass: its resonance grows harsh instead of thin. Compare Filter Type K35 HP on the same chord.",
+        { { "Filter Type", 10 }, { "Cutoff", 900 }, { "Resonance", 0.8f }, { "Drive", 3 }, { "Osc 2 Level", 0.6f },
+          { "Osc 2 Fine", 7 }, { "Volume", -12 } });
+    s.addPreset("SEM sweep", "The two-pole filter of gentle resonance: Filter Morph goes from low-pass through a notch to high-pass, here moved by LFO 3.",
+        { { "Filter Type", 12 }, { "Cutoff", 1200 }, { "Resonance", 0.6f }, { "Filter Morph", 0.5f }, { "LFO 3 Rate", 0.2f },
+          { "Mod 1 Source", 15 }, { "Mod 1 Destination", 33 }, { "Mod 1 Amount", 0.5f } });
+    s.addPreset("Comb strings", "Noise and a saw through the comb: Cutoff is its pitch, Resonance how long it rings, Filter Morph damps it.",
+        { { "Filter Type", 13 }, { "Cutoff", 220 }, { "Resonance", 0.92f }, { "Filter Morph", 0.3f }, { "Key Track", 1 },
+          { "Noise Level", 0.3f }, { "Osc 1 Level", 0.4f }, { "Volume", -14 } });
+    s.addPreset("Vowels", "The formant filter: Filter Morph walks A E I O U, Cutoff moves the whole mouth (1000 Hz is neutral), Resonance sharpens it.",
+        { { "Filter Type", 14 }, { "Cutoff", 1000 }, { "Resonance", 0.6f }, { "Filter Morph", 0 }, { "LFO 3 Rate", 0.15f },
+          { "LFO 3 Shape", 1 }, { "Mod 1 Source", 15 }, { "Mod 1 Destination", 33 }, { "Mod 1 Amount", 1 }, { "Pattern", 2 },
+          { "Root Note", 43 }, { "Note Length", 1 } });
+    s.addPreset("Filter FM growl", "The cutoff moved at the pitch of the note, two octaves each way. Filter FM is the depth, Filter FM Ratio the pitch of the movement.",
+        { { "Filter Type", 5 }, { "Cutoff", 700 }, { "Resonance", 0.5f }, { "Filter FM", 2 }, { "Filter FM Ratio", 1 },
+          { "Pattern", 2 }, { "Root Note", 36 } });
+    s.addPreset("Two filters, saturated", "A saturated saw through the ladder and a band-pass side by side. Filter Routing to Serial puts one after the other.",
+        { { "Filter Saturation", 0.6f }, { "Cutoff", 600 }, { "Resonance", 0.4f }, { "Filter 2 Type", 3 }, { "Filter 2 Cutoff", 2400 },
+          { "Filter 2 Resonance", 0.7f }, { "Filter Routing", 1 }, { "Volume", -12 } });
+    // Oscillators and wavetables.
+    s.addPreset("Through-zero bell", "Oscillator 2, a sine a fifth above, moves the frequency of oscillator 1 through zero: the pitch stays, the tone turns to metal.",
+        { { "Osc 1 Wave", 0 }, { "Osc 2 Wave", 0 }, { "Osc 2 Semitone", 7 }, { "Osc 2 to 1 FM", 1.5f }, { "Filter Type", 0 },
+          { "Env 1 Decay", 1500 }, { "Env 1 Sustain", 0 }, { "Env 1 Release", 1500 }, { "Pattern", 1 }, { "Root Note", 60 } });
+    s.addPreset("Ring", "Oscillator 1 times oscillator 2, an octave and a fifth apart: only their sum and difference tones are heard.",
+        { { "Osc 1 Wave", 0 }, { "Osc 1 Level", 0 }, { "Osc 2 Wave", 0 }, { "Osc 2 Octave", 1 }, { "Osc 2 Semitone", 7 },
+          { "Ring Level", 1 }, { "Filter Type", 0 } });
+    s.addPreset("Warp: bend", "The wavetable's phase bent to one side, the amount moved by LFO 3. Try the other WT 1 Warp modes on the same note.",
+        { { "Engine", 2 }, { "WT 1 Warp", 1 }, { "WT 1 Warp Amount", 0.5f }, { "LFO 3 Rate", 0.3f }, { "Mod 1 Source", 15 },
+          { "Mod 1 Destination", 32 }, { "Mod 1 Amount", 0.5f }, { "Filter Type", 0 } });
+    s.addPreset("Warp: sync sweep", "The table played several times in each period under a window, as a hard-synced oscillator sweeps: no step, no aliasing of the reset.",
+        { { "Engine", 2 }, { "WT 1 Position", 0.4f }, { "WT 1 Warp", 3 }, { "WT 1 Warp Amount", 0.2f }, { "Env 2 Attack", 1500 },
+          { "Mod 1 Source", 12 }, { "Mod 1 Destination", 32 }, { "Mod 1 Amount", 0.8f }, { "Filter Type", 0 }, { "Pattern", 2 },
+          { "Root Note", 36 }, { "Note Length", 1 } });
+    s.addPreset("Warp: squeeze", "The whole cycle played in a part of the period and its end held: the wave narrows as envelope 2 pushes the amount.",
+        { { "Engine", 2 }, { "WT 1 Position", 0.4f }, { "WT 1 Warp", 2 }, { "WT 1 Warp Amount", 0.1f }, { "Env 2 Decay", 800 },
+          { "Env 2 Sustain", 0 }, { "Mod 1 Source", 12 }, { "Mod 1 Destination", 32 }, { "Mod 1 Amount", 0.8f }, { "Filter Type", 0 },
+          { "Pattern", 1 } });
+    s.addPreset("Warp: soft sync", "The table read forward and back several times in each period: where it turns there is no step, so it is rounder than Sync.",
+        { { "Engine", 2 }, { "WT 1 Position", 0.4f }, { "WT 1 Warp", 4 }, { "WT 1 Warp Amount", 0.2f }, { "LFO 3 Rate", 0.2f },
+          { "Mod 1 Source", 15 }, { "Mod 1 Destination", 32 }, { "Mod 1 Amount", 0.6f }, { "Filter Type", 0 }, { "Pattern", 2 },
+          { "Root Note", 36 }, { "Note Length", 1 } });
+    s.addPreset("Warp: phase distortion", "A sine read at an uneven pace: with the amount it turns toward a saw, as the phase distortion synthesizers did.",
+        { { "Engine", 2 }, { "WT 1 Warp", 5 }, { "WT 1 Warp Amount", 0.2f }, { "Env 2 Decay", 600 }, { "Env 2 Sustain", 0 },
+          { "Mod 1 Source", 12 }, { "Mod 1 Destination", 32 }, { "Mod 1 Amount", 0.8f }, { "Filter Type", 0 }, { "Pattern", 1 } });
+    s.addPreset("Warp: formant", "The table squeezed into part of the period under a raised cosine: a formant that stays put while the note moves.",
+        { { "Engine", 2 }, { "WT 1 Position", 0.4f }, { "WT 1 Warp", 6 }, { "WT 1 Warp Amount", 0.5f }, { "Filter Type", 0 },
+          { "Pattern", 1 }, { "Root Note", 36 } });
+    // Six operators.
+    s.addPreset("FM 6 electric piano", "Three pairs of operators (algorithm 5): a body, a bell struck by a short modulator, and a soft upper pair.",
+        { { "Engine", 3 }, { "FM 6 Algorithm", 4 }, { "Op 1 Level", 1 }, { "Op 2 Level", 0.25f }, { "Op 2 Decay", 900 },
+          { "Op 2 Sustain", 0.2f }, { "Op 3 Level", 0.5f }, { "Op 4 Level", 0.35f }, { "Op 4 Ratio", 14 }, { "Op 4 Decay", 120 },
+          { "Op 4 Sustain", 0 }, { "Op 5 Level", 0.3f }, { "Op 6 Level", 0.15f }, { "Op 6 Ratio", 2 }, { "Op 1 Decay", 2500 },
+          { "Op 1 Sustain", 0.3f }, { "Op 3 Decay", 2500 }, { "Op 3 Sustain", 0.2f }, { "Filter Type", 0 }, { "Pattern", 1 },
+          { "Root Note", 48 } });
+    s.addPreset("FM 6 brass", "A stack of four (algorithm 1) with feedback on the top operator, the modulators opening with the attack.",
+        { { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 1 Level", 0.8f }, { "Op 2 Level", 0.3f }, { "Op 2 Attack", 80 },
+          { "Op 3 Level", 0.8f }, { "Op 4 Level", 0.35f }, { "Op 4 Attack", 120 }, { "Op 5 Level", 0.3f }, { "Op 5 Attack", 160 },
+          { "Op 6 Level", 0.3f }, { "FM Feedback", 0.4f }, { "Filter Type", 0 }, { "Volume", -10 } });
+    s.addPreset("Pitch envelope kick", "A sine that starts four octaves up and falls in 60 ms: Pitch Env Amount and Pitch Env Decay.",
+        { { "Osc 1 Wave", 0 }, { "Filter Type", 0 }, { "Pitch Env Amount", 48 }, { "Pitch Env Decay", 60 }, { "Env 1 Decay", 400 },
+          { "Env 1 Sustain", 0 }, { "Pattern", 2 }, { "Root Note", 36 }, { "Note Length", 0.5f } });
+    // Modulation sources.
+    s.addPreset("Drawn envelope", "MSEG 1, four points with a loop, draws the cutoff: up fast, a dip, up again and down, repeating while the chord is held.",
+        { { "Cutoff", 300 }, { "Resonance", 0.4f }, { "MSEG 1 Points", 4 }, { "MSEG 1 Loop", 1 }, { "MSEG 1 Loop Start", 1 },
+          { "MSEG 1 Loop End", 4 }, { "MSEG 1 Time 1", 60 }, { "MSEG 1 Level 1", 1 }, { "MSEG 1 Time 2", 200 },
+          { "MSEG 1 Level 2", 0.3f }, { "MSEG 1 Time 3", 300 }, { "MSEG 1 Level 3", 0.8f }, { "MSEG 1 Curve 3", 0.5f },
+          { "MSEG 1 Time 4", 500 }, { "MSEG 1 Level 4", 0 }, { "Mod 1 Source", 17 }, { "Mod 1 Destination", 20 },
+          { "Mod 1 Amount", 4 } });
+    s.addPreset("Step sequencer", "Eight steps at the tempo move the cutoff of a held chord; Sequencer Glide slides from one step to the next.",
+        { { "Cutoff", 400 }, { "Resonance", 0.5f }, { "Sequencer Steps", 8 }, { "Sequencer Tempo Sync", 1 }, { "Sequencer Division", 11 },
+          { "Sequencer Step 1", 1 }, { "Sequencer Step 2", 0.2f }, { "Sequencer Step 3", 0.6f }, { "Sequencer Step 4", -0.2f },
+          { "Sequencer Step 5", 0.8f }, { "Sequencer Step 6", 0 }, { "Sequencer Step 7", 0.5f }, { "Sequencer Step 8", -0.5f },
+          { "Mod 1 Source", 19 }, { "Mod 1 Destination", 20 }, { "Mod 1 Amount", 3 } });
+    s.addPreset("Four LFOs", "LFO 3 pans, LFO 4 bends the wavetable position, beside the two there were: sixteen routes are free in the Matrix tab.",
+        { { "Engine", 2 }, { "WT 1 Position", 0.3f }, { "LFO 3 Rate", 0.4f }, { "LFO 4 Rate", 0.11f }, { "LFO 4 Shape", 1 },
+          { "Mod 1 Source", 15 }, { "Mod 1 Destination", 23 }, { "Mod 1 Amount", 0.8f }, { "Mod 9 Source", 16 },
+          { "Mod 9 Destination", 12 }, { "Mod 9 Amount", 0.4f }, { "Filter Type", 0 } });
+    // Expression and tuning.
+    s.addPreset("One note bends", "Move Root Bend, Root Pressure and Root Timbre in the Play tab: only the chord's root follows. Pressure opens its filter, Timbre moves its pulse width.",
+        { { "Osc 1 Wave", 3 }, { "Cutoff", 900 }, { "Resonance", 0.3f }, { "Note Bend Range", 12 }, { "Root Bend", 0.1667f },
+          { "Mod 1 Source", 5 }, { "Mod 1 Destination", 20 }, { "Mod 1 Amount", 3 }, { "Mod 2 Source", 20 },
+          { "Mod 2 Destination", 11 }, { "Mod 2 Amount", 0.4f } });
+    s.addPreset("Just intonation", "A major seventh chord with Tuning on Just: the thirds stop beating. Switch Tuning to Equal to compare, or to 19 Equal Steps.",
+        { { "Tuning", 1 }, { "Chord", 1 }, { "Root Note", 48 }, { "Osc 1 Wave", 2 }, { "Cutoff", 2500 } });
+    // Engines.
+    s.addPreset("Plucked string", "The string engine: String Damping darkens it as it rings, String Pick Position hollows it, String Decay is how long the fundamental lasts.",
+        { { "Engine", 4 }, { "Filter Type", 0 }, { "String Damping", 0.35f }, { "String Decay", 4000 }, { "Pattern", 1 },
+          { "Root Note", 45 }, { "Env 1 Release", 1500 }, { "Volume", -8 } });
+    s.addPreset("Struck bar", "The modal engine as a bar: Modal Material changes the ratios of its modes (String, Bar, Membrane, Bell), Modal Brightness how long the high ones last.",
+        { { "Engine", 5 }, { "Filter Type", 0 }, { "Modal Material", 1 }, { "Modal Decay", 2500 }, { "Modal Brightness", 0.6f },
+          { "Pattern", 1 }, { "Root Note", 60 }, { "Env 1 Release", 2000 }, { "Volume", -8 } });
+    s.addPreset("Bell", "The modal engine's bell, struck near the rim, each note left to ring.",
+        { { "Engine", 5 }, { "Filter Type", 0 }, { "Modal Material", 3 }, { "Modal Decay", 6000 }, { "Modal Brightness", 0.7f },
+          { "Modal Strike Position", 0.1f }, { "Pattern", 2 }, { "Root Note", 60 }, { "Env 1 Release", 6000 }, { "Volume", -10 } });
+    s.addPreset("Additive organ", "Sixteen partials summed one by one: Additive Tilt is their slope, Additive Odd Even hollows the tone, Additive Stretch pulls them apart like a stiff string.",
+        { { "Engine", 6 }, { "Filter Type", 0 }, { "Additive Partials", 16 }, { "Additive Tilt", 0.8f }, { "Additive Odd Even", 0.6f },
+          { "Volume", -10 } });
+    s.addPreset("Grain cloud", "Grains of the Lab's own plucked recording: Grain Position is where they are taken, Grain Spray scatters them, Grain Size and Grain Density shape the cloud.",
+        { { "Engine", 7 }, { "Filter Type", 0 }, { "Grain Size", 120 }, { "Grain Density", 40 }, { "Grain Position", 0.05f },
+          { "Grain Spray", 0.3f }, { "Unison Spread", 1 }, { "Env 1 Attack", 300 }, { "Env 1 Release", 1500 }, { "Root Note", 60 } });
+    // -- more synthesizer presets --
+}
+
 /// Adds the presets of every effect that has them.
 inline void addLabPresets(std::vector<EffectSlot>& all)
 {
+    // --- Instrument ---------------------------------------------------------------
+
+    if (EffectSlot* s = findSlot(all, "Synthesizer")) addSynthesizerPresets(*s);
+
     // --- Filters ------------------------------------------------------------------
 
     if (EffectSlot* s = findSlot(all, "Filter"))

@@ -11,8 +11,11 @@
 //   seekTo(), setBypass(), setTestTone(), setTestToneFreq(), setTestToneDb():
 //   interface thread only.
 // - setEffects(): setup only. It publishes nothing, so it must be called
-//   before the first loadFile() brings a device up, which is what the
-//   application does.
+//   before startWithoutFile() or the first loadFile() brings a device up,
+//   which is what the application does.
+// - startWithoutFile(): interface thread, once, after setEffects(). It brings
+//   the device up before any file is opened, so that the test tone and an
+//   instrument in the chain are heard with no file.
 // - Every readout -- isLoading(), isPlaying(), isLooping(), isBypassed(),
 //   hasFile(), getPosition(), getDurationSeconds(), getSampleRate(),
 //   getChannels(), getFilePath(), getSpec(), getPeakL(), getPeakR(),
@@ -36,7 +39,10 @@
 //   into renderToneBlock BEFORE it loads the sentinel, and that path reads the
 //   sample rate, the channel count, the work buffer, the analyzer and the
 //   meter without consulting it at all. What makes those safe is the next
-//   point, not this one.
+//   point, not this one. The same path, fed with silence in place of the
+//   tone, renders the chain while an instrument is in it and the transport is
+//   stopped or no file is loaded: it reads that same state, whatever the
+//   sentinel says.
 // - Publication is not enough on its own to REPLACE that state, because the
 //   previous buffers would still be under a callback already in flight, and
 //   the analyzer's and the meter's prepare() are setup-only by their own
@@ -231,6 +237,21 @@ public:
 
     void setEffects(std::vector<EffectSlot>* effects) { effects_ = effects; }
 
+    // --- Audio with no file -------------------------------------------------
+
+    /// Brings the audio device up at 48 kHz before any file is opened, so that
+    /// the test tone and a slot that makes its own sound (an instrument) are
+    /// heard with no file. Interface thread, once, after setEffects(); it does
+    /// nothing when a device, a file or a load already exists. A file loaded
+    /// later brings its own rate (finalizeLoad()).
+    void startWithoutFile()
+    {
+        if (deviceInit_ || isLoading() || fileSamples_.load(std::memory_order_acquire) > 0)
+            return;
+        prepareChain(48000.0);
+        initDevice();
+    }
+
     // --- Bypass (A/B) -------------------------------------------------------
 
     void setBypass(bool v) { bypass_.store(v); }
@@ -239,7 +260,7 @@ public:
     // --- Test tone + live THD metering ---------------------------------------
     //
     // The tone replaces the file as the source while enabled (the audio
-    // device must already be initialised, i.e. a file was loaded once). The
+    // device must be up: startWithoutFile() or a loaded file). The
     // post-FX output of channel 0 is captured into a ring; computeThd()
     // estimates THD+N coherently against the generated frequency on the GUI
     // thread (Hann window + Goertzel at the exact tone frequency).
@@ -464,8 +485,26 @@ private:
         filePath_ = stagingPath_;
 
         requestPosition(0);
-        fileSampleRate_ = fileInfo_.sampleRate;
-        fileChannels_   = fileInfo_.numChannels;
+        fileChannels_ = fileInfo_.numChannels;
+        prepareChain(fileInfo_.sampleRate);
+
+        // Publish the sample count *after* every other piece of state is in
+        // place, so that a callback which sees a non-zero count sees the file
+        // that goes with it. The device is still stopped here, and the thread
+        // initDevice() starts below begins after this store, so the release
+        // and the thread's own creation both carry the same guarantee.
+        fileSamples_.store(static_cast<int>(fileInfo_.numSamples),
+                           std::memory_order_release);
+
+        initDevice();
+    }
+
+    /// Sets everything the audio thread renders with for a sample rate: the
+    /// work buffer, the analyzer, the meter and the effect chain. Interface
+    /// thread, and only while no device is running (see finalizeLoad()).
+    void prepareChain(double sampleRate)
+    {
+        fileSampleRate_ = sampleRate;
 
         // The chain always runs in stereo: a mono file feeds both channels, so
         // panners, wideners and stereo reverbs are audible on mono material
@@ -489,16 +528,17 @@ private:
                 e.applyAllDefaults();
             }
         }
+    }
 
-        // Publish the sample count *after* every other piece of state is in
-        // place, so that a callback which sees a non-zero count sees the file
-        // that goes with it. The device is still stopped here, and the thread
-        // initDevice() starts below begins after this store, so the release
-        // and the thread's own creation both carry the same guarantee.
-        fileSamples_.store(static_cast<int>(fileInfo_.numSamples),
-                           std::memory_order_release);
-
-        initDevice();
+    /// Audio thread. True while a slot that makes its own sound is in the
+    /// chain and the chain is heard: the chain then runs with the transport
+    /// stopped and with no file, over silence.
+    [[nodiscard]] bool instrumentInChain() const noexcept
+    {
+        if (bypass_.load() || effects_ == nullptr) return false;
+        for (const auto& e : *effects_)
+            if (e.generatesAudio && e.enabled.get()) return true;
+        return false;
     }
 
     // --- Audio callback (runs on audio thread) ------------------------------
@@ -513,7 +553,7 @@ private:
         // Test tone replaces the file source while enabled (transport-agnostic).
         if (self->toneOn_.load())
         {
-            self->renderToneBlock(out, frames, outCh);
+            self->renderToneBlock(out, frames, outCh, true);
             return;
         }
 
@@ -525,6 +565,13 @@ private:
 
         if (!self->playing_.load() || fileSamples <= 0)
         {
+            // An instrument in the chain plays with the transport stopped and
+            // with no file: the chain then runs over silence.
+            if (self->instrumentInChain())
+            {
+                self->renderToneBlock(out, frames, outCh, false);
+                return;
+            }
             std::memset(out, 0, sizeof(float) * frames * outCh);
             return;
         }
@@ -611,7 +658,9 @@ private:
 
     /// Generates the test tone, runs it through the effect chain, feeds the
     /// analysis taps and the THD capture ring, and interleaves to the output.
-    void renderToneBlock(float* out, int frames, int outCh) noexcept
+    /// With tone false the source is silence and nothing is captured: the
+    /// chain is heard for what an instrument in it plays.
+    void renderToneBlock(float* out, int frames, int outCh, bool tone) noexcept
     {
         const double fs = (fileSampleRate_ > 0) ? fileSampleRate_ : 48000.0;
         const double inc = 2.0 * 3.14159265358979323846
@@ -624,14 +673,22 @@ private:
         {
             const int chunk = std::min(frames - written, kBlockSize);
 
-            for (int i = 0; i < chunk; ++i)
+            if (tone)
             {
-                const float s = amp * static_cast<float>(std::sin(tonePhase_));
-                tonePhase_ += inc;
-                if (tonePhase_ > 6.28318530717958647692)
-                    tonePhase_ -= 6.28318530717958647692;
+                for (int i = 0; i < chunk; ++i)
+                {
+                    const float s = amp * static_cast<float>(std::sin(tonePhase_));
+                    tonePhase_ += inc;
+                    if (tonePhase_ > 6.28318530717958647692)
+                        tonePhase_ -= 6.28318530717958647692;
+                    for (int ch = 0; ch < nCh; ++ch)
+                        workBuffer_.getChannel(ch)[i] = s;
+                }
+            }
+            else
+            {
                 for (int ch = 0; ch < nCh; ++ch)
-                    workBuffer_.getChannel(ch)[i] = s;
+                    std::fill_n(workBuffer_.getChannel(ch), chunk, 0.0f);
             }
 
             if (!bypass_.load() && effects_)
@@ -645,24 +702,27 @@ private:
             auto meterView = workBuffer_.toView().getSubView(0, chunk);
             meter_.process(meterView);
 
-            // THD capture (post-FX, channel 0).
-            int head = thdHead_.load();
-            for (int i = 0; i < chunk; ++i)
+            if (tone)
             {
-                thdRing_[static_cast<size_t>(head)].store(
-                    workBuffer_.getChannel(0)[i], std::memory_order_relaxed);
-                head = (head + 1) % kThdCap;
+                // THD capture (post-FX, channel 0).
+                int head = thdHead_.load();
+                for (int i = 0; i < chunk; ++i)
+                {
+                    thdRing_[static_cast<size_t>(head)].store(
+                        workBuffer_.getChannel(0)[i], std::memory_order_relaxed);
+                    head = (head + 1) % kThdCap;
+                }
+                thdHead_.store(head);
+                // fetch_add, not load-then-store: the interface thread resets this
+                // counter to zero when the tone changes, and a reset landing
+                // between a load and its store would simply be overwritten. Then
+                // the fill gate would still be satisfied and the next reading
+                // would be computed at the NEW frequency over a ring still holding
+                // the OLD tone. The counter is never clamped, so a reset always
+                // wins; it counts frames since the last one, and at any supported
+                // rate the 64-bit range outlasts any session.
+                thdFill_.fetch_add(chunk, std::memory_order_relaxed);
             }
-            thdHead_.store(head);
-            // fetch_add, not load-then-store: the interface thread resets this
-            // counter to zero when the tone changes, and a reset landing
-            // between a load and its store would simply be overwritten. Then
-            // the fill gate would still be satisfied and the next reading
-            // would be computed at the NEW frequency over a ring still holding
-            // the OLD tone. The counter is never clamped, so a reset always
-            // wins; it counts frames since the last one, and at any supported
-            // rate the 64-bit range outlasts any session.
-            thdFill_.fetch_add(chunk, std::memory_order_relaxed);
 
             for (int i = 0; i < chunk; ++i)
                 for (int c = 0; c < outCh; ++c)

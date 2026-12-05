@@ -7,11 +7,16 @@
 #include "EffectSlot.h"
 #include "Presets.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <complex>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace dsplab {
 
@@ -23,6 +28,477 @@ inline void readDisplayCurve(ValueAt valueAt, const float* f, float* out, int n)
 {
     for (int i = 0; i < n; ++i)
         out[i] = static_cast<float>(dspark::SpectralReadout<float>::between(static_cast<double>(f[i]), valueAt));
+}
+
+// =============================================================================
+// INSTRUMENT
+// =============================================================================
+
+/// Plays the Synthesizer slot without a keyboard and mixes it over the audio
+/// that comes in: a held chord, an arpeggio or a single note, each note
+/// started and ended at its own sample of the block.
+///
+/// Threading. The interface thread writes the settings, each a word of its
+/// own published with relaxed order (no setting is ordered against another);
+/// the audio thread reads each once per block and owns the rest of the state.
+/// prepare() runs while no audio device does. A reset is a request the audio
+/// thread adopts at its next block, because the synthesizer's reset() belongs
+/// to the thread that renders it.
+struct SynthesizerPlayer
+{
+    using Synth = dspark::Synthesizer<float>;
+
+    /// Order MUST match the options of the "Pattern" control.
+    enum Pattern : int { kHeldChord, kArpeggio, kSingleNote, kPatternOff };
+
+    /// The controls of the "Play" tab, in the order the slot declares them.
+    enum PlayControl : int { kPattern, kRootNote, kChord, kTempo, kNoteLength, kVelocity, kInputMix,
+                             kTuning, kRootBend, kRootPressure, kRootTimbre };
+
+    /// The expression channel of the chord's root, the one the Root controls
+    /// reach; every other note plays on kOtherChannel.
+    static constexpr int kRootChannel = 1;
+    static constexpr int kOtherChannel = 2;
+
+    // --- Settings: interface thread to audio thread ------------------------------
+
+    std::atomic<int>   pattern { 0 };          // a Pattern
+    std::atomic<int>   rootNote { 48 };        // a MIDI key
+    std::atomic<int>   chord { 0 };            // index into the chords of strike()
+    std::atomic<float> tempo { 120.0f };       // BPM
+    std::atomic<float> noteLength { 0.8f };    // of a step; at 1 the notes are tied
+    std::atomic<float> velocity { 0.8f };
+    std::atomic<float> inputMix { 0.0f };      // gain of the audio that came in
+    std::atomic<float> rootBend { 0.0f };      // per-note bend of the root, -1..1
+    std::atomic<float> rootPressure { 0.0f };  // per-note pressure of the root, 0..1
+    std::atomic<float> rootTimbre { 0.0f };    // per-note timbre of the root, 0..1
+    std::atomic<bool>  resetWanted { false };  // adopted by the audio thread
+
+    /// Setup: sizes the channels the synthesizer renders into and puts the
+    /// player at the start of its pattern. No audio device is running.
+    void prepare(const dspark::AudioSpec& spec)
+    {
+        scratch_.resize(2, std::max(1, spec.maxBlockSize));
+        sampleRate_ = spec.sampleRate > 0.0 ? spec.sampleRate : 48000.0;
+        mixNow_ = inputMix.load(std::memory_order_relaxed);
+        resetWanted.store(false, std::memory_order_relaxed);
+        restart();
+    }
+
+    /// Audio thread. Renders the synthesizer for the block and writes it over
+    /// the buffer, with the audio that came in added under it by Input Mix.
+    /// Nothing is allocated; a block longer than the prepared one is rendered
+    /// in pieces.
+    void process(Synth& synth, dspark::AudioBufferView<float> io) noexcept
+    {
+        const int total = io.getNumSamples();
+        const int numCh = io.getNumChannels();
+        const int maxPiece = scratch_.getNumSamples();
+        if (total <= 0 || numCh <= 0 || maxPiece <= 0 || scratch_.getNumChannels() < 2) return;
+
+        if (resetWanted.exchange(false, std::memory_order_relaxed))
+        {
+            synth.reset();
+            restart();
+        }
+
+        // Each setting is read once: the block plays with one value of each.
+        const int   wantPattern = pattern.load(std::memory_order_relaxed);
+        const int   root        = rootNote.load(std::memory_order_relaxed);
+        const int   chordIndex  = chord.load(std::memory_order_relaxed);
+        const float bpm         = tempo.load(std::memory_order_relaxed);
+        const float length      = noteLength.load(std::memory_order_relaxed);
+        const float vel         = velocity.load(std::memory_order_relaxed);
+        const float mixTarget   = inputMix.load(std::memory_order_relaxed);
+
+        // A pattern that changes releases every note first, so that none of
+        // the one before hangs; a held chord is struck again at once when
+        // its notes change, instead of two bars later.
+        const bool chordMoved = wantPattern == kHeldChord && (root != struckRoot_ || chordIndex != struckChord_);
+        if (wantPattern != running_ || chordMoved)
+        {
+            synth.allNotesOff(0);
+            heldCount_ = 0;
+            stepLeft_ = 0.0;
+            arpIndex_ = 0;
+            running_ = wantPattern;
+        }
+
+        // The root's own bend, pressure and timbre, sent when they move (and
+        // again after a reset, which clears them in the synthesizer).
+        const float bend = rootBend.load(std::memory_order_relaxed);
+        const float pressure = rootPressure.load(std::memory_order_relaxed);
+        const float timbre = rootTimbre.load(std::memory_order_relaxed);
+        if (bend != sentBend_) { synth.setNotePitchBend(kRootChannel, bend, 0); sentBend_ = bend; }
+        if (pressure != sentPressure_) { synth.setNotePressure(kRootChannel, pressure, 0); sentPressure_ = pressure; }
+        if (timbre != sentTimbre_) { synth.setNoteTimbre(kRootChannel, timbre, 0); sentTimbre_ = timbre; }
+
+        // Input Mix moves in a straight line across the block: no step is heard.
+        const float mixStep = (mixTarget - mixNow_) / static_cast<float>(total);
+        int done = 0;
+        while (done < total)
+        {
+            const int len = std::min(maxPiece, total - done);
+            schedule(synth, len, root, chordIndex, bpm, length, vel);
+            synth.processBlock(scratch_.toView().getSubView(0, len));
+
+            const float* left = scratch_.getChannel(0);
+            const float* right = scratch_.getChannel(1);
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                float* dst = io.getChannel(ch) + done;
+                float m = mixNow_;
+                if (numCh == 1)
+                {
+                    // One channel takes the mean of the two rendered.
+                    for (int i = 0; i < len; ++i) { m += mixStep; dst[i] = 0.5f * (left[i] + right[i]) + m * dst[i]; }
+                }
+                else if (ch < 2)
+                {
+                    const float* src = ch == 0 ? left : right;
+                    for (int i = 0; i < len; ++i) { m += mixStep; dst[i] = src[i] + m * dst[i]; }
+                }
+                else
+                {
+                    // The synthesizer is stereo: a further channel keeps its input only.
+                    for (int i = 0; i < len; ++i) { m += mixStep; dst[i] *= m; }
+                }
+            }
+            mixNow_ += mixStep * static_cast<float>(len);
+            done += len;
+        }
+        mixNow_ = mixTarget;
+    }
+
+private:
+    static constexpr int kMaxHeld = 4;   // the notes of the largest chord
+
+    /// The player back at the start of its pattern, with nothing held.
+    void restart() noexcept
+    {
+        heldCount_ = 0;
+        stepLeft_ = 0.0;
+        gateLeft_ = 0.0;
+        arpIndex_ = 0;
+        running_ = -1;
+        struckRoot_ = -1;
+        struckChord_ = -1;
+        sentBend_ = sentPressure_ = sentTimbre_ = kNotSent;
+    }
+
+    /// Queues, each at its own sample, the notes that start or end within the
+    /// next len samples, and moves the player's clock past them.
+    void schedule(Synth& synth, int len, int root, int chordIndex, float bpm, float length, float vel) noexcept
+    {
+        if (running_ < kHeldChord || running_ >= kPatternOff) return;
+        // A step: two bars of four beats for the chord, an eighth note for
+        // the arpeggio, a beat for the single note.
+        const double beat = sampleRate_ * 60.0 / static_cast<double>(std::clamp(bpm, 60.0f, 200.0f));
+        const double beats = running_ == kHeldChord ? 8.0 : (running_ == kArpeggio ? 0.5 : 1.0);
+        const double step = std::max(64.0, beat * beats);
+        const double end = static_cast<double>(len);
+        double t = 0.0;   // where the clock is, in samples of this piece
+        for (;;)
+        {
+            // The notes sounding end before the next step unless they last
+            // all of it (tied), which strike() then deals with.
+            const bool ending = heldCount_ > 0 && gateLeft_ < stepLeft_;
+            const double ahead = std::max(0.0, ending ? gateLeft_ : stepLeft_);
+            if (t + ahead >= end) break;
+            t += ahead;
+            stepLeft_ -= ahead;
+            gateLeft_ -= ahead;
+            const int offset = std::min(static_cast<int>(t), len - 1);
+            if (ending) releaseHeld(synth, offset);
+            else strike(synth, offset, root, chordIndex, vel, step, length);
+        }
+        const double rest = end - t;
+        stepLeft_ -= rest;
+        gateLeft_ -= rest;
+    }
+
+    /// Starts the notes of a step at a sample of the block.
+    void strike(Synth& synth, int offset, int root, int chordIndex, float vel, double step, float length) noexcept
+    {
+        // Semitones over the root: a minor seventh chord, a major seventh
+        // chord, the fifth with the octave, and octaves. Order MUST match the
+        // options of the "Chord" control.
+        static constexpr int kNotes[4][4] = { { 0, 3, 7, 10 }, { 0, 4, 7, 11 }, { 0, 7, 12, 0 }, { 0, 12, 24, 0 } };
+        static constexpr int kSizes[4] = { 4, 4, 3, 3 };
+        const int c = std::clamp(chordIndex, 0, 3);
+        const int size = kSizes[c];
+        if (running_ == kArpeggio)
+        {
+            // One note a step, up through the chord. A note still sounding
+            // (Note Length at 1) ends after the next one has started: the
+            // notes are tied, so a mono or legato voice moves to the next
+            // key without starting again.
+            const int last = heldCount_ > 0 ? heldKeys_[0] : -1;
+            const int lastChannel = heldCount_ > 0 ? heldChannels_[0] : kOtherChannel;
+            heldCount_ = 0;
+            if (arpIndex_ >= size) arpIndex_ = 0;
+            const int note = std::clamp(root + kNotes[c][arpIndex_], 0, 127);
+            const int channel = arpIndex_ == 0 ? kRootChannel : kOtherChannel;
+            arpIndex_ = (arpIndex_ + 1) % size;
+            press(synth, note, vel, offset, channel);
+            if (last >= 0 && (last != note || lastChannel != channel)) synth.noteOffChannel(lastChannel, last, 0.0f, offset);
+        }
+        else
+        {
+            // The whole chord, or its root alone: what still sounds ends
+            // first, since the same keys are struck again.
+            releaseHeld(synth, offset);
+            const int count = running_ == kHeldChord ? size : 1;
+            for (int k = 0; k < count; ++k)
+                press(synth, root + kNotes[c][k], vel, offset, k == 0 ? kRootChannel : kOtherChannel);
+        }
+        struckRoot_ = root;
+        struckChord_ = chordIndex;
+        stepLeft_ = step;
+        gateLeft_ = length >= 0.999f ? step : static_cast<double>(std::max(length, 0.05f)) * step;
+    }
+
+    void press(Synth& synth, int key, float vel, int offset, int channel) noexcept
+    {
+        const int note = std::clamp(key, 0, 127);
+        synth.noteOnChannel(channel, note, vel, offset);
+        if (heldCount_ < kMaxHeld)
+        {
+            heldKeys_[static_cast<size_t>(heldCount_)] = note;
+            heldChannels_[static_cast<size_t>(heldCount_)] = channel;
+            ++heldCount_;
+        }
+    }
+
+    void releaseHeld(Synth& synth, int offset) noexcept
+    {
+        for (int k = 0; k < heldCount_; ++k)
+            synth.noteOffChannel(heldChannels_[static_cast<size_t>(k)], heldKeys_[static_cast<size_t>(k)], 0.0f, offset);
+        heldCount_ = 0;
+    }
+
+    // --- Audio thread ---------------------------------------------------------------
+
+    dspark::AudioBuffer<float> scratch_;   // the two channels the synthesizer renders into
+    double sampleRate_ = 48000.0;
+    double stepLeft_ = 0.0;                // samples until the next step starts
+    double gateLeft_ = 0.0;                // samples until the notes sounding end
+    std::array<int, kMaxHeld> heldKeys_ {};
+    std::array<int, kMaxHeld> heldChannels_ {};   // the expression channel of each held key
+    int   heldCount_ = 0;
+    int   arpIndex_ = 0;
+    int   running_ = -1;                   // the Pattern in play (-1: none yet)
+    int   struckRoot_ = -1;                // what the last notes were struck with
+    int   struckChord_ = -1;
+    float mixNow_ = 0.0f;                  // Input Mix where the last block left it
+    static constexpr float kNotSent = 2.0f;   // outside every range: the next block sends the value
+    float sentBend_ = kNotSent;            // the root's bend, pressure and timbre as last sent
+    float sentPressure_ = kNotSent;
+    float sentTimbre_ = kNotSent;
+};
+
+/// The scale of a "Tuning" option as Scala text (empty: twelve equal steps).
+/// Order MUST match the options of the "Tuning" control.
+inline std::string synthesizerScale(int option)
+{
+    switch (option)
+    {
+        case 1:
+            return "Five-limit just intonation\n12\n16/15\n9/8\n6/5\n5/4\n4/3\n45/32\n3/2\n8/5\n5/3\n9/5\n15/8\n2/1\n";
+        case 2:
+            return "Pythagorean\n12\n256/243\n9/8\n32/27\n81/64\n4/3\n729/512\n3/2\n128/81\n27/16\n16/9\n243/128\n2/1\n";
+        case 3:
+        {
+            std::string text = "Nineteen equal steps to the octave\n19\n";
+            for (int k = 1; k <= 19; ++k) text += std::to_string(1200.0 * static_cast<double>(k) / 19.0) + "\n";
+            return text;
+        }
+        default:
+            break;
+    }
+    return {};
+}
+
+/// The tab of a synthesizer parameter, from the part of its id before the
+/// first '.' with the number at its end left out: "op3.ratio" and
+/// "fm.algorithm" both sit on FM. An id this list does not know goes to Other.
+inline const char* synthesizerTab(std::string_view id)
+{
+    std::string_view stem = id.substr(0, id.find('.'));
+    while (!stem.empty() && stem.back() >= '0' && stem.back() <= '9') stem.remove_suffix(1);
+    struct Entry { std::string_view prefix; const char* tab; };
+    static constexpr Entry kTabs[] = {
+        { "engine", "Voice" }, { "voice", "Voice" }, { "master", "Voice" }, { "quality", "Voice" },
+        { "osc", "Oscillators" }, { "sub", "Oscillators" }, { "noise", "Oscillators" },
+        { "sample", "Sample" },
+        { "fm", "FM" }, { "op", "FM" },
+        { "wt", "Wavetable" },
+        { "filter", "Filter" },
+        { "amp", "Envelopes" }, { "env", "Envelopes" }, { "pitchEnv", "Envelopes" },
+        { "lfo", "LFO" },
+        { "mod", "Matrix" },
+        { "mseg", "MSEG" },
+        { "seq", "Sequencer" },
+        { "mpe", "Expression" },
+        { "string", "Engines" }, { "modal", "Engines" }, { "additive", "Engines" }, { "grain", "Engines" },
+    };
+    for (const Entry& entry : kTabs)
+        if (entry.prefix == stem) return entry.tab;
+    return "Other";
+}
+
+inline EffectSlot makeSynthesizer()
+{
+    using Synth = dspark::Synthesizer<float>;
+    using Player = SynthesizerPlayer;
+    auto synth = std::make_shared<Synth>();     // neither movable nor copyable: shared by the callables
+    auto player = std::make_shared<Player>();
+    EffectSlot s;
+    s.name = "Synthesizer"; s.category = "Instrument";
+    s.generatesAudio = true;   // heard with the transport stopped and with no file
+
+    // Play: what makes it sound without a keyboard. Declared before the
+    // synthesizer's own controls and in the order of Player::PlayControl, so
+    // these indices stay where they are when the parameter table grows.
+    s.addChoice("Pattern", {"Held Chord","Arpeggio","Single Note","Off"}, 0);   // order MUST match Player::Pattern
+    s.addSlider("Root Note", 24, 84, 48, "");                                   // a MIDI key, taken whole
+    s.addChoice("Chord", {"Minor 7","Major 7","Fifth","Octaves"}, 0);           // order MUST match Player::strike()
+    s.addSlider("Tempo", 60, 200, 120, "BPM");
+    s.addSlider("Note Length", 0.05f, 1, 0.8f, "");                             // of a step; at 1 the notes are tied
+    s.addSlider("Velocity", 0.05f, 1, 0.8f, "");
+    s.addSlider("Input Mix", 0, 1, 0, "");                                      // the audio that came in, under the synthesizer
+    s.addChoice("Tuning", {"Equal","Just","Pythagorean","19 Equal Steps"}, 0);  // order MUST match synthesizerScale()
+    s.addSlider("Root Bend", -1, 1, 0, "");                                     // the root alone, by Note Bend Range
+    s.addSlider("Root Pressure", 0, 1, 0, "");                                  // the root alone: the Pressure source
+    s.addSlider("Root Timbre", 0, 1, 0, "");                                    // the root alone: the Timbre source
+    const int first = static_cast<int>(s.params.size());                        // the control of the table's first parameter
+    for (int i = 0; i < first; ++i) s.params[static_cast<size_t>(i)].group = "Play";
+
+    // One control for every parameter of the synthesizer, read from its table
+    // at run time: the control at first + k drives parameter k, whatever the
+    // table holds.
+    for (int k = 0; k < Synth::kNumParams; ++k)
+    {
+        const Synth::ParamInfo& info = Synth::getParamInfo(static_cast<Synth::Param>(k));
+        // The names of the table are the names of the controls. One that a
+        // control already has takes its id beside it, so that a preset
+        // reaches each control by a name of its own.
+        std::string name = info.name;
+        if (s.indexOf(name.c_str()) >= 0) name += std::string(" [") + info.id + "]";
+        const char* unit = info.unit != nullptr ? info.unit : "";
+        if (info.labels != nullptr)
+        {
+            std::vector<std::string> options;
+            for (int c = 0; c <= info.steps; ++c) options.emplace_back(info.labels[c]);
+            s.addChoice(name.c_str(), std::move(options),
+                        std::clamp(static_cast<int>(info.defValue + 0.5f), 0, std::max(0, info.steps)));
+        }
+        else if (info.steps == 1 && info.minValue == 0.0f && info.maxValue == 1.0f)
+        {
+            s.addToggle(name.c_str(), info.defValue > 0.5f);
+        }
+        else
+        {
+            // Frequencies and times on a logarithmic knob where the range
+            // allows it: one that starts at zero stays linear.
+            const std::string_view unitName = unit;
+            const bool logarithmic = info.minValue > 0.0f && (unitName == "Hz" || unitName == "ms");
+            s.addSlider(name.c_str(), info.minValue, info.maxValue, info.defValue, unit, logarithmic);
+        }
+        s.params.back().group = synthesizerTab(info.id);
+    }
+
+    // Tabs: Play, then the synthesizer's in this order. One with no control
+    // is left out, and a tab this list does not name goes last.
+    static constexpr const char* kTabOrder[] = {
+        "Play", "Voice", "Oscillators", "Sample", "FM", "Wavetable", "Filter", "Envelopes",
+        "LFO", "Matrix", "MSEG", "Sequencer", "Expression", "Engines", "Other" };
+    for (const char* tab : kTabOrder)
+        for (const ParamDesc& d : s.params)
+            if (d.group == tab) { s.groups.emplace_back(tab); break; }
+    for (const ParamDesc& d : s.params)
+        if (std::find(s.groups.begin(), s.groups.end(), d.group) == s.groups.end()) s.groups.push_back(d.group);
+
+    s.prepareFn = [synth, player](const dspark::AudioSpec& sp) {
+        synth->prepare(sp, 16);
+        player->prepare(sp);
+        // A recording of the Lab's own for the sample source and the grains:
+        // two seconds of a plucked tone on middle C whose upper partials die
+        // first, so that a grain sounds different with where it is taken.
+        const double rate = sp.sampleRate > 0.0 ? sp.sampleRate : 48000.0;
+        std::vector<float> recording(static_cast<size_t>(2.0 * rate));
+        constexpr double kTwoPi = 6.283185307179586;
+        for (size_t i = 0; i < recording.size(); ++i)
+        {
+            const double t = static_cast<double>(i) / rate;
+            double x = 0.0;
+            for (int h = 1; h <= 12; ++h)
+                x += std::exp(-t * (1.2 + 0.9 * h)) * std::sin(kTwoPi * 261.6255653 * h * t) / h;
+            recording[i] = static_cast<float>(0.5 * x);
+        }
+        const float* channels[1] = { recording.data() };
+        synth->loadSample(dspark::AudioBufferView<const float>(channels, 1, static_cast<int>(recording.size())), rate, 60);
+    };
+    s.processFn = [synth, player](dspark::AudioBufferView<float> b) { player->process(*synth, b); };
+    // The synthesizer's reset() belongs to the audio thread: asked for here,
+    // done at the start of the next block.
+    s.resetFn   = [player]() { player->resetWanted.store(true, std::memory_order_relaxed); };
+    s.setParamFn = [synth, player, first](int index, float value) {
+        switch (index)
+        {
+            case Player::kPattern:
+                player->pattern.store(std::clamp(static_cast<int>(value + 0.5f), 0, 3), std::memory_order_relaxed);
+                return;
+            case Player::kRootNote:
+                player->rootNote.store(std::clamp(static_cast<int>(value + 0.5f), 24, 84), std::memory_order_relaxed);
+                return;
+            case Player::kChord:
+                player->chord.store(std::clamp(static_cast<int>(value + 0.5f), 0, 3), std::memory_order_relaxed);
+                return;
+            case Player::kTempo:
+            {
+                const float bpm = std::clamp(value, 60.0f, 200.0f);
+                player->tempo.store(bpm, std::memory_order_relaxed);
+                synth->setTempo(static_cast<double>(bpm));   // the tempo-synced LFOs follow it
+                return;
+            }
+            case Player::kNoteLength:
+                player->noteLength.store(std::clamp(value, 0.05f, 1.0f), std::memory_order_relaxed);
+                return;
+            case Player::kVelocity:
+                player->velocity.store(std::clamp(value, 0.05f, 1.0f), std::memory_order_relaxed);
+                return;
+            case Player::kInputMix:
+                player->inputMix.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed);
+                return;
+            case Player::kTuning:
+            {
+                // The table is read by each note as it starts: lock free.
+                const std::string scale = synthesizerScale(std::clamp(static_cast<int>(value + 0.5f), 0, 3));
+                dspark::synthesizer::Tuning tuning;
+                if (!scale.empty() && tuning.loadScale(scale)) synth->setTuning(tuning);
+                else synth->clearTuning();
+                return;
+            }
+            case Player::kRootBend:
+                player->rootBend.store(std::clamp(value, -1.0f, 1.0f), std::memory_order_relaxed);
+                return;
+            case Player::kRootPressure:
+                player->rootPressure.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed);
+                return;
+            case Player::kRootTimbre:
+                player->rootTimbre.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed);
+                return;
+            default:
+                break;
+        }
+        // The synthesizer clamps the value to its range and rounds it to its steps.
+        const int param = index - first;
+        if (param >= 0 && param < Synth::kNumParams) synth->setParameter(static_cast<Synth::Param>(param), value);
+    };
+    // Over the scope: the voices sounding after the last block.
+    s.statusFn = [synth]() { return "Voices " + std::to_string(synth->getActiveVoiceCount()); };
+    return s;
 }
 
 // =============================================================================
@@ -2819,6 +3295,8 @@ inline EffectSlot makeSpectralDynamicEQ()
 inline std::vector<EffectSlot> createAllEffects()
 {
     std::vector<EffectSlot> all {
+        // Instrument: first, so that every effect after it in the chain acts on it
+        makeSynthesizer(),
         // Filters
         makeFilterEngine(),
         makeEqualizer(),

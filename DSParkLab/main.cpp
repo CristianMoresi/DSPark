@@ -180,6 +180,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR cmdLine, int)
     }
     dsplab::AudioEngine engine;
     engine.setEffects(&effects);
+    // The audio is up before any file is opened: the Synthesizer slot and the
+    // test tone are heard with no file.
+    engine.startWithoutFile();
     dsplab::Gui gui;
 
     // Main loop

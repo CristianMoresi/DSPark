@@ -31,7 +31,7 @@ if errorlevel 1 (
 :build
 echo Building DSParkLab...
 
-cl /std:c++20 /O2 /W4 /WX- /EHsc /MP /DUNICODE /DNOMINMAX ^
+cl /std:c++20 /O2 /W4 /WX- /EHsc /MP /bigobj /DUNICODE /DNOMINMAX ^
     /I.. /Ivendor /Ivendor/imgui ^
     main.cpp ^
     vendor/imgui/imgui.cpp ^

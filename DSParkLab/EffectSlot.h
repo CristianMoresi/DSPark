@@ -119,6 +119,12 @@ public:
     PublishedFlag enabled;           // Read by the audio thread in process()
     bool selected = false;           // UI: which panel to show
 
+    // True for a slot that makes its own sound (an instrument). While such a
+    // slot is in the chain the engine runs the chain over silence when the
+    // transport is stopped or no file is loaded, so that it is heard. Set by
+    // the factory before any device exists; the audio thread only reads it.
+    bool generatesAudio = false;
+
     // Type-erased processor interface
     std::function<void(const dspark::AudioSpec&)>        prepareFn;
     std::function<void(dspark::AudioBufferView<float>)>  processFn;

@@ -107,9 +107,7 @@
 // the minBLEP path are forced into their callers (DSPARK_OSC_GNU_INLINE).
 // setFrequency() is forced into its caller on every compiler for the same
 // reason: a pitch that moves every sample runs it every sample, and a few
-// statements more in it left a call there (GCC at -O2, MSVC). On MSVC only
-// what every waveform runs goes in line: the triangle's part is a function
-// there (see Oscillator::moveTriangle()).
+// statements more in it left a call there (GCC at -O2, MSVC).
 #if defined(_MSC_VER) && !defined(__clang__)
   #define DSPARK_OSC_OUTLINE DSPARK_NOINLINE
   #define DSPARK_OSC_MSVC_INLINE __forceinline
@@ -193,9 +191,12 @@
   #define DSPARK_OSC_TRIANGLE_APART 0
 #endif
 // getNextSample()'s PolyBLEP triangle works the sample next to an edge out
-// in a function of its own on MSVC (Oscillator::triangleEdgeSample()): the
-// kernel in line there took registers of the caller's per-sample loop, which
-// then loaded its constants again on every sample of every waveform.
+// in a function of its own on MSVC (Oscillator::triangleEdgeSample()): with
+// the kernel in line there, a caller's loop of setFrequency() and
+// getNextSample() loaded the kernel's constants again on every sample of
+// every waveform (5 to 6 % of the sine's sample). GCC and Clang keep it in
+// line: apart, the triangle's own sample cost up to a fifth more at high
+// pitches and no other waveform gained.
 #if defined(_MSC_VER) && !defined(__clang__)
   #define DSPARK_OSC_EDGE_APART 1
 #else
@@ -6438,11 +6439,10 @@ private:
      *         integrator's increment, with the curve's decay where the curve
      *         plays under PolyBLEP, and the state ready for two chains when
      *         the increment, @p held before, has just left single(). In line
-     *         on GCC and Clang. A function of its own on MSVC: in line there,
-     *         its constants took registers of the caller's per-sample loop,
-     *         which then loaded its own again on every sample of every
-     *         waveform. */
-    DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE void moveTriangle(Phase held) noexcept
+     *         like its caller on every compiler: behind a call on MSVC a
+     *         pitch moved every sample cost the triangle 5 to 6 % of its
+     *         sample, and the sine gained 2 to 3 %. */
+    DSPARK_OSC_INLINE void moveTriangle(Phase held) noexcept
     {
         // Under hard sync the integrator runs at the slave rate.
         updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,

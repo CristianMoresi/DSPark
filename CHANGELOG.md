@@ -64,6 +64,28 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Oscillator`, PolyBLEP analog triangle: the factors of the edge kernel
+  that cost the most (its moments and a division) are worked out once per
+  pitch and kept in the object, in the unused half of the integrator's
+  slots (its size does not change), until the increment, the decay or the
+  blend changes. `getNextSample()` takes them at every sample next to an
+  edge; with GCC and MSVC a block at a held pitch takes them before its
+  loop and keeps those of the kernel it works out, so that from the second
+  block of a pitch on none works a kernel out. The samples are the same,
+  bit for bit. Against the kernel worked out at every edge (whose cost the
+  triangle's entry under Fixed gives), the fraction of the time per sample
+  at a held pitch, 440 / 3520 / 14080 Hz: x64 GCC (EPYC 9V74) 0.99 / 0.86 /
+  0.70, arm64 GCC (Neoverse N2) 0.98 / 0.87 / 0.80, Apple M1 (two runs)
+  0.99 / 0.98 to 0.99 / 0.87 to 0.91, MSVC x64 (EPYC 7763 and Xeon 8573C)
+  0.97 to 1.04 / 0.81 to 0.91 / 0.76 to 0.79. Blocks of 16 / 64 / 512 at a
+  held pitch, mean from 110 Hz to 14 kHz: x64 GCC 0.95 / 0.97 / 0.98, arm64
+  GCC 0.95 / 0.98 / 1.00, MSVC x64 0.94 to 0.96 / 0.98 to 1.01 / 0.99 to
+  1.00, Apple M1 0.99 / 0.98 / 0.98 (its blocks work their kernel out as
+  before). A pitch set before every sample works the factors out at every
+  edge as before and stores them besides: 1 to 2 % more with GCC, 1 to 4 %
+  more from 3.5 kHz up on Apple's cores (where that part is a function of
+  its own), 0.99 to 1.01 with MSVC in the quieter of two runs.
+
 - `Oscillator::processBlock()` with frequencies, PolyBLEP saw and pulse by
   the per-sample formula: one pass carries each edge's residual on to the
   sample after it (one quotient an edge where there were two; two still on

@@ -3226,6 +3226,124 @@ DSPARK_TEST(Oscillator_triangle_decay_is_current_after_another_mode)
     EXPECT_EQ(differing, 0L);
 }
 
+// getNextSample() takes the PolyBLEP triangle's kernel from the factors the
+// oscillator keeps of it since its increment, its decay or its blend last
+// changed, and so does a block at a held pitch in the builds whose blocks
+// take them (such a block keeps the factors of the kernel it works out too);
+// a block with frequencies works the kernel out at every edge. Played sample
+// by sample, in blocks of 32 and of 512 samples, and in runs that alternate
+// samples and blocks of several lengths (what one keeps the next takes),
+// after each kind of change that moves any of the three (the pitch within
+// the normalization's anchor and beyond it, and the pitch moved while the
+// oscillator played on the table, the linear shape, another waveform or
+// under hard sync, the sample rate, and the pitch moved by a block with
+// frequencies) the two give the same samples, bit for bit: factors kept past
+// such a change would not.
+DSPARK_TEST(Oscillator_polyblep_triangle_keeps_its_kernel_only_while_it_holds)
+{
+    using Osc = Oscillator<double>;
+    long differing = 0, compared = 0;
+    // The lengths of the runs each way of playing takes in turn (a run of
+    // one sample is a getNextSample() call): sample by sample, blocks of 32
+    // (processBlock()'s own loop at the lowest pitch, the per-sample formula
+    // on the phase grid above it), blocks of 512 (by stretches at the two
+    // lowest pitches), and the three alternated.
+    const std::vector<std::vector<size_t>> ways = { { 1 }, { 32 }, { 512 }, { 1, 1, 1, 32, 1, 1, 512, 1, 64, 1, 16 } };
+    for (const double hz : { 220.0, 1200.0, 3000.0, 9000.0, 15000.0 })
+        for (const std::vector<size_t>& way : ways)
+        {
+            Osc kept, worked;
+            for (Osc* o : { &kept, &worked })
+            {
+                o->prepare(48000.0);
+                o->setWaveform(Osc::Waveform::Triangle);
+                o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                o->setFrequency(hz);
+                o->reset();
+            }
+            double now = hz;
+            // 1024 samples at the pitch as it is: one oscillator by the
+            // paths that keep the kernel, the other through a block with
+            // frequencies.
+            const auto play = [&] {
+                std::vector<double> a(1024), b(1024);
+                const std::vector<double> f(a.size(), now);
+                size_t turn = 0;
+                for (size_t at = 0; at < a.size(); ++turn)
+                {
+                    const size_t run = std::min(way[turn % way.size()], a.size() - at);
+                    if (run == 1) a[at] = kept.getNextSample();
+                    else kept.processBlock(a.data() + at, run);
+                    at += run;
+                }
+                worked.processBlock(b.data(), b.size(), f.data());
+                for (size_t n = 0; n < a.size(); ++n)
+                {
+                    ++compared;
+                    if (a[n] != b[n]) ++differing;
+                }
+            };
+            play();
+            for (int change = 0; change < 9; ++change)
+            {
+                // The pitch each change leaves, never one played before.
+                const double next = change == 0 ? hz * 1.0003
+                                    : change == 7 ? now * 1.0004
+                                    : change == 8 ? hz * 0.93
+                                    : hz * (1.0 + 0.01 * (change * (change % 2 ? 7 : -5)));
+                // A glide to it, for the changes a block with frequencies makes.
+                std::vector<double> glide(64), sink(64);
+                for (size_t n = 0; n < glide.size(); ++n)
+                    glide[n] = now + (next - now) * (static_cast<double>(n + 1) / static_cast<double>(glide.size()));
+                glide.back() = next;
+                for (Osc* o : { &kept, &worked })
+                {
+                    switch (change)
+                    {
+                        case 0:   // within the anchor's window
+                        case 1:   // beyond it
+                            o->setFrequency(next);
+                            break;
+                        case 2:   // while on the correction table
+                            o->setAntiAliasing(Osc::AntiAliasing::MinBLEP);
+                            o->setFrequency(next);
+                            o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                            break;
+                        case 3:   // while drawn as straight segments
+                            o->setTriangleShape(Osc::TriangleShape::Linear);
+                            o->setFrequency(next);
+                            o->setTriangleShape(Osc::TriangleShape::Analog);
+                            break;
+                        case 4:   // while another waveform
+                            o->setWaveform(Osc::Waveform::Saw);
+                            o->setFrequency(next);
+                            o->setWaveform(Osc::Waveform::Triangle);
+                            break;
+                        case 5:   // while under hard sync
+                            o->setSyncRatio(2.5);
+                            o->setFrequency(next);
+                            o->setSyncRatio(0.0);
+                            break;
+                        case 6:   // another sample rate
+                            o->prepare(44100.0);
+                            o->setFrequency(next);
+                            break;
+                        default:   // by a block with frequencies, within the anchor's window (7) and beyond it (8)
+                            o->processBlock(sink.data(), sink.size(), glide.data());
+                            break;
+                    }
+                    o->reset();
+                }
+                now = next;
+                play();
+            }
+        }
+    std::cout << "  PolyBLEP triangle, kernel kept against worked out: " << differing << " of " << compared
+              << " samples differ\n";
+    EXPECT_GT(compared, 0L);
+    EXPECT_EQ(differing, 0L);
+}
+
 // getNextSample() takes its way from one byte kept with the settings (the
 // waveform, the correction, hard sync, the sum of harmonics). After any of
 // them changes and a reset(), it must give what an oscillator set that way

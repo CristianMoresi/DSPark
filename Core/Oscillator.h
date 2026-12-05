@@ -894,7 +894,7 @@ private:
         // kernel besides (see triangleValue()): the other waveforms' stays
         // clear of them, in what it is handed too.
         if constexpr (W == Waveform::Triangle)
-            return triangleValue(ph, inc, inc, triEll_, triBlend_, triNorm_, tri_);
+            return triangleValueHeld(ph, inc);
         else
             return plainValue<W>(ph, inc, pulseWidth_, pulseDc_);
     }
@@ -926,7 +926,7 @@ private:
      *         it had and the increment @p inc. */
     [[nodiscard]] DSPARK_NOINLINE T triangleEdgeSample(Phase ph, Phase inc) noexcept
     {
-        return triangleValue(ph, inc, inc, triEll_, triBlend_, triNorm_, tri_);
+        return triangleValueHeld(ph, inc);
     }
 #endif
 
@@ -983,6 +983,54 @@ private:
         Phase per = 0.0;      ///< 1 / inc: the samples a cycle, which place an edge in its interval.
     };
 
+    /// Whether the part of keptTriangleKernel() that works the factors out
+    /// and keeps them is a function of its own (keepTriangleKernel()), out
+    /// of line, so that a sample next to an edge holds a test, four loads
+    /// and three products of it. Both forms were measured per sample from
+    /// 110 Hz to 14 kHz. In line with GCC: apart, a pitch moved before every
+    /// sample cost 2 to 3 % more at the highest pitches (from 10 kHz on
+    /// x86-64, from 7 kHz on arm64: it then calls the function at every
+    /// edge), and a held one 2 % less in the mean on x86-64 alone. Apart
+    /// with the other compilers: with MSVC the two cost the same in the
+    /// mean, and a held pitch from 5 kHz up 2 to 4 % less apart; on Apple's
+    /// cores a held pitch cost the same either way and one moved before
+    /// every sample 2 to 4 % more apart from 10 kHz up, but the build with
+    /// the part in line ran the triangle's blocks from 1.7 to 7 kHz 7 to
+    /// 19 % slower in two samples (their function the same instruction for
+    /// instruction in both builds, placed elsewhere).
+#if !defined(__GNUC__) || defined(__clang__)
+    static constexpr bool kTriangleKeepApart = true;
+#else
+    static constexpr bool kTriangleKeepApart = false;
+#endif
+    /// Whether a block of the PolyBLEP triangle at a held pitch takes its
+    /// kernel from the factors kept where they stand, before its loop, and
+    /// keeps those of the kernel it works out (see takeKeptKernel() and
+    /// keepKernelOf()): from the second block of a pitch on, none works a
+    /// kernel out. Measured in blocks of 16, 64 and 512 samples from 110 Hz
+    /// to 14 kHz: such a block cost 5, 3 and 2 % less in the mean with GCC
+    /// on x86-64, 3, 2 and 0 % less on arm64 and 3, 1 and 0 % less with
+    /// MSVC, no pitch slower in two samples. With Clang on Apple's cores it
+    /// gained nothing in the mean and the blocks at 7 kHz ran 4 to 6 %
+    /// slower: there, and with Clang elsewhere (not measured), a block works
+    /// its kernel out as before.
+#if (defined(__GNUC__) || defined(_MSC_VER)) && !defined(__clang__)
+    static constexpr bool kTriangleBlocksKeep = true;
+#else
+    static constexpr bool kTriangleBlocksKeep = false;
+#endif
+
+    /// The factors of the kernel that cost the most to work out (the moments
+    /// and a division): what the object keeps of it while its increment,
+    /// its decay and its blend hold (see keptTriangleKernel()).
+    struct TriangleKept
+    {
+        Phase after = 0.0;    ///< TriangleKernel::after.
+        Phase before = 0.0;   ///< TriangleKernel::before.
+        Phase k0 = 0.0;       ///< Half TriangleKernel::k0.
+        Phase per = 0.0;      ///< TriangleKernel::per.
+    };
+
     /// What stands for the kernel where a block's waveform is not the
     /// triangle (see polyStretches()).
     struct NoKernel {};
@@ -1018,6 +1066,175 @@ private:
         kn.k1 = 2.0 * (lam * (1.0 - k0) - ell);
         kn.per = 1.0 / inc;
         return kn;
+    }
+
+    /** @brief The factors of triangleKernel() an oscillator keeps (see
+     *         keptTriangleKernel()), @p lam the decay over a sample
+     *         @p ell @p inc. */
+    [[nodiscard]] static DSPARK_OSC_INLINE TriangleKept triangleKeptAt(Phase inc, Phase ell, Phase blend,
+                                                                      Phase lam) noexcept
+    {
+        TriangleKept kept;
+        const Phase lead = (3.0 - blend) * lam;
+        Phase tail = (3.0 - 3.0 * blend) * lam;
+        DSPARK_OSC_ROUNDED(tail);
+        Phase square = lead * lam;
+        DSPARK_OSC_ROUNDED(square);
+        Phase k0 = ell * (1.0 - inc) * lam * triangleMoment(lam * lam, blend);
+        DSPARK_OSC_ROUNDED(k0);
+        kept.after = square - tail;
+        kept.before = -(square + tail);
+        kept.k0 = k0;
+        kept.per = 1.0 / inc;
+        return kept;
+    }
+
+    /** @brief triangleKernel() from the factors @p kept of it: the ones
+     *         left take three products. */
+    [[nodiscard]] static DSPARK_OSC_INLINE TriangleKernel triangleKernelOf(Phase ell, Phase blend, Phase lam,
+                                                                          const TriangleKept& kept) noexcept
+    {
+        TriangleKernel kn;
+        Phase first = ((3.0 - blend) * lam) * (1.0 / 6.0);
+        DSPARK_OSC_ROUNDED(first);
+        kn.lam = lam;
+        kn.lead = first;
+        kn.after = kept.after;
+        kn.before = kept.before;
+        kn.k0 = kept.k0 + kept.k0;
+        kn.k1 = 2.0 * (lam * (1.0 - kept.k0) - ell);
+        kn.per = kept.per;
+        return kn;
+    }
+
+    /**
+     * @brief triangleKernel() at the oscillator's own increment @p inc
+     *        (phaseInc_), decay and blend, the same values bit for bit: the
+     *        factors that cost the most are worked out by the first sample
+     *        next to an edge after any of the three has changed and kept in
+     *        the integrator's slots (see TriangleStateOf) for the samples
+     *        after it.
+     *
+     * getNextSample() takes the kernel from here. A block at a held pitch
+     * takes the factors kept where they stand and keeps those of the
+     * kernel it works out where kTriangleBlocksKeep says so (see
+     * takeKeptKernel() and keepKernelOf()); elsewhere it works its own out
+     * once, at its first sample next to an edge, and neither reads nor
+     * writes what is kept. A block with frequencies works a kernel out at
+     * every edge, as a pitch moved before every sample makes this do, and
+     * leaves nothing kept.
+     */
+    [[nodiscard]] DSPARK_OSC_INLINE TriangleKernel keptTriangleKernel(Phase inc) noexcept
+    {
+        if constexpr (kTriangleKeepApart)
+        {
+            if (!triKept_) [[unlikely]] keepTriangleKernel(inc);
+            const Phase ell = triEll_;
+            const Phase blend = triBlend_;
+            const Phase lam = ell * inc;
+            TriangleKept kept;
+            kept.after = tri_.keptAfter;
+            kept.before = tri_.keptBefore;
+            kept.k0 = tri_.keptK0;
+            kept.per = tri_.keptPer;
+            return triangleKernelOf(ell, blend, lam, kept);
+        }
+        else
+        {
+            const Phase ell = triEll_;
+            const Phase blend = triBlend_;
+            const Phase lam = ell * inc;
+            TriangleKept kept;
+            if (triKept_)
+            {
+                kept.after = tri_.keptAfter;
+                kept.before = tri_.keptBefore;
+                kept.k0 = tri_.keptK0;
+                kept.per = tri_.keptPer;
+            }
+            else
+            {
+                kept = triangleKeptAt(inc, ell, blend, lam);
+                tri_.keptAfter = kept.after;
+                tri_.keptBefore = kept.before;
+                tri_.keptK0 = kept.k0;
+                tri_.keptPer = kept.per;
+                triKept_ = true;
+            }
+            return triangleKernelOf(ell, blend, lam, kept);
+        }
+    }
+
+    /** @brief Works the factors keptTriangleKernel() keeps out at the
+     *         increment @p inc and keeps them: out of line, once a change
+     *         of pitch (see kTriangleKeepApart). */
+    DSPARK_NOINLINE void keepTriangleKernel(Phase inc) noexcept
+    {
+        const Phase ell = triEll_;
+        const Phase blend = triBlend_;
+        const TriangleKept kept = triangleKeptAt(inc, ell, blend, ell * inc);
+        tri_.keptAfter = kept.after;
+        tri_.keptBefore = kept.before;
+        tri_.keptK0 = kept.k0;
+        tri_.keptPer = kept.per;
+        triKept_ = true;
+    }
+
+    /** @brief A block's kernel at the increment @p inc (phaseInc_) from the
+     *         factors kept, where they stand: @p kn takes it and @p known
+     *         says so (see kTriangleBlocksKeep). */
+    DSPARK_OSC_INLINE void takeKeptKernel([[maybe_unused]] Phase inc, [[maybe_unused]] TriangleKernel& kn,
+                                          [[maybe_unused]] bool& known) noexcept
+    {
+        if constexpr (kTriangleBlocksKeep)
+        {
+            if (!triKept_) return;
+            const Phase ell = triEll_;
+            const Phase blend = triBlend_;
+            TriangleKept kept;
+            kept.after = tri_.keptAfter;
+            kept.before = tri_.keptBefore;
+            kept.k0 = tri_.keptK0;
+            kept.per = tri_.keptPer;
+            kn = triangleKernelOf(ell, blend, ell * inc, kept);
+            known = true;
+        }
+    }
+
+    /** @brief Keeps the factors of the kernel @p kn that a block worked out
+     *         at the oscillator's own increment (half its k0 is the factor
+     *         itself, exactly; see kTriangleBlocksKeep). */
+    DSPARK_OSC_INLINE void keepKernelOf([[maybe_unused]] const TriangleKernel& kn) noexcept
+    {
+        if constexpr (kTriangleBlocksKeep)
+        {
+            tri_.keptAfter = kn.after;
+            tri_.keptBefore = kn.before;
+            tri_.keptK0 = 0.5 * kn.k0;
+            tri_.keptPer = kn.per;
+            triKept_ = true;
+        }
+    }
+
+    /**
+     * @brief triangleValue() for getNextSample(): at the oscillator's own
+     *        increment @p inc, which the step into the sample took too, with
+     *        the kernel from keptTriangleKernel().
+     */
+    [[nodiscard]] DSPARK_OSC_INLINE T triangleValueHeld(Phase ph, Phase inc) noexcept
+    {
+        const bool high = ph < 0.5;
+        const Phase level = high ? 1.0 : -1.0;
+        // The phase within its half (exact).
+        const Phase r = high ? ph : ph - 0.5;
+        Phase raw = level;
+        Phase shape = 0.0;
+        if ((r < inc) | (r > 0.5 - inc)) [[unlikely]]
+        {
+            Phase carry = -1.0;
+            triangleCorners<true>(r, inc, inc, keptTriangleKernel(inc), level, carry, raw, shape);
+        }
+        return triangleOutOf(raw, shape, inc, triNorm_, tri_);
     }
 
     /**
@@ -1057,7 +1274,7 @@ private:
         if ((r < in) | (r > 0.5 - inc)) [[unlikely]]
         {
             Phase carry = -1.0;
-            triangleCorners(r, inc, in, triangleKernel(inc, ell, blend), level, carry, raw, shape);
+            triangleCorners<false>(r, inc, in, triangleKernel(inc, ell, blend), level, carry, raw, shape);
         }
         return triangleOutOf(raw, shape, inc, norm, tri);
     }
@@ -1093,7 +1310,7 @@ private:
         const Phase r = high ? ph : ph - 0.5;
         raw = level;
         shape = 0.0;
-        if ((r < inc) | (r > 0.5 - inc)) [[unlikely]] triangleCorners(r, inc, inc, kn, level, carry, raw, shape);
+        if ((r < inc) | (r > 0.5 - inc)) [[unlikely]] triangleCorners<false>(r, inc, inc, kn, level, carry, raw, shape);
         else carry = -1.0;
     }
 
@@ -1139,13 +1356,16 @@ private:
      *
      * The quotients are products by the samples a cycle (1 / inc, in the
      * kernel; 1 / in for a sample after an edge that has to place it
-     * itself). The sample after an edge multiplies the same numerator by
+     * itself, which getNextSample() takes from the kernel too, its step
+     * into the sample having taken the sample's own increment: Same). The
+     * sample after an edge multiplies the same numerator by
      * the same reciprocal as the sample before it (r - (0.5 - inc) there is
      * r + inc - 0.5 here, exactly on the grid): a block hands the quotient
      * on in @p carry (negative for none), and leaves there this sample's d
      * when it lies before an edge, so that a block at a held pitch divides
      * once.
      */
+    template <bool Same>
     static DSPARK_OSC_INLINE void triangleCorners(Phase r, Phase inc, Phase in, const TriangleKernel& kn, Phase level,
                                                   Phase& carry, Phase& raw, Phase& shape) noexcept
     {
@@ -1155,7 +1375,9 @@ private:
             Phase past = carry;
             if (past < 0.0)
             {
-                past = r * (1.0 / in);
+                Phase perIn = kn.per;
+                if constexpr (!Same) perIn = 1.0 / in;
+                past = r * perIn;
                 DSPARK_OSC_ROUNDED(past);
             }
             const Phase q = 1.0 - past;
@@ -1509,6 +1731,7 @@ private:
         // kernel is an empty object in the other waveforms' block.)
         [[maybe_unused]] std::conditional_t<W == Waveform::Triangle, TriangleKernel, NoKernel> kn;
         [[maybe_unused]] bool known = false;
+        if constexpr (W == Waveform::Triangle) takeKeptKernel(inc, kn, known);
         [[maybe_unused]] Phase carry = -1.0;
         [[maybe_unused]] Phase aheadRaw = 0.0, aheadShape = 0.0;
         [[maybe_unused]] Phase nextRaw = 0.0, nextShape = 0.0;
@@ -1565,6 +1788,7 @@ private:
                     {
                         kn = triangleKernel(inc, ell, blend);
                         known = true;
+                        keepKernelOf(kn);
                     }
                     carry = -1.0;
                     aheadAt = first;
@@ -1598,6 +1822,7 @@ private:
                     {
                         kn = triangleKernel(inc, ell, blend);
                         known = true;
+                        keepKernelOf(kn);
                     }
                     out[k] = triangleValueIn(ph, inc, kn, carry, norm, tri);
                 }
@@ -1716,6 +1941,7 @@ private:
             const std::uint64_t window = du + du;
             TriangleKernel kn;
             bool known = false;
+            takeKeptKernel(inc, kn, known);
             Phase carry = -1.0;
             for (int i = 0; i < n; ++i)
             {
@@ -1729,8 +1955,9 @@ private:
                     {
                         kn = triangleKernel(inc, triEll_, triBlend_);
                         known = true;
+                        keepKernelOf(kn);
                     }
-                    triangleCorners(phaseOf(u & (kHalf - 1)), inc, inc, kn, level, carry, raw, shape);
+                    triangleCorners<false>(phaseOf(u & (kHalf - 1)), inc, inc, kn, level, carry, raw, shape);
                 }
                 out[i] = triangleOutOf(raw, shape, inc, norm, tri);
                 u = next;
@@ -1899,7 +2126,7 @@ private:
         blockUnits_ = u;
         blockPhase_ = phaseOf(u);
         phase_ = blockPhase_;
-        if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+        if constexpr (W == Waveform::Triangle) tri_.take(tri);
     }
 
     /**
@@ -1960,7 +2187,7 @@ private:
             }
         }
         phase_ = phaseOf((u + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1));
-        if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+        if constexpr (W == Waveform::Triangle) tri_.take(tri);
     }
 
     /** @brief The PolyBLEP block for the waveform W on the way polyWay()
@@ -2020,7 +2247,7 @@ private:
                 blockUnits_ = u;
                 blockPhase_ = phaseOf(u);
                 phase_ = blockPhase_;
-                if constexpr (W == Waveform::Triangle) tri_ = TriangleState(tri);
+                if constexpr (W == Waveform::Triangle) tri_.take(tri);
             }
         }
     }
@@ -2175,7 +2402,7 @@ private:
                 TriangleRun tri(tri_);
                 triangleRun(tri, out, 0, static_cast<int>(q), inc, triNorm_, inc > kTriangleSingleInc,
                             [level](int) noexcept { return level; });
-                tri_ = TriangleState(tri);
+                tri_.take(tri);
                 break;
             }
         }
@@ -2597,10 +2824,11 @@ private:
             Phase raw = level;
             Phase shape = 0.0;
             if (nearEdge) [[unlikely]]
-                triangleCorners(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
-                                triangleKernel(inc, triEllNear(nr.ell, nr.ellSlope, nr.ellCurve, static_cast<Phase>(off)),
-                                               nr.blend),
-                                level, carry, raw, shape);
+                triangleCorners<false>(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
+                                       triangleKernel(inc, triEllNear(nr.ell, nr.ellSlope, nr.ellCurve,
+                                                                      static_cast<Phase>(off)),
+                                                      nr.blend),
+                                       level, carry, raw, shape);
             else
                 carry = -1.0;
             const double y = Single ? tri.single(inc, 1.0 - inc, raw) : tri.step(inc, 1.0 - inc, raw);
@@ -2757,7 +2985,7 @@ private:
             {
                 // What updateTriNormAt() would have left for the sample before.
                 if (e > 0) keepTriNorm(phaseOf(du[e - 1]), norm);
-                tri_ = TriangleState(tri);
+                tri_.take(tri);
             }
             phase_ = phaseOf(u);
             out[e] = movingTableEdge<W>(f[e], du[e]);
@@ -2776,7 +3004,7 @@ private:
         takeMovingLast(f[count - 1], du[count - 1]);
         if constexpr (W == Waveform::Triangle)
         {
-            tri_ = TriangleState(tri);
+            tri_.take(tri);
             keepTriNorm(phaseInc_, norm);
         }
         return count;
@@ -2833,7 +3061,7 @@ private:
             const std::uint64_t lag = unitsOnGrid(phaseInc_);
             u = single ? movingTriangleRun<true>(out + i, count, u, lag, du, tri, nr, norm)
                        : movingTriangleRun<false>(out + i, count, u, lag, du, tri, nr, norm);
-            tri_ = TriangleState(tri);
+            tri_.take(tri);
             phase_ = phaseOf(u);
             takeMovingLast(f[m - 1], du[m - 1]);
             keepTriNorm(phaseInc_, norm);
@@ -2885,7 +3113,7 @@ private:
         phaseInc_ = inc;
         frequency_ = freq;
         sawDelay_ = static_cast<T>(2.0 * inc * blepDelay_);
-        tri_ = TriangleState(tri);
+        tri_.take(tri);
     }
 
     /** @brief polyBlep()'s residual of a sample just before an edge at its
@@ -3577,6 +3805,32 @@ private:
             out[i] = getNextSample();
     }
 
+    /// The values of the triangle's integrator (see TriangleStateOf) as a
+    /// block's loop keeps them, in registers.
+    template <bool Apart, class Unused = void>
+    struct TriangleSlots
+    {
+        double last = 0.0;     ///< y[n-1], the integrator's output.
+        double before = 0.0;   ///< y[n-2].
+        double carry = 0.0;    ///< inc[n-1] x[n-1].
+        double leak = 1.0;     ///< a[n-1].
+    };
+    /// And as the object keeps them: 16 bytes a value, and in the other half
+    /// of each slot a factor of the PolyBLEP triangle's kernel (see
+    /// keptTriangleKernel()).
+    template <class Unused>
+    struct TriangleSlots<true, Unused>
+    {
+        alignas(16) double last = 0.0;     ///< y[n-1], the integrator's output.
+        double keptAfter = 0.0;            ///< TriangleKept::after.
+        alignas(16) double before = 0.0;   ///< y[n-2].
+        double keptBefore = 0.0;           ///< TriangleKept::before.
+        alignas(16) double carry = 0.0;    ///< inc[n-1] x[n-1].
+        double keptK0 = 0.0;               ///< TriangleKept::k0.
+        alignas(16) double leak = 1.0;     ///< a[n-1].
+        double keptPer = 0.0;              ///< TriangleKept::per.
+    };
+
     /**
      * @brief The triangle's leaky integrator, y[n] = a[n] y[n-1] + inc[n] x[n]
      *        with a = 1 - inc, taken from the value two samples back:
@@ -3601,29 +3855,38 @@ private:
      * store leaves the next sample loading half of it, which processors
      * forward from the store late; on GCC the triangle's sample cost an
      * eighth more that way. A block's loop works on a compact copy
-     * (TriangleRun) that stays in registers.
+     * (TriangleRun) that stays in registers. The other half of each of the
+     * object's slots keeps a factor of the PolyBLEP triangle's kernel (see
+     * keptTriangleKernel()): read by a sample next to an edge, written by
+     * the first of them after the pitch has changed, and so never paired
+     * with the integrator's stores.
      */
     template <bool Apart>
-    struct TriangleStateOf
+    struct TriangleStateOf : TriangleSlots<Apart>
     {
-        static constexpr std::size_t kSlot = Apart ? 16 : alignof(double);
-        alignas(kSlot) double last = 0.0;     ///< y[n-1], the integrator's output.
-        alignas(kSlot) double before = 0.0;   ///< y[n-2].
-        alignas(kSlot) double carry = 0.0;    ///< inc[n-1] x[n-1].
-        alignas(kSlot) double leak = 1.0;     ///< a[n-1].
-
         TriangleStateOf() = default;
         template <bool Other>
         explicit TriangleStateOf(const TriangleStateOf<Other>& s) noexcept
-            : last(s.last), before(s.before), carry(s.carry), leak(s.leak)
         {
+            take(s);
+        }
+
+        /** @brief The integrator's values of @p s; whatever else this one
+         *         keeps stays as it is. */
+        template <bool Other>
+        DSPARK_OSC_INLINE void take(const TriangleStateOf<Other>& s) noexcept
+        {
+            this->last = s.last;
+            this->before = s.before;
+            this->carry = s.carry;
+            this->leak = s.leak;
         }
 
         /** @brief The next output for the increment @p inc, its leak @p leakNow
          *         (1 - inc) and the drive @p x. */
         [[nodiscard]] DSPARK_OSC_INLINE double step(double inc, double leakNow, double x) noexcept
         {
-            double decay = leakNow * leak;
+            double decay = leakNow * this->leak;
             DSPARK_OSC_ROUNDED(decay);
             return steady(inc, leakNow, decay, x);
         }
@@ -3636,8 +3899,8 @@ private:
         {
             double drive = inc * x;
             DSPARK_OSC_ROUNDED(drive);
-            const double out = leakNow * last + drive;
-            last = out;
+            const double out = leakNow * this->last + drive;
+            this->last = out;
             return out;
         }
 
@@ -3647,14 +3910,14 @@ private:
         {
             double drive = inc * x;
             DSPARK_OSC_ROUNDED(drive);
-            double carried = leakNow * carry;
+            double carried = leakNow * this->carry;
             DSPARK_OSC_ROUNDED(carried);
             const double fresh = carried + drive;
-            const double out = decay * before + fresh;
-            before = last;
-            last = out;
-            carry = drive;
-            leak = leakNow;
+            const double out = decay * this->before + fresh;
+            this->before = this->last;
+            this->last = out;
+            this->carry = drive;
+            this->leak = leakNow;
             return out;
         }
 
@@ -3662,9 +3925,9 @@ private:
          *         recursion would, after `last` was set from elsewhere. */
         void align(double inc) noexcept
         {
-            leak = 1.0 - inc;
-            carry = 0.0;
-            before = last / leak;
+            this->leak = 1.0 - inc;
+            this->carry = 0.0;
+            this->before = this->last / this->leak;
         }
     };
     using TriangleState = TriangleStateOf<true>;
@@ -4106,7 +4369,7 @@ private:
                 const T level = high ? T(1) : T(-1);
                 triangleRun(tri, out, 0, n, phaseInc_, triNorm_, false,
                             [level, slots](int k) noexcept { return static_cast<double>(level + slots[k]); });
-                tri_ = TriangleState(tri);
+                tri_.take(tri);
                 break;
             }
             case Waveform::Sine:
@@ -4332,7 +4595,7 @@ private:
                     if (to > begun) begun = to;
                     if (c < cuts) from = cutUnits[c];
                 }
-                tri_ = TriangleState(tri);
+                tri_.take(tri);
                 break;
             }
             case Waveform::Sine:
@@ -4439,7 +4702,7 @@ private:
                 const double drive = static_cast<double>(ph < 0.5 ? T(1) : T(-1));
                 triangleRun(tri, out, 0, static_cast<int>(q), inc, triNorm_, false,
                             [drive](int) noexcept { return drive; });
-                tri_ = TriangleState(tri);
+                tri_.take(tri);
                 break;
             }
             case Waveform::Sine:
@@ -6548,13 +6811,20 @@ private:
             }
             triNorm_ = triNormNear(triAnchorNorm_, triNormSlope_, static_cast<T>(off));
             if (decay)
+            {
                 triEll_ = triEllNear(triAnchorEll_, static_cast<Phase>(triEllSlope_),
                                      static_cast<Phase>(triEllCurve_), off);
+                triKept_ = false;
+            }
         }
         else
         {
             triNorm_ = T(4);
-            if (decay) triEll_ = 1.0;
+            if (decay)
+            {
+                triEll_ = 1.0;
+                triKept_ = false;
+            }
         }
     }
 
@@ -6577,6 +6847,7 @@ private:
                       ? triEllNear(triAnchorEll_, static_cast<Phase>(triEllSlope_), static_cast<Phase>(triEllCurve_),
                                    (inc - triAnchorInc_) * kGridUnits)
                       : 1.0;
+        triKept_ = false;
     }
 
     /** @brief The decay as PolyBLEP keeps it, for a correction that has just
@@ -6727,6 +6998,7 @@ private:
         const Phase leak = 1.0 - inc;
         triEllCurve_ = static_cast<float>(0.5 * (1.0 / (leak * leak) + 4.0 * dLnQ) / (inc * kGridUnits * kGridUnits));
         triBlend_ = triangleBlendAt(inc, 1.0 / invSampleRate_);
+        triKept_ = false;
     }
 
     // Read or written on every sample: together at the front of the object,
@@ -6741,6 +7013,7 @@ private:
     int      corrHead_   = 0;        ///< Slot of the next output sample (see corr_).
     int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
     bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
+    bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
     bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().

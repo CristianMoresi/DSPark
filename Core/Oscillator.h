@@ -6411,24 +6411,42 @@ private:
         // setWaveform() and seedTriangle() refresh it when it is next needed,
         // from the same pure function of the increment. (The linear triangle
         // reads neither, but keeps them current at no cost to the analog
-        // curve's test here.) The curve's decay and the choice between one
-        // chain and two are PolyBLEP's alone (see updateTriNormAt() and
-        // crossTriangleSingle()): on the correction table a change of pitch
-        // works out neither, and the segments do without the decay.
+        // curve's test here.) The curve's decay is read by the analog curve
+        // under PolyBLEP alone, which keeps it out of line (see
+        // moveTriCurve()): a change of pitch on the correction table or of
+        // the linear triangle runs the statements it ran before the decay
+        // existed, and setFrequency() stays as small for them.
         if (waveform_ == Waveform::Triangle)
         {
-            // Under hard sync the integrator runs at the slave rate.
-            const Phase inc = syncOn_ ? slaveInc_ : phaseInc_;
-            if (antiAliasing_ == AntiAliasing::PolyBLEP)
+            if (antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_)
             {
-                updateTriNormAt(inc, !lineShape_);
-                if (held > kTriangleSingleInc && !(phaseInc_ > kTriangleSingleInc)) tri_.align(phaseInc_);
+                moveTriCurve(held);
             }
             else
             {
-                updateTriNormAt(inc, false);
+                moveTriNorm();
+                crossTriangleSingle(held, antiAliasing_);
             }
         }
+    }
+
+    /** @brief updatePhaseInc() for the Triangle without the curve's decay
+     *         (the correction table, the linear triangle): the
+     *         normalization at the integrator's increment. */
+    void moveTriNorm() noexcept
+    {
+        // Under hard sync the integrator runs at the slave rate.
+        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, false);
+    }
+
+    /** @brief updatePhaseInc() for the analog curve under PolyBLEP, out of
+     *         line: the normalization with the curve's decay, and the state
+     *         ready for two chains when the increment, @p held before, has
+     *         just left single(). */
+    DSPARK_NOINLINE void moveTriCurve(Phase held) noexcept
+    {
+        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, true);
+        crossTriangleSingle(held, antiAliasing_);
     }
 
     /** @brief The slave's increment, the synced square's DC and the sync state

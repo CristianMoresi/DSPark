@@ -16,6 +16,12 @@
 // - startWithoutFile(): interface thread, once, after setEffects(). It brings
 //   the device up before any file is opened, so that the test tone and an
 //   instrument in the chain are heard with no file.
+// - listOutputDevices(), setOutput(), getOutput(), getOutputStatus(),
+//   getOutputNote(), isOutputRunning(), getOutputReading(),
+//   resetOutputCounts(): interface thread only. setOutput() closes the
+//   device before it opens the next one, so the block in flight drains first.
+//   The output's counts are written by the audio thread alone and read here
+//   (see OutputMonitor.h).
 // - Every readout -- isLoading(), isPlaying(), isLooping(), isBypassed(),
 //   hasFile(), getPosition(), getDurationSeconds(), getSampleRate(),
 //   getChannels(), getFilePath(), getSpec(), getPeakL(), getPeakR(),
@@ -65,6 +71,7 @@
 
 #include "../DSPark.h"
 #include "EffectSlot.h"
+#include "OutputMonitor.h"
 
 #define MINIAUDIO_IMPLEMENTATION
 #include "vendor/miniaudio.h"
@@ -73,10 +80,15 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -98,10 +110,11 @@ public:
         // this object.
         if (loadThread_.joinable()) loadThread_.join();
 
-        if (deviceInit_)
+        closeDevice();
+        if (contextInit_)
         {
-            ma_device_uninit(&device_);
-            deviceInit_ = false;
+            ma_context_uninit(&context_);
+            contextInit_ = false;
         }
     }
 
@@ -239,9 +252,10 @@ public:
 
     // --- Audio with no file -------------------------------------------------
 
-    /// Brings the audio device up at 48 kHz before any file is opened, so that
-    /// the test tone and a slot that makes its own sound (an instrument) are
-    /// heard with no file. Interface thread, once, after setEffects(); it does
+    /// Brings the audio device up at 48 kHz (in exclusive mode, at the
+    /// device's own rate) before any file is opened, so that the test tone and
+    /// a slot that makes its own sound (an instrument) are heard with no file.
+    /// Interface thread, once, after setEffects() and setOutput(); it does
     /// nothing when a device, a file or a load already exists. A file loaded
     /// later brings its own rate (finalizeLoad()).
     void startWithoutFile()
@@ -250,6 +264,122 @@ public:
             return;
         prepareChain(48000.0);
         initDevice();
+    }
+
+    // --- Output device ------------------------------------------------------
+    //
+    // The output is chosen by name (empty: the system's default device), in
+    // shared or exclusive mode, with the block the device asks for at a time.
+    // In shared mode the system's mixer takes the sound and converts its rate
+    // to the device's. Exclusive mode gives the device to this program alone:
+    // the mixer leaves the path, and the device runs at the rate and format
+    // its own settings in the system give it. With no file open the chain then
+    // runs at that rate; a file at another rate plays in shared mode instead,
+    // and getOutputNote() says why. Every block the device asks for runs on a
+    // thread registered as "Pro Audio" with the system's scheduler.
+
+    struct OutputSettings
+    {
+        std::string device;                ///< Name of the device; empty for the default.
+        bool        exclusive = false;     ///< Exclusive mode, else shared.
+        int         blockFrames = kBlockSize;   ///< Frames the device asks for at a time.
+    };
+
+    /// The block sizes offered, in frames.
+    static constexpr std::array<int, 5> kBlockChoices { 128, 256, 512, 1024, 2048 };
+
+    struct OutputReading
+    {
+        int    dropouts = 0;       ///< Moments the output fell behind real time.
+        double lostMs = 0.0;       ///< The time they lost.
+        double worstBlockMs = 0.0; ///< The longest a block took to render.
+        double blockMs = 0.0;      ///< The length of a block.
+    };
+
+    /// The names of the output devices the system offers now.
+    [[nodiscard]] std::vector<std::string> listOutputDevices()
+    {
+        std::vector<std::string> names;
+        if (!ensureContext()) return names;
+        ma_device_info* infos = nullptr;
+        ma_uint32 count = 0;
+        if (ma_context_get_devices(&context_, &infos, &count, nullptr, nullptr) != MA_SUCCESS)
+            return names;
+        for (ma_uint32 i = 0; i < count; ++i)
+            names.emplace_back(infos[i].name);
+        return names;
+    }
+
+    /// Chooses the output. A running device is closed (its block in flight
+    /// drains) and the new one opened at once; before the first device, or
+    /// while a file loads, the choice waits for the device to open.
+    void setOutput(const OutputSettings& settings)
+    {
+        output_ = settings;
+        if (std::find(kBlockChoices.begin(), kBlockChoices.end(), output_.blockFrames) == kBlockChoices.end())
+            output_.blockFrames = kBlockSize;
+        if (outputOpened_ && !isLoading())
+            initDevice();
+    }
+
+    [[nodiscard]] const OutputSettings& getOutput() const noexcept { return output_; }
+    /// The device that plays, its mode, rate, format and buffer.
+    [[nodiscard]] const std::string& getOutputStatus() const noexcept { return outputStatus_; }
+    /// Why the output differs from the choice (empty when it does not).
+    [[nodiscard]] const std::string& getOutputNote() const noexcept { return outputNote_; }
+
+    /// False when no device runs, or when the system stopped it (a device
+    /// removed, for one).
+    [[nodiscard]] bool isOutputRunning() const noexcept
+    {
+        return deviceInit_ && ma_device_get_state(&device_) == ma_device_state_started;
+    }
+
+    [[nodiscard]] OutputReading getOutputReading() const noexcept
+    {
+        OutputReading r;
+        r.dropouts = monitor_.dropouts();
+        r.lostMs = monitor_.lostSeconds() * 1000.0;
+        r.worstBlockMs = monitor_.worstBlockSeconds() * 1000.0;
+        r.blockMs = fileSampleRate_ > 0.0 ? 1000.0 * output_.blockFrames / fileSampleRate_ : 0.0;
+        return r;
+    }
+
+    /// The output's counts back to zero (the audio thread adopts it at its next block).
+    void resetOutputCounts() noexcept { monitor_.requestReset(); }
+
+    /// The settings saveOutputSettings() wrote to this file, or the defaults
+    /// when there is none.
+    [[nodiscard]] static OutputSettings loadOutputSettings(const std::filesystem::path& file)
+    {
+        OutputSettings s;
+        if (file.empty()) return s;
+        std::ifstream in(file, std::ios::binary);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+            if (key == "device") s.device = value;
+            else if (key == "exclusive") s.exclusive = value == "1";
+            else if (key == "block") s.blockFrames = std::atoi(value.c_str());
+        }
+        if (std::find(kBlockChoices.begin(), kBlockChoices.end(), s.blockFrames) == kBlockChoices.end())
+            s.blockFrames = kBlockSize;
+        return s;
+    }
+
+    /// Writes the settings for loadOutputSettings(), creating the folder.
+    static void saveOutputSettings(const std::filesystem::path& file, const OutputSettings& s)
+    {
+        if (file.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(file.parent_path(), ec);
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << "device=" << s.device << "\nexclusive=" << (s.exclusive ? 1 : 0)
+            << "\nblock=" << s.blockFrames << "\n";
     }
 
     // --- Bypass (A/B) -------------------------------------------------------
@@ -501,8 +631,10 @@ private:
 
     /// Sets everything the audio thread renders with for a sample rate: the
     /// work buffer, the analyzer, the meter and the effect chain. Interface
-    /// thread, and only while no device is running (see finalizeLoad()).
-    void prepareChain(double sampleRate)
+    /// thread, and only while no device is running (see finalizeLoad()). The
+    /// slots take their defaults, or keep the values they have when the rate
+    /// changes under them (keepValues: the output moved to another device).
+    void prepareChain(double sampleRate, bool keepValues = false)
     {
         fileSampleRate_ = sampleRate;
 
@@ -525,7 +657,8 @@ private:
             for (auto& e : *effects_)
             {
                 e.prepare(spec_);
-                e.applyAllDefaults();
+                if (keepValues) e.applyCurrentValues();
+                else            e.applyAllDefaults();
             }
         }
     }
@@ -543,7 +676,21 @@ private:
 
     // --- Audio callback (runs on audio thread) ------------------------------
 
-    static void audioCallback(ma_device* device, void* output, const void*, ma_uint32 frameCount)
+    /// Seconds on the steady clock the output monitor measures against.
+    [[nodiscard]] static double nowSeconds() noexcept
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static void audioCallback(ma_device* device, void* output, const void* input, ma_uint32 frameCount)
+    {
+        auto* self = static_cast<AudioEngine*>(device->pUserData);
+        self->monitor_.blockStarted(nowSeconds(), static_cast<int>(frameCount));
+        renderOutput(device, output, input, frameCount);
+        self->monitor_.blockEnded(nowSeconds());
+    }
+
+    static void renderOutput(ma_device* device, void* output, const void*, ma_uint32 frameCount)
     {
         auto* self = static_cast<AudioEngine*>(device->pUserData);
         auto* out  = static_cast<float*>(output);
@@ -778,27 +925,152 @@ private:
 
     // --- Device init --------------------------------------------------------
 
-    void initDevice()
+    /// The WASAPI context every device opens on, made once. Interface thread.
+    bool ensureContext()
+    {
+        if (contextInit_) return true;
+        const ma_backend backends[] = { ma_backend_wasapi };
+        contextInit_ = ma_context_init(backends, 1, nullptr, &context_) == MA_SUCCESS;
+        return contextInit_;
+    }
+
+    /// Closes the device, if one is open: its thread finishes its block first.
+    void closeDevice()
     {
         if (deviceInit_)
         {
             ma_device_uninit(&device_);
             deviceInit_ = false;
         }
+    }
 
+    /// The identifier of the output device of that name, if the system offers one.
+    bool findDevice(const std::string& name, ma_device_id& id)
+    {
+        if (!ensureContext()) return false;
+        ma_device_info* infos = nullptr;
+        ma_uint32 count = 0;
+        if (ma_context_get_devices(&context_, &infos, &count, nullptr, nullptr) != MA_SUCCESS)
+            return false;
+        for (ma_uint32 i = 0; i < count; ++i)
+            if (name == infos[i].name)
+            {
+                id = infos[i].id;
+                return true;
+            }
+        return false;
+    }
+
+    /// Opens the playback device at the chain's rate, without starting it.
+    ma_result openDevice(const ma_device_id* id, bool exclusive)
+    {
         ma_device_config config = ma_device_config_init(ma_device_type_playback);
-        config.playback.format   = ma_format_f32;
-        config.playback.channels = 2;                        // chain is always stereo
-        config.sampleRate        = static_cast<ma_uint32>(fileSampleRate_);
-        config.dataCallback      = audioCallback;
-        config.pUserData         = this;
-        config.periodSizeInFrames = kBlockSize;
+        config.playback.pDeviceID = id;
+        config.playback.format    = ma_format_f32;
+        config.playback.channels  = 2;                        // chain is always stereo
+        config.playback.shareMode = exclusive ? ma_share_mode_exclusive : ma_share_mode_shared;
+        config.sampleRate         = static_cast<ma_uint32>(fileSampleRate_);
+        config.periodSizeInFrames = static_cast<ma_uint32>(output_.blockFrames);
+        config.dataCallback       = audioCallback;
+        config.pUserData          = this;
+        // The device's thread is registered with the system's scheduler as
+        // "Pro Audio": its blocks keep their time while the interface and
+        // other programs load the processor.
+        config.wasapi.usage       = ma_wasapi_usage_pro_audio;
 
-        if (ma_device_init(nullptr, &config, &device_) == MA_SUCCESS)
+        const ma_result result = ma_device_init(ensureContext() ? &context_ : nullptr, &config, &device_);
+        deviceInit_ = result == MA_SUCCESS;
+        return result;
+    }
+
+    /// Opens the chosen output and starts it. Interface thread, with the
+    /// chain prepared; whatever device ran before is closed first.
+    void initDevice()
+    {
+        closeDevice();
+        outputOpened_ = true;
+        outputNote_.clear();
+        outputStatus_.clear();
+        const auto note = [this](const std::string& text) {
+            outputNote_ += (outputNote_.empty() ? "" : " ") + text;
+        };
+
+        ma_device_id id {};
+        const ma_device_id* chosen = nullptr;
+        if (!output_.device.empty())
         {
-            ma_device_start(&device_);
-            deviceInit_ = true;
+            if (findDevice(output_.device, id))
+                chosen = &id;
+            else
+                note("\"" + output_.device + "\" is not connected: the system's default device plays.");
         }
+
+        bool exclusive = output_.exclusive;
+        if (exclusive)
+        {
+            const ma_result result = openDevice(chosen, true);
+            if (result != MA_SUCCESS)
+            {
+                exclusive = false;
+                note(result == MA_BUSY
+                    ? "Another program holds the device in exclusive mode: shared mode plays."
+                    : (result == MA_ACCESS_DENIED
+                        ? "The device does not allow exclusive control (its advanced settings in the system's sound panel): shared mode plays."
+                        : "The device refused exclusive mode: shared mode plays."));
+            }
+            else if (device_.playback.internalSampleRate != static_cast<ma_uint32>(fileSampleRate_))
+            {
+                // The device keeps its own rate in exclusive mode. With no file
+                // the chain follows it; a file keeps its rate, and shared mode
+                // converts it rather than a converter in this program's path.
+                const double deviceRate = static_cast<double>(device_.playback.internalSampleRate);
+                closeDevice();
+                if (fileSamples_.load(std::memory_order_acquire) <= 0)
+                {
+                    prepareChain(deviceRate, true);
+                    if (openDevice(chosen, true) != MA_SUCCESS)
+                    {
+                        exclusive = false;
+                        note("The device refused exclusive mode: shared mode plays.");
+                    }
+                }
+                else
+                {
+                    exclusive = false;
+                    char text[256];
+                    std::snprintf(text, sizeof(text),
+                                  "In exclusive mode the device runs at %.0f Hz (its format in the system's sound "
+                                  "settings) and the file is at %.0f Hz: shared mode plays and converts the rate.",
+                                  deviceRate, fileSampleRate_);
+                    note(text);
+                }
+            }
+        }
+        if (!exclusive && openDevice(chosen, false) != MA_SUCCESS)
+        {
+            note("No output device could be opened.");
+            return;
+        }
+
+        // The device is open and still silent: the monitor is set up for it
+        // before its thread runs the first block.
+        monitor_.prepare(fileSampleRate_);
+        if (ma_device_start(&device_) != MA_SUCCESS)
+        {
+            closeDevice();
+            note("The output device could not start.");
+            return;
+        }
+
+        const double rate = static_cast<double>(device_.playback.internalSampleRate);
+        const double bufferMs = rate > 0.0
+            ? 1000.0 * device_.playback.internalPeriodSizeInFrames * device_.playback.internalPeriods / rate : 0.0;
+        char status[384];
+        std::snprintf(status, sizeof(status), "%s | %s | %.0f Hz, %s | %u x %u frames (%.1f ms)",
+                      device_.playback.name, exclusive ? "Exclusive" : "Shared", rate,
+                      ma_get_format_name(device_.playback.internalFormat),
+                      device_.playback.internalPeriodSizeInFrames, device_.playback.internalPeriods, bufferMs);
+        outputStatus_ = status;
     }
 
     // --- State --------------------------------------------------------------
@@ -859,9 +1131,17 @@ private:
     // Effects
     std::vector<EffectSlot>* effects_ = nullptr;
 
-    // miniaudio
-    ma_device device_ {};
-    bool      deviceInit_ = false;
+    // miniaudio, and the output chosen (interface thread)
+    ma_context     context_ {};
+    bool           contextInit_ = false;
+    ma_device      device_ {};
+    bool           deviceInit_ = false;
+    bool           outputOpened_ = false;   ///< A device has been opened (or tried).
+    OutputSettings output_ {};
+    std::string    outputStatus_;
+    std::string    outputNote_;
+    /// Counts the output's dropouts: written by the audio thread alone.
+    OutputMonitor  monitor_;
 
     // Async load (worker thread + staging)
     std::thread                loadThread_;

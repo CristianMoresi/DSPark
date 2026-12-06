@@ -21,7 +21,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Win32 file dialog
@@ -41,6 +43,9 @@ public:
 
     /// The scale of the display (1 at 96 dpi): every size of the layout follows it.
     static void setScale(float s) noexcept { uiScale() = std::clamp(s, 0.5f, 4.0f); }
+
+    /// Where a change of the output (device, mode, block) is saved; empty keeps none.
+    void setOutputSettingsFile(std::filesystem::path file) { outputSettingsFile_ = std::move(file); }
 
     // Dark theme with an amber accent (call once after StyleColorsDark()).
     static void applyTheme()
@@ -142,6 +147,8 @@ private:
     const EffectSlot* grOwner_ = nullptr;
     std::array<float, AudioEngine::kBlockSize> waveL_ {};
     std::array<float, AudioEngine::kBlockSize> waveR_ {};
+    std::vector<std::string> outputDevices_;   // listed when the output panel opens
+    std::filesystem::path outputSettingsFile_;
 
     // --- Mapping helpers -----------------------------------------------------------
 
@@ -273,6 +280,10 @@ private:
         ImGui::PopStyleColor(2);
         ImGui::SetItemTooltip("Switch between the processed and the dry signal (B)");
 
+        // The output: its device, mode and block, and the dropouts counted.
+        ImGui::SameLine(0, px(16.0f));
+        drawOutputButton(engine);
+
         // Seek bar: the transport jumps when the bar is released.
         ImGui::SameLine(0, px(16.0f));
         const float playPos = engine.getPosition();
@@ -302,6 +313,133 @@ private:
             ImGui::TextDisabled("%.0f Hz | %d ch", engine.getSampleRate(), engine.getChannels());
         else
             ImGui::TextDisabled("No file");
+    }
+
+    // --- Output: device, mode, block, dropouts ----------------------------------------
+
+    /// The button that opens the output panel. It turns red, with the count,
+    /// when the output has fallen behind real time or has stopped.
+    void drawOutputButton(AudioEngine& engine)
+    {
+        const AudioEngine::OutputReading reading = engine.getOutputReading();
+        const bool running = engine.isOutputRunning();
+        char label[64];
+        if (!running)
+            std::snprintf(label, sizeof(label), "Output: off###output");
+        else if (reading.dropouts > 0)
+            std::snprintf(label, sizeof(label), "Output: %d dropout%s###output",
+                          reading.dropouts, reading.dropouts == 1 ? "" : "s");
+        else
+            std::snprintf(label, sizeof(label), "Output###output");
+
+        const bool alarm = !running || reading.dropouts > 0;
+        if (alarm)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.18f, 0.16f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66f, 0.24f, 0.20f, 1.0f));
+        }
+        if (ImGui::Button(label))
+        {
+            outputDevices_ = engine.listOutputDevices();
+            ImGui::OpenPopup("OutputPanel");
+        }
+        if (alarm) ImGui::PopStyleColor(2);
+        if (!engine.getOutputStatus().empty())
+            ImGui::SetItemTooltip("%s", engine.getOutputStatus().c_str());
+
+        if (ImGui::BeginPopup("OutputPanel"))
+        {
+            drawOutputPanel(engine);
+            ImGui::EndPopup();
+        }
+    }
+
+    void drawOutputPanel(AudioEngine& engine)
+    {
+        const ImVec4 red(1.0f, 0.42f, 0.36f, 1.0f), green(0.45f, 0.85f, 0.50f, 1.0f), amber(1.0f, 0.78f, 0.30f, 1.0f);
+        const float wrap = px(440.0f);
+        AudioEngine::OutputSettings s = engine.getOutput();
+        bool changed = false;
+
+        ImGui::TextDisabled("OUTPUT");
+
+        ImGui::SetNextItemWidth(px(330.0f));
+        if (ImGui::BeginCombo("Device", s.device.empty() ? "System default" : s.device.c_str()))
+        {
+            if (ImGui::Selectable("System default", s.device.empty()))
+            {
+                s.device.clear();
+                changed = true;
+            }
+            for (const std::string& name : outputDevices_)
+                if (ImGui::Selectable(name.c_str(), name == s.device))
+                {
+                    s.device = name;
+                    changed = true;
+                }
+            ImGui::EndCombo();
+        }
+
+        if (ImGui::Checkbox("Exclusive mode", &s.exclusive)) changed = true;
+        ImGui::SetItemTooltip("The device plays this program alone, without the system's mixer: the shortest path\n"
+                              "to the converter. The device then runs at the rate and format set for it in the\n"
+                              "system's sound settings, and other programs fall silent on it meanwhile.");
+
+        const double rate = engine.getSampleRate() > 0.0 ? engine.getSampleRate() : 48000.0;
+        char blockText[48];
+        std::snprintf(blockText, sizeof(blockText), "%d frames (%.1f ms)", s.blockFrames, 1000.0 * s.blockFrames / rate);
+        ImGui::SetNextItemWidth(px(200.0f));
+        if (ImGui::BeginCombo("Block", blockText))
+        {
+            for (const int frames : AudioEngine::kBlockChoices)
+            {
+                char text[48];
+                std::snprintf(text, sizeof(text), "%d frames (%.1f ms)", frames, 1000.0 * frames / rate);
+                if (ImGui::Selectable(text, frames == s.blockFrames))
+                {
+                    s.blockFrames = frames;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Frames the device asks for at a time; the buffer holds a few such blocks.\n"
+                              "A larger block rides out interruptions better and answers later.");
+
+        if (changed)
+        {
+            engine.setOutput(s);
+            AudioEngine::saveOutputSettings(outputSettingsFile_, engine.getOutput());
+        }
+
+        ImGui::Separator();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+        if (!engine.getOutputStatus().empty())
+            ImGui::TextUnformatted(engine.getOutputStatus().c_str());
+        if (!engine.getOutputNote().empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, amber);
+            ImGui::TextUnformatted(engine.getOutputNote().c_str());
+            ImGui::PopStyleColor();
+        }
+        if (!engine.isOutputRunning())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, red);
+            ImGui::TextUnformatted("The output is stopped (a device removed or taken by another program).");
+            ImGui::PopStyleColor();
+            if (ImGui::Button("Open again")) engine.setOutput(engine.getOutput());
+        }
+
+        ImGui::Separator();
+        const AudioEngine::OutputReading r = engine.getOutputReading();
+        ImGui::TextColored(r.dropouts > 0 ? red : green, "Dropouts: %d (%.1f ms lost)", r.dropouts, r.lostMs);
+        ImGui::SetItemTooltip("Moments the output fell behind real time since it opened: each one is a gap of\n"
+                              "silence, heard as a click. A fault after the output (the cable, the device\n"
+                              "itself) keeps the timing and does not show here.");
+        ImGui::Text("Slowest block: %.2f ms of %.2f ms", r.worstBlockMs, r.blockMs);
+        ImGui::SetItemTooltip("The longest a block took to render, against the time it lasts.");
+        if (ImGui::Button("Reset counts")) engine.resetOutputCounts();
+        ImGui::PopTextWrapPos();
     }
 
     // --- Browser -----------------------------------------------------------------------

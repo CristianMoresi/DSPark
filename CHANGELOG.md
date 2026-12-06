@@ -104,6 +104,24 @@ All notable user-facing changes to DSPark are documented here.
     the slot's first sound is not at the level of its values, or when a change
     of preset made while the audio runs passes the level of either preset; a
     build check compiles the laboratory and runs it on every push.
+- DSParkLab: an Output panel in the top bar. It chooses the output device by
+  name (kept between sessions, the system's default device until one is
+  chosen), shared or exclusive mode, and the block the device asks for (128
+  to 2048 frames), and the device's thread is registered as "Pro Audio" with
+  the system's scheduler (it ran at a raised priority without it). In
+  exclusive mode the system's mixer leaves the path: with no file open the
+  chain runs at the device's own rate, and a file at another rate plays in
+  shared mode, with a note that says why.
+  - The panel counts the moments the output fell behind real time (each a
+    gap of silence, heard as a click), the time they lost and the slowest
+    block; the button turns red with the count. A fault after the output (the
+    cable, the device itself) keeps the timing and is not counted.
+  - `DSParkLab/CheckOutputMonitor.cpp` checks the count on a model of the
+    output, ten minutes for each of eight configurations (shared and
+    exclusive, 44.1 to 96 kHz, blocks of 256 to 2048 frames, clock drift and
+    late wake-ups): nothing counted without stalls or with stalls the buffer
+    covers, and every stall that empties the buffer counted, with the time it
+    lost to within 1.5 ms.
 - `Oscillator::setTriangleShape()` and the synthesizer's `osc.triangleShape`
   (Triangle Shape: Analog, Linear): the triangle as straight segments from
   -1 to 1 and back, beside the analog-style curve that stays the default.

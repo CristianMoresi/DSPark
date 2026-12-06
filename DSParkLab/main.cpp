@@ -16,6 +16,8 @@
 #include "AudioEngine.h"
 #include "Gui.h"
 
+#include <filesystem>
+
 // Forward declare message handler from imgui_impl_win32.cpp
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg,
                                                               WPARAM wParam, LPARAM lParam);
@@ -180,10 +182,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR cmdLine, int)
     }
     dsplab::AudioEngine engine;
     engine.setEffects(&effects);
+    // The output chosen last time (device, mode, block), kept per user.
+    std::filesystem::path outputSettings;
+    {
+        wchar_t appData[MAX_PATH] = {};
+        const DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+        if (n > 0 && n < MAX_PATH)
+            outputSettings = std::filesystem::path(appData) / L"DSParkLab" / L"output.ini";
+    }
+    engine.setOutput(dsplab::AudioEngine::loadOutputSettings(outputSettings));
     // The audio is up before any file is opened: the Synthesizer slot and the
     // test tone are heard with no file.
     engine.startWithoutFile();
     dsplab::Gui gui;
+    gui.setOutputSettingsFile(outputSettings);
 
     // Main loop
     ImVec4 clearColor(0.06f, 0.06f, 0.08f, 1.0f);

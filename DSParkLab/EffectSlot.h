@@ -310,6 +310,15 @@ public:
         presetSettle = 0;
     }
 
+    /// Sends every control's current value to the processor again: after a
+    /// prepare() at another rate (the output moved to another device), the
+    /// slot sounds as it did, its preset kept.
+    void applyCurrentValues()
+    {
+        for (int i = 0; i < static_cast<int>(params.size()); ++i)
+            if (setParamFn) setParamFn(i, values[i]);
+    }
+
     // --- Presets ---
 
     /// The index of the control with this name, or -1.

@@ -4543,12 +4543,17 @@ private:
      *  for each of the voice's, brought down by its engineDown. */
     void renderEngine(Voice& v, double* L, double* R, int m, int pos0) noexcept
     {
-        const int f = engineFactor_;
-        if (f == 1)
-        {
+        if (engineFactor_ == 1)
             renderEngineAt<1>(v, L, R, m, pos0);
-            return;
-        }
+        else
+            renderEngineAbove(v, L, R, m, pos0);
+    }
+
+    /** renderEngine() above the voice's rate. A function of its own: its
+     *  buffers stay out of the frame of the path at the voice's rate. */
+    DSPARK_NOINLINE void renderEngineAbove(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        const int f = engineFactor_;
         // m * f is at most one control period at 4x: kSourceBlock.
         const int n = m * f;
         std::array<double, kSourceBlock> hiL, hiR;   // the first n entries are written

@@ -139,8 +139,8 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Op 4 Sustain", 0 }, { "Op 5 Level", 0.3f }, { "Op 6 Level", 0.15f }, { "Op 6 Ratio", 2 }, { "Op 1 Decay", 2500 },
           { "Op 1 Sustain", 0.3f }, { "Op 3 Decay", 2500 }, { "Op 3 Sustain", 0.2f }, { "Filter Type", 0 }, { "Pattern", 1 },
           { "Root Note", 48 } });
-    s.addPreset("Keys: FM bell", "Four operators as two pairs, the modulators at ratios 3.5 and 7, which no harmonic series has: the partials of a bell. Each note rings three seconds. At 2x Oversampling: at 1x the highest sidebands fold back under the bell, 55 dB down.",
-        { { "Volume", -4.3f }, { "Engine", 1 }, { "Oversampling", 1 }, { "FM Algorithm", 4 }, { "Op 1 Decay", 3000 }, { "Op 1 Sustain", 0 }, { "Op 1 Release", 2500 },
+    s.addPreset("Keys: FM bell", "Four operators as two pairs, the modulators at ratios 3.5 and 7, which no harmonic series has: the partials of a bell. Each note rings three seconds. Its alias against a render at 768 kHz is below measurement at 1x (it was 53 dB down before the FM engines ran at a rate of their own).",
+        { { "Volume", -4.9f }, { "Engine", 1 }, { "FM Algorithm", 4 }, { "Op 1 Decay", 3000 }, { "Op 1 Sustain", 0 }, { "Op 1 Release", 2500 },
           { "Op 2 Ratio", 3.5f }, { "Op 2 Level", 0.3f }, { "Op 2 Decay", 1800 }, { "Op 2 Sustain", 0 }, { "Op 3 Level", 0.5f },
           { "Op 3 Detune", 6 }, { "Op 3 Decay", 2500 }, { "Op 3 Sustain", 0 }, { "Op 3 Release", 2000 }, { "Op 4 Ratio", 7 },
           { "Op 4 Level", 0.25f }, { "Op 4 Decay", 500 }, { "Op 4 Sustain", 0 }, { "Env 1 Release", 3000 }, { "Filter Type", 0 },
@@ -149,7 +149,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", -11.8f }, { "Engine", 6 }, { "Filter Type", 0 }, { "Additive Partials", 16 }, { "Additive Tilt", 0.8f },
           { "Additive Odd Even", 0.6f } });
     s.addPreset("Pluck: string", "The string engine: String Damping darkens it as it rings, String Pick Position hollows it, String Decay is how long the fundamental lasts.",
-        { { "Volume", -3.2f }, { "Engine", 4 }, { "Filter Type", 0 }, { "String Damping", 0.35f }, { "String Decay", 4000 }, { "Pattern", 1 },
+        { { "Volume", -4.4f }, { "Engine", 4 }, { "Filter Type", 0 }, { "String Damping", 0.35f }, { "String Decay", 4000 }, { "Pattern", 1 },
           { "Root Note", 45 }, { "Env 1 Release", 1500 } });
     s.addPreset("Mallet: wooden bar", "The modal engine as a short wooden bar: a knock and a tuned ring. Move Modal Strike Position: the tone hollows as the stroke nears the middle.",
         { { "Volume", 3.3f }, { "Engine", 5 }, { "Modal Material", 1 }, { "Modal Decay", 500 }, { "Modal Brightness", 0.25f },
@@ -196,10 +196,10 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", -6.2f }, { "Root Note", 84 }, { "Chord", 3 }, { "Pattern", 1 }, { "Tempo", 90 }, { "Filter Type", 0 },
           { "Osc 2 Level", 1 }, { "Osc 2 Wave", 3 }, { "Osc 2 Pulse Width", 0.2f }, { "Note Length", 0.8f } });
     s.addPreset("Stress: bottom octave", "32.7 Hz with a sine two octaves under it, at 8 Hz, below hearing (a square there would be a train of clicks). Notes must start and end clean and the level must hold steady.",
-        { { "Volume", -8.8f }, { "Root Note", 24 }, { "Pattern", 2 }, { "Tempo", 80 }, { "Note Length", 0.6f }, { "Sub Level", 1 },
+        { { "Volume", -9 }, { "Root Note", 24 }, { "Pattern", 2 }, { "Tempo", 80 }, { "Note Length", 0.6f }, { "Sub Level", 1 },
           { "Sub Octave", 1 }, { "Sub Wave", 2 }, { "Cutoff", 400 }, { "Voice Mode", 1 } });
-    s.addPreset("Stress: FM at full depth", "Six operators at full level and full feedback, high on the keyboard: a harsh, noisy tone by design. Switch Oversampling from 1x to 4x: what goes away is the aliasing.",
-        { { "Volume", -4.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 1 }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },
+    s.addPreset("Stress: FM at full depth", "Six operators at full level and full feedback, high on the keyboard: a harsh, noisy tone by design. Its sidebands pass 96 kHz, half the FM engines' own rate, and what folds back from there stays at every Oversampling setting (16 dB under the note against a render at 768 kHz).",
+        { { "Volume", -3.9f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 1 }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },
           { "Op 3 Ratio", 2 }, { "Op 4 Level", 1 }, { "Op 4 Ratio", 5 }, { "Op 5 Level", 1 }, { "Op 5 Ratio", 7 }, { "Op 6 Level", 1 },
           { "Op 6 Ratio", 11 }, { "FM Feedback", 1 }, { "Filter Type", 0 }, { "Pattern", 1 }, { "Root Note", 72 }, { "Tempo", 100 } });
     s.addPreset("Stress: resonance and drive", "The ladder at Resonance 1 and Drive 10 after the saturator at full, then a second low-pass at Resonance 0.7 that rings at 2400 Hz. It must scream and stay bounded. Step Filter Type through every model: none may blow up.",
@@ -248,7 +248,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", -13 }, { "Filter Type", 12 }, { "Cutoff", 1200 }, { "Resonance", 0.6f }, { "Filter Morph", 0.5f }, { "LFO 3 Rate", 0.2f },
           { "Mod 1 Source", 15 }, { "Mod 1 Destination", 33 }, { "Mod 1 Amount", 0.5f } });
     s.addPreset("Comb strings", "Noise and a saw through the comb: Cutoff is its pitch, Resonance how long it rings, Filter Morph damps it.",
-        { { "Volume", -4.2f }, { "Filter Type", 13 }, { "Cutoff", 220 }, { "Resonance", 0.92f }, { "Filter Morph", 0.3f }, { "Key Track", 1 },
+        { { "Volume", -4.6f }, { "Filter Type", 13 }, { "Cutoff", 220 }, { "Resonance", 0.92f }, { "Filter Morph", 0.3f }, { "Key Track", 1 },
           { "Noise Level", 0.3f }, { "Osc 1 Level", 0.4f } });
     s.addPreset("Vowels", "The formant filter: Filter Morph walks A E I O U, Cutoff moves the whole mouth (1000 Hz is neutral), Resonance sharpens it.",
         { { "Volume", -6.6f }, { "Filter Type", 14 }, { "Cutoff", 1000 }, { "Resonance", 0.6f }, { "Filter Morph", 0 }, { "LFO 3 Rate", 0.15f },
@@ -291,8 +291,8 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Pattern", 1 }, { "Root Note", 36 } });
 
     // --- Six operators ----------------------------------------------------------------
-    s.addPreset("FM 6 brass", "A stack of four (algorithm 1) with feedback on the top operator, the modulators opening with the attack. At 2x Oversampling: at 1x its highest sidebands fold back, 42 dB down.",
-        { { "Volume", -11.6f }, { "Engine", 3 }, { "Oversampling", 1 }, { "FM 6 Algorithm", 0 }, { "Op 1 Level", 0.8f }, { "Op 2 Level", 0.3f }, { "Op 2 Attack", 80 },
+    s.addPreset("FM 6 brass", "A stack of four (algorithm 1) with feedback on the top operator, the modulators opening with the attack. At 1x its alias is 63 dB down against a render at 768 kHz (it was 39 dB down).",
+        { { "Volume", -11.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 1 Level", 0.8f }, { "Op 2 Level", 0.3f }, { "Op 2 Attack", 80 },
           { "Op 3 Level", 0.8f }, { "Op 4 Level", 0.35f }, { "Op 4 Attack", 120 }, { "Op 5 Level", 0.3f }, { "Op 5 Attack", 160 },
           { "Op 6 Level", 0.3f }, { "FM Feedback", 0.4f }, { "Filter Type", 0 } });
 

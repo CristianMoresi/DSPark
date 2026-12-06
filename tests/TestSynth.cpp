@@ -2879,6 +2879,161 @@ DSPARK_TEST(Synth_fm_at_1x_keeps_its_sidebands_from_folding_back)
     EXPECT_LT(six, -80.0);
 }
 
+namespace {
+
+/** Power of @p x (from sample 24000, a Kaiser window of 32768) between 20 Hz
+ *  and 20 kHz and more than 16 bins from every harmonic of @p hz, against
+ *  the whole note, in dB. */
+double offHarmonicsDb(const std::vector<double>& x, double hz)
+{
+    constexpr size_t N = 32768;
+    std::vector<double> win(N), t(N), f(N + 2);
+    WindowFunctions<double>::kaiser(win.data(), static_cast<int>(N), 20.0, false);
+    for (size_t i = 0; i < N; ++i) t[i] = x[24000 + i] * win[i];
+    FFTReal<double> fft(N);
+    fft.forward(t.data(), f.data());
+    const double bin = kFs / static_cast<double>(N);
+    double off = 0.0, all = 0.0;
+    for (size_t k = 1; k <= N / 2; ++k)
+    {
+        const double power = f[2 * k] * f[2 * k] + f[2 * k + 1] * f[2 * k + 1];
+        all += power;
+        const double freq = static_cast<double>(k) * bin;
+        if (freq >= 20.0 && freq <= 20000.0 && std::abs(freq - hz * std::round(freq / hz)) > 16.0 * bin) off += power;
+    }
+    return 10.0 * std::log10(std::max(off, 1e-300) / std::max(all, 1e-300));
+}
+
+/** Levels in dB of the first @p count harmonics of @p hz in @p x (from
+ *  sample 24000, a Kaiser window of 32768, three bins either side). */
+std::vector<double> harmonicsDb(const std::vector<double>& x, double hz, int count)
+{
+    constexpr size_t N = 32768;
+    std::vector<double> win(N), t(N), f(N + 2);
+    WindowFunctions<double>::kaiser(win.data(), static_cast<int>(N), 20.0, false);
+    for (size_t i = 0; i < N; ++i) t[i] = x[24000 + i] * win[i];
+    FFTReal<double> fft(N);
+    fft.forward(t.data(), f.data());
+    const double bin = kFs / static_cast<double>(N);
+    std::vector<double> levels;
+    for (int h = 1; h <= count; ++h)
+    {
+        const long c = std::lround(hz * h / bin);
+        double power = 0.0;
+        for (long k = c - 3; k <= c + 3; ++k)
+            power += f[static_cast<size_t>(2 * k)] * f[static_cast<size_t>(2 * k)]
+                   + f[static_cast<size_t>(2 * k + 1)] * f[static_cast<size_t>(2 * k + 1)];
+        levels.push_back(10.0 * std::log10(std::max(power, 1e-300)));
+    }
+    return levels;
+}
+
+const P kOpRatios[6] = { P::Op1Ratio, P::Op2Ratio, P::Op3Ratio, P::Op4Ratio, P::Op5Ratio, P::Op6Ratio };
+const P kOpLevels[6] = { P::Op1Level, P::Op2Level, P::Op3Level, P::Op4Level, P::Op5Level, P::Op6Level };
+const P kOpAttacks[6] = { P::Op1Attack, P::Op2Attack, P::Op3Attack, P::Op4Attack, P::Op5Attack, P::Op6Attack };
+const P kOpSustains[6] = { P::Op1Sustain, P::Op2Sustain, P::Op3Sustain, P::Op4Sustain, P::Op5Sustain, P::Op6Sustain };
+
+/** An FM voice with nothing after its operators, each held at its level. */
+void heldFmVoice(Synth& s, synthesizer::Engine engine, int fmRate, int oversampling)
+{
+    s.setParameter(P::Engine, choiceOf(engine));
+    s.setParameter(P::FilterType, 0.0f);
+    s.setParameter(P::Env1Attack, 0.0f);
+    s.setParameter(P::Env1Sustain, 1.0f);
+    s.setParameter(P::MasterVolume, 0.0f);
+    s.setParameter(P::FmRate, static_cast<float>(fmRate));
+    s.setParameter(P::Oversampling, static_cast<float>(oversampling));
+    for (int k = 0; k < 6; ++k)
+    {
+        s.setParameter(kOpAttacks[k], 0.0f);
+        s.setParameter(kOpSustains[k], 1.0f);
+    }
+}
+
+} // namespace
+
+// fm.rate High against Standard on stacks whose sidebands pass half the
+// engines' standard rate. Six operators in their first arrangement (6 into
+// 5 into 4 into 3, 2 into 1, operators 1 and 3 heard) at ratios 1, 3, 2, 5,
+// 7 and 11 on C5, the modulators at level 0.5 (index 2 pi each) and at 1;
+// the four operators' stack of the same ratios onto operator 3 (4 into 3
+// into 2 into 1 at ratios 2, 5, 7 and 11). The stacks are periodic: what lies
+// between the note's harmonics folded back.
+DSPARK_TEST(Synth_fm_rate_high_keeps_deep_stacks_from_folding_back)
+{
+    using E = synthesizer::Engine;
+    auto offHarmonics = [](E engine, double depth, int fmRate, int oversampling) {
+        Synth s;
+        heldFmVoice(s, engine, fmRate, oversampling);
+        s.setParameter(P::FmFeedback, 0.0f);
+        s.setParameter(P::FmAlgorithm, 0.0f);
+        s.setParameter(P::Fm6Algorithm, 0.0f);
+        const double six[6] = { 1, 3, 2, 5, 7, 11 };
+        const double four[4] = { 2, 5, 7, 11 };
+        for (int k = 0; k < 6; ++k)
+        {
+            const bool carrier = engine == E::Fm6 ? (k == 0 || k == 2) : k == 0;
+            s.setParameter(kOpRatios[k], static_cast<float>(engine == E::Fm6 ? six[k] : (k < 4 ? four[k] : 1.0)));
+            s.setParameter(kOpLevels[k], carrier ? 1.0f : static_cast<float>(depth));
+        }
+        s.prepare({ kFs, 256, 2 }, 2);
+        return offHarmonicsDb(playNote(s, 72, 60000), 523.2511306011972);
+    };
+    const double sixStandard = offHarmonics(E::Fm6, 0.5, 0, 0);
+    const double sixHigh1x = offHarmonics(E::Fm6, 0.5, 1, 0);
+    const double sixHigh4x = offHarmonics(E::Fm6, 0.5, 1, 2);
+    const double fourStandard = offHarmonics(E::Fm, 0.5, 0, 0);
+    const double fourHigh = offHarmonics(E::Fm, 0.5, 1, 0);
+    const double fullStandard = offHarmonics(E::Fm6, 1.0, 0, 0);
+    const double fullHigh1x = offHarmonics(E::Fm6, 1.0, 1, 0);
+    const double fullHigh4x = offHarmonics(E::Fm6, 1.0, 1, 2);
+    std::cout << "  power off the harmonics up to 20 kHz, against the whole note, in dB:\n"
+              << "  six operators, modulators at 0.5: Standard " << sixStandard << ", High " << sixHigh1x
+              << " at 1x and " << sixHigh4x << " at 4x\n"
+              << "  four operators, modulators at 0.5: Standard " << fourStandard << ", High " << fourHigh << "\n"
+              << "  six operators, modulators at 1: Standard " << fullStandard << ", High " << fullHigh1x
+              << " at 1x and " << fullHigh4x << " at 4x\n";
+    EXPECT_LT(sixHigh1x, -100.0);
+    EXPECT_LT(sixHigh4x, -100.0);
+    EXPECT_LT(fourHigh, -100.0);
+    EXPECT_LT(fullHigh1x, -26.0);
+    EXPECT_LT(fullHigh4x, -26.0);
+    EXPECT_LT(fullHigh1x, fullStandard - 15.0);
+}
+
+// fm.rate High feeds back the source's mean over the time the standard
+// rate's last two samples span, so a patch keeps its timbre: one operator
+// alone at ratio 11 on C5 (5.76 kHz) fed back onto itself at fm.feedback
+// 0.4 has the same first three harmonics at both settings, on either engine.
+DSPARK_TEST(Synth_fm_rate_high_keeps_the_feedback_in_time)
+{
+    using E = synthesizer::Engine;
+    auto harmonics = [](E engine, int fmRate) {
+        Synth s;
+        heldFmVoice(s, engine, fmRate, 0);
+        s.setParameter(P::FmFeedback, 0.4f);
+        s.setParameter(P::FmAlgorithm, 7.0f);    // four carriers, operator 4 fed back
+        s.setParameter(P::Fm6Algorithm, 31.0f);  // six carriers, operator 6 fed back
+        const int alone = engine == E::Fm6 ? 5 : 3;
+        for (int k = 0; k < 6; ++k)
+        {
+            s.setParameter(kOpRatios[k], 11.0f);
+            s.setParameter(kOpLevels[k], k == alone ? 1.0f : 0.0f);
+        }
+        s.prepare({ kFs, 256, 2 }, 2);
+        return harmonicsDb(playNote(s, 72, 60000), 11.0 * 523.2511306011972, 3);
+    };
+    for (E engine : { E::Fm, E::Fm6 })
+    {
+        const auto standard = harmonics(engine, 0);
+        const auto high = harmonics(engine, 1);
+        std::cout << "  " << (engine == E::Fm6 ? "six" : "four") << " operators, harmonics 1 to 3 in dB: Standard "
+                  << standard[0] << " " << standard[1] << " " << standard[2] << ", High " << high[0] << " "
+                  << high[1] << " " << high[2] << "\n";
+        for (size_t h = 0; h < 3; ++h) EXPECT_LT(std::abs(high[h] - standard[h]), 0.5);
+    }
+}
+
 // The modal engine: the modes of a free bar at their ratios, the first one
 // on the note and dying away in modal.decay.
 DSPARK_TEST(Synth_modal_engine_rings_at_its_modes)
@@ -3021,6 +3176,20 @@ DSPARK_TEST(Synth_newer_engines_filters_and_sources_ignore_the_block_size)
             s.setParameter(P::FilterEnvAmount, 2.0f);
             s.setParameter(P::PitchEnvAmount, 7.0f);
             s.setParameter(P::PitchEnvDecay, 150.0f);
+        } },
+        { "six operators at FM Rate High, fed back", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Fm6));
+            s.setParameter(P::FmRate, 1.0f);
+            s.setParameter(P::Fm6Algorithm, 0.0f);
+            s.setParameter(P::Op2Level, 0.6f);  s.setParameter(P::Op2Ratio, 3.0f);
+            s.setParameter(P::Op4Level, 0.7f);  s.setParameter(P::Op4Ratio, 5.0f);
+            s.setParameter(P::Op6Level, 0.5f);  s.setParameter(P::Op6Ratio, 2.0f);
+            s.setParameter(P::FmFeedback, 0.8f);
+            s.setParameter(P::Lfo1Rate, 5.0f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Lfo1));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::Pitch));
+            s.setParameter(P::Mod1Amount, 0.3f);
+            s.setParameter(P::FilterCutoff, 5000.0f);
         } },
         { "string, K35 and a second filter", [](Synth& s) {
             s.setParameter(P::Engine, choiceOf(E::String));
@@ -3215,6 +3384,7 @@ DSPARK_TEST(Synth_newer_engines_and_filters_stay_finite_at_their_extremes)
             s.setParameter(P::Wt2Warp, static_cast<float>(1 + (filter + 3) % 6));
             s.setParameter(P::Wt2WarpAmount, 1.0f);
             s.setParameter(P::FmFeedback, 1.0f);
+            s.setParameter(P::FmRate, static_cast<float>(filter % 2));
             s.setParameter(P::Fm6Algorithm, static_cast<float>((5 * engine + filter) % 32));
             for (P level : levels) s.setParameter(level, 1.0f);
             s.setParameter(P::PitchEnvAmount, 48.0f);

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -806,6 +807,46 @@ DSPARK_TEST(ADSR_bounds_and_legato_retrigger)
         prev = v;
     }
     EXPECT_LT(maxStep, 0.01f);
+}
+
+// The release ends where it crosses zero: the last value before silence is
+// no larger than the step that brought it there. It used to stop at 1e-4 and
+// drop to zero from there, a step of -80 dB six times the release's own last
+// step at the defaults (200 ms, curve 3, 48 kHz).
+DSPARK_TEST(ADSR_release_ends_without_a_step)
+{
+    double worst = 0.0;
+    bool ended = true;
+    for (double curve : { 0.5, 3.0, 10.0 })
+    {
+        for (double releaseMs : { 20.0, 200.0, 2000.0 })
+        {
+            ADSREnvelope<double> env;
+            env.prepare(48000.0);
+            env.setParameters(1.0, 10.0, 0.8, releaseMs);
+            env.setCurvature(curve);
+            env.noteOn();
+            for (int i = 0; i < 2000; ++i) (void)env.getNextValue();
+            env.noteOff();
+            double step = 0.0;   // the last step that stayed above zero
+            double last = env.getCurrentValue();
+            for (long long n = 0; n < 10 * 48 * static_cast<long long>(releaseMs) && env.isActive(); ++n)
+            {
+                const double v = env.getNextValue();
+                if (v > 0.0)
+                {
+                    step = last - v;
+                    last = v;
+                }
+            }
+            ended = ended && !env.isActive();
+            // The drop to zero against the step before it.
+            worst = std::max(worst, step > 0.0 ? last / step : 1e30);
+        }
+    }
+    std::printf("  release: the drop to zero is at most %.3f of the step before it\n", worst);
+    EXPECT_TRUE(ended);
+    EXPECT_TRUE(worst <= 1.0);
 }
 
 // A default-constructed envelope (no prepare) must be functional at the

@@ -230,7 +230,7 @@ public:
 
             case State::Release:
                 currentValue_ += releaseRate_ * (-kRelease_ - currentValue_);
-                if (currentValue_ <= kSilence)
+                if (currentValue_ <= 0.0)
                 {
                     currentValue_ = 0.0;
                     state_ = State::Idle;
@@ -332,7 +332,7 @@ public:
                     while (i < numSamples)
                     {
                         v += r * (target - v);
-                        if (v <= kSilence)
+                        if (v <= 0.0)
                         {
                             v = 0.0;
                             state_ = State::Idle;
@@ -360,9 +360,11 @@ public:
     [[nodiscard]] bool isActive() const noexcept { return state_ != State::Idle; }
 
 private:
-    // Release ends when the value falls below this floor (about -80 dB);
-    // the strictly negative release target guarantees it is crossed.
-    static constexpr double kSilence = 1e-4;
+    // Release ends where the value crosses zero, which the strictly negative
+    // release target guarantees: the last value before silence is at most
+    // one step of the release, not a floor the output drops from (ending at
+    // 1e-4 left a step of -80 dB, six times the release's own last step with
+    // the defaults: 200 ms, curve 3, 48 kHz).
 
     void recalculate() noexcept
     {

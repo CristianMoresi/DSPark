@@ -31,7 +31,9 @@
  *   a plucked string: a delay line read through a cubic and a damping
  *   filter whose own delay is taken off the line, so the note is in tune
  *   whatever the damping; `string.decay` is the time the fundamental takes
- *   to fall 60 dB, as far as the damping allows (the loop never gains).
+ *   to fall 60 dB, as far as the damping allows (the loop never gains). The
+ *   damping and the pluck's brightness are one-poles defined at 48 kHz and
+ *   kept to the same time constant at every rate.
  *   Modal - sixteen resonators on the modes of a string, a bar, a membrane
  *   or a bell (`modal.material`), struck at `modal.strike`. Additive - up
  *   to 64 partials summed one by one, with a tilt, an odd/even balance and
@@ -55,8 +57,9 @@
  *   ladder and a K35 low-pass and high-pass (each self-oscillates at the
  *   cutoff at resonance 1, at a bounded level), a two-pole filter of gentle
  *   resonance that `filter.morph` takes from low-pass through a notch to
- *   high-pass, a comb (the cutoff is its pitch, the resonance its feedback,
- *   `filter.morph` its damping) and a formant filter (three band-passes on
+ *   high-pass, a comb (the cutoff is its pitch whatever the damping, the
+ *   resonance its feedback, `filter.morph` its damping, defined as the
+ *   string's) and a formant filter (three band-passes on
  *   the vowels A E I O U along `filter.morph`; the cutoff shifts them, 1000
  *   Hz leaving them in place). All with key tracking, an envelope amount in
  *   octaves scaled by velocity, and the cutoff interpolated every sample;
@@ -109,15 +112,27 @@
  * Oversampling (parameter `quality.oversampling`): the voices render at 2x
  * or 4x and are decimated by Oversampling's Maximum preset (~-100 dB
  * stopband) through its decimation-only path. It suppresses the aliasing of
- * FM, of the ladder's saturation and of the hard-synced sine at high pitch.
+ * the ladder's saturation and of the hard-synced sine at high pitch.
  * The voices start their content a fraction of a sample later so the
  * reported latency (getLatency()) is an integer: 64 samples at 2x and 68 at
  * 4x. Changing the factor stops the sounding voices.
  *
+ * The FM engines, the string engine and the comb filter run at a rate of
+ * their own whatever the factor: kEngineRate (176.4 kHz) or more, the
+ * power of two times the voices' rate that reaches it, up to four times
+ * the base rate (4x at 44.1 and 48 kHz without oversampling, 2x with 2x,
+ * none at 4x or from 176.4 kHz up). Each voice brings them down through
+ * elliptic half-bands of its own (Oversampling's polyphase IIR mode at the
+ * Maximum preset, the band fitted to 20 kHz), which delay them a few
+ * samples against the voice's other sources. So an FM sideband, a string's
+ * loop and the comb's pitch, damping and brightness are those of the same
+ * rate at every factor, and FM at 1x folds back no more than at 4x.
+ *
  * Memory: prepare() reserves, besides the voices and their sample readers,
  * three delay lines per voice for the string engine and the comb filter,
  * each the power of two that holds four times the sample rate over 27.5 Hz
- * (8192 samples at 48 kHz).
+ * (8192 samples at 48 kHz), and per voice two engine decimators and two
+ * comb round trips (one each for 1x and 2x, where they are needed).
  *
  * Output: stereo on the first two channels of the view (a single channel
  * receives the mean); further channels are silent. No limiting is applied:
@@ -1411,6 +1426,12 @@ public:
     /// Lowest pitch of the comb filter and of the string engine: the period
     /// their delay lines hold.
     static constexpr double kLowestDelayHz = 27.5;
+    /// The rate the FM engines, the string engine and the comb filter run
+    /// at, at least: they render at the power of two times the internal rate
+    /// that reaches it (four times at 44.1 and 48 kHz without oversampling,
+    /// within the four times the base rate their delay lines hold), so they
+    /// sound the same at every quality.oversampling factor.
+    static constexpr double kEngineRate = 176400.0;
     /// Base-rate samples between modulation evaluations (interpolated between).
     static constexpr int kControlPeriod = 16;
 
@@ -1484,6 +1505,26 @@ public:
         const AudioSpec osSpec { baseRate_, maxBlock_, 2 };
         os2_.prepare(osSpec);
         os4_.prepare(osSpec);
+        // The engines' and the comb's own rate (configureRate()): for an
+        // internal rate of 1x and of 2x, the factor that brings it to
+        // kEngineRate. Elliptic half-bands keep 20 kHz and delay a few
+        // samples; the 4x internal rate already reaches it.
+        using Os = Oversampling<T, 2>;
+        for (int slot = 0; slot < 2; ++slot)
+        {
+            const double rate = baseRate_ * static_cast<double>(1 << slot);
+            const int extra = Os::factorForRate(rate, kEngineRate, 4 >> slot);
+            if (extra < 2) continue;
+            const AudioSpec slotSpec { rate, kSourceBlock, 2 };
+            const auto s = static_cast<size_t>(slot);
+            for (auto& v : voices_)
+            {
+                v.engineDown[s] = Os(extra, Os::Quality::Maximum, Os::Mode::PolyphaseIir, Os::Depth::Preset, Os::Band::Audible);
+                v.engineDown[s].prepare(slotSpec);
+                v.combTrip[s] = Os(extra, Os::Quality::Maximum, Os::Mode::PolyphaseIir, Os::Depth::Preset, Os::Band::Audible);
+                v.combTrip[s].prepare(slotSpec);
+            }
+        }
         // Shared tables, built here and never on the audio thread.
         (void)Reader::polyphaseTable();
         for (int b = 0; b < WavetableBank::kNumBuiltins; ++b)
@@ -2000,7 +2041,7 @@ private:
         std::array<Ramp, 2> wtPosition, wtLevel;
         std::array<Ramp, kNumOperators> opLevel;
         Ramp feedback, g, resonance, svfK, drive, ampGain, panL, panR, subFreq;
-        Ramp morph, filterFm, saturation, g2, k2, fmHz, combDelay, oscFm, ring;
+        Ramp morph, filterFm, saturation, g2, k2, fmHz, combDelay, combOpen, oscFm, ring;
         std::array<Ramp, 2> warp;
         std::array<Ramp, 3> formantG;      ///< Formant filter: each band's integrator gain.
         std::array<Ramp, 2> formantA;      ///< Formant filter: the second and third bands' levels.
@@ -2038,6 +2079,15 @@ private:
         Oscillator<T> sub;
         AnalogRandom::Generator<double> cutoffDrift { 1 };
         std::array<UnisonVoice, kMaxUnison> uni;
+        // The FM engines and the string render at engineRate_ and come down
+        // through engineDown; the comb goes up and back through combTrip.
+        // One of each for an internal rate of 1x and of 2x (engineSlot()).
+        std::array<Oversampling<T, 2>, 2> engineDown;
+        std::array<Oversampling<T, 2>, 2> combTrip;
+        // dampingPole() of the string's and the comb's damping amounts last
+        // asked (-1: none yet), recomputed only when the amount moves.
+        double stringAmount = -1.0, stringPole = 0.0;
+        double combAmount = -1.0, combPole = 0.0;
     };
 
     /** One voice's share of a render chunk, gathered before its filter runs. */
@@ -2048,8 +2098,9 @@ private:
         int start = 0;   ///< First high-rate output index.
         int count = 0;   ///< Samples that reach the output.
         std::array<double, kChunk> l {}, r {}, gain {}, panL {}, panR {};
+        std::array<double, kChunk> combL {}, combR {};   ///< The comb's output (combLane()).
         std::array<T, kChunk> g {}, q {}, drive {};   ///< q: resonance (ladder) or k (SVF).
-        std::array<T, kChunk> g2 {}, k2 {}, morph {}, aux {}, aux2 {};   ///< Second filter; morph; comb delay.
+        std::array<T, kChunk> g2 {}, k2 {}, morph {}, aux {}, aux2 {};   ///< Second filter; morph (comb: its loop's opening); comb delay.
         Filter2Type second = Filter2Type::Off;
         bool parallel = false;
     };
@@ -2275,6 +2326,10 @@ private:
     {
         factor_ = factor;
         internalRate_ = baseRate_ * factor_;
+        // The FM engines, the string and the comb: at kEngineRate or more,
+        // through the voices' slots prepare() made for this factor.
+        engineFactor_ = (factor_ <= 2) ? Oversampling<T, 2>::factorForRate(internalRate_, kEngineRate, 4 / factor_) : 1;
+        engineRate_ = internalRate_ * static_cast<double>(engineFactor_);
         periodHi_ = kControlPeriod * factor_;
         invPeriod_ = 1.0 / static_cast<double>(periodHi_);
         const int delay = (factor_ == 2) ? os2_.getDecimationDelay()
@@ -2329,6 +2384,35 @@ private:
         os4_.reset();
         for (int k = 0; k < kNumLfos; ++k)
             freeLfo_[static_cast<size_t>(k)].increment = lfoRateHz(k) / internalRate_;
+    }
+
+    /** The voices' engineDown and combTrip slot of the current factor (read
+     *  only while engineFactor_ > 1, so at 1x or 2x). */
+    [[nodiscard]] size_t engineSlot() const noexcept { return factor_ == 1 ? 0u : 1u; }
+
+    /// The rate string.damping's and the comb's damping are defined at: a
+    /// one-pole whose pole there is 0.95 times the amount. At other rates the
+    /// pole with the same time constant, so the loop loses the same per
+    /// second at every rate.
+    static constexpr double kDampingRate = 48000.0;
+
+    /** The damping one-pole's pole at engineRate_ for an amount 0..1. */
+    [[nodiscard]] double dampingPole(double amount) const noexcept
+    {
+        return std::pow(0.95 * std::clamp(amount, 0.0, 1.0), kDampingRate / engineRate_);
+    }
+
+    /** The phase delay, in samples, of the one-pole y += (1 - b)(x - y) at
+     *  @p w radians per sample. */
+    [[nodiscard]] static double onePoleLag(double b, double w) noexcept
+    {
+        return onePoleLag(b, w, std::cos(w), std::sin(w));
+    }
+
+    /** onePoleLag() with the cosine and the sine of @p w already at hand. */
+    [[nodiscard]] static double onePoleLag(double b, double w, double cw, double sw) noexcept
+    {
+        return std::atan2(b * sw, 1.0 - b * cw) / w;
     }
 
     // ===================================================================================
@@ -2762,8 +2846,15 @@ private:
             for (auto& line : v.combLine) std::fill(line.begin(), line.end(), T(0));
             v.combDirty = false;
         }
+        if (engineFactor_ > 1)
+        {
+            v.engineDown[engineSlot()].reset();
+            v.combTrip[engineSlot()].reset();
+        }
         v.modalHz = -1.0;
         v.addHz = -1.0;
+        v.stringAmount = -1.0;
+        v.combAmount = -1.0;
         v.modeC = {};
         v.modeS = {};
         v.grainWait = 0.0;
@@ -2855,7 +2946,8 @@ private:
     }
 
     /** String engine: fills the line with one period of filtered noise, as
-     *  a pluck at string.pick of the string's length leaves it. */
+     *  a pluck at string.pick of the string's length leaves it (at
+     *  engineRate_). */
     void exciteString(Voice& v) noexcept
     {
         T* line = v.stringLine.data();
@@ -2866,7 +2958,10 @@ private:
         const int period = static_cast<int>(delay) + 3;
         const int pick = std::max(1, static_cast<int>(std::lround(static_cast<double>(p(Param::StringPick)) * delay)));
         const double bright = static_cast<double>(p(Param::StringBrightness));
-        const double coef = 0.02 + 0.98 * bright * bright;
+        // The noise's smoothing: a one-pole defined at kDampingRate as
+        // 1 - (0.02 + 0.98 bright^2), with the same time constant here.
+        const double hold = std::pow(1.0 - (0.02 + 0.98 * bright * bright), kDampingRate / engineRate_);
+        const double coef = 1.0 - hold;
         uint32_t state = static_cast<uint32_t>(mix64(v.seed ^ 0x737472696E67ull)) | 1u;
         double lp = 0.0, mean = 0.0;
         for (int i = 0; i < period; ++i)
@@ -2887,7 +2982,14 @@ private:
             line[i] = static_cast<T>(value);
             power += value * value;
         }
-        const double scale = power > 0.0 ? 0.35 / std::sqrt(power / static_cast<double>(period)) : 0.0;
+        // The level is set on the share of the power under half kDampingRate,
+        // what a pluck at that rate holds whole and the voice keeps: the
+        // smoothed noise's share is (2 / pi) atan((1 + hold) / (1 - hold)
+        // tan(w / 2)) at that edge w (1 at kDampingRate itself).
+        const double edge = pi<double> * kDampingRate / engineRate_;
+        const double share = edge >= pi<double> ? 1.0
+            : (2.0 / pi<double>) * std::atan((1.0 + hold) / (1.0 - hold) * std::tan(0.5 * edge));
+        const double scale = power > 0.0 ? 0.35 / std::sqrt(share * power / static_cast<double>(period)) : 0.0;
         for (int i = 0; i < period; ++i) line[i] = static_cast<T>(static_cast<double>(line[i]) * scale);
         v.stringWrite = period & lineMask_;
         v.stringLp = 0.0;
@@ -3186,10 +3288,12 @@ private:
                     break;
                 case Engine::Fm:
                 case Engine::Fm6:
+                    // The operators run at engineRate_: up to its Nyquist frequency.
                     for (int k = 0; k < numOps; ++k)
                         setRamp(uv.opFreq[static_cast<size_t>(k)],
-                                clampHz(opFixed[static_cast<size_t>(k)] ? opHz[static_cast<size_t>(k)]
-                                                                        : unisonHz * opHz[static_cast<size_t>(k)]));
+                                std::clamp(opFixed[static_cast<size_t>(k)] ? opHz[static_cast<size_t>(k)]
+                                                                           : unisonHz * opHz[static_cast<size_t>(k)],
+                                           0.0, 0.499 * engineRate_));
                     break;
                 case Engine::String:
                 case Engine::Modal:
@@ -3277,9 +3381,24 @@ private:
             const double cutoff = std::clamp(std::exp2(octaves), 10.0, std::min(0.49 * internalRate_, 40000.0));
             formantShift = std::clamp(cutoff / 1000.0, 0.5, 2.0);
             setRamp(v.g, std::tan(pi<double> * cutoff / internalRate_));
-            // The comb's delay is the period of the cutoff.
+            // The comb runs at engineRate_. Its delay is the period of the
+            // cutoff less the delay its damping adds there, so it rings at
+            // the cutoff whatever the damping and the rate (without the
+            // correction, filter.morph 1 left it 1.3 semitones flat at 220 Hz
+            // and 48 kHz, and 0.4 at 4x).
             if (filterType == FilterType::Comb || first)
-                setRamp(v.combDelay, std::clamp(internalRate_ / cutoff, 2.0, static_cast<double>(lineMask_ - 4)));
+            {
+                const double amount = unit(sm(kMorph) + mod(ModDest::FilterMorph));
+                if (amount != v.combAmount)
+                {
+                    v.combAmount = amount;
+                    v.combPole = dampingPole(amount);
+                }
+                const double pole = v.combPole;
+                const double lag = onePoleLag(pole, twoPi<double> * cutoff / engineRate_);
+                setRamp(v.combOpen, 1.0 - pole);
+                setRamp(v.combDelay, std::clamp(engineRate_ / cutoff - lag, 2.0, static_cast<double>(lineMask_ - 4)));
+            }
         }
         const double resonance = unit(sm(kResonance) + mod(ModDest::Resonance));
         setRamp(v.resonance, resonance);
@@ -3447,24 +3566,31 @@ private:
         return value;
     }
 
-    /** String engine: the line's length and the loop's gain for this pitch. */
+    /** String engine: the line's length and the loop's gain for this pitch,
+     *  at engineRate_. */
     void tickString(Voice& v, double color, bool first) noexcept
     {
         const double hz = std::max(v.uni[0].freq[0].target, kLowestDelayHz);
         const double damping = std::clamp(static_cast<double>(p(Param::StringDamping)) - color, 0.0, 1.0);
-        const double b = 0.95 * damping;
-        const double w = twoPi<double> * hz / internalRate_;
+        // The damping filter loses as much per second at every rate.
+        if (damping != v.stringAmount)
+        {
+            v.stringAmount = damping;
+            v.stringPole = dampingPole(damping);
+        }
+        const double b = v.stringPole;
+        const double w = twoPi<double> * hz / engineRate_;
         const double cw = std::cos(w), sw = std::sin(w);
         // The damping filter's delay and loss at the note's pitch: the line
         // is shorter by the one and the loop's gain makes up the other, so
         // the pitch and string.decay hold whatever the damping.
-        const double lag = std::atan2(b * sw, 1.0 - b * cw) / w;
+        const double lag = onePoleLag(b, w, cw, sw);
         const double loss = (1.0 - b) / std::sqrt(1.0 - 2.0 * b * cw + b * b);
         const double seconds = 0.001 * static_cast<double>(p(Param::StringDecay));
         const double trip = std::exp(-6.907755278982137 / (hz * seconds));
         v.stringCoef = b;
         v.stringGain = std::min(trip / loss, 1.0);
-        const double delay = std::clamp(internalRate_ / hz - lag, 2.0, static_cast<double>(lineMask_ - 4));
+        const double delay = std::clamp(engineRate_ / hz - lag, 2.0, static_cast<double>(lineMask_ - 4));
         if (first) v.stringDelay.snap(delay);
         else v.stringDelay.to(delay, invPeriod_);
     }
@@ -3829,7 +3955,7 @@ private:
         }
         else if (type == FilterType::Comb)
         {
-            lane.morph[s] = static_cast<T>(v.morph.at(pos));
+            lane.morph[s] = static_cast<T>(v.combOpen.at(pos));
             lane.aux[s] = static_cast<T>(std::clamp(v.combDelay.at(pos) / swing, 2.0,
                                                     static_cast<double>(lineMask_ - 4)));
         }
@@ -3894,7 +4020,10 @@ private:
             case FilterType::K35Lp:      mixBoth<K35Kernel<false>, F::K35Lp>(outL, outR, lanes, second); break;
             case FilterType::K35Hp:      mixBoth<K35Kernel<true>, F::K35Hp>(outL, outR, lanes, second); break;
             case FilterType::Sem:        mixBoth<SemKernel, F::Sem>(outL, outR, lanes, second); break;
-            case FilterType::Comb:       mixBoth<CombKernel, F::Comb>(outL, outR, lanes, second); break;
+            case FilterType::Comb:
+                for (int n = 0; n < lanes; ++n) combLane(lanes_[static_cast<size_t>(n)]);
+                mixBoth<CombKernel, F::Comb>(outL, outR, lanes, second);
+                break;
             case FilterType::Formant:    mixBoth<FormantKernel, F::Formant>(outL, outR, lanes, second); break;
             default:                     mixBoth<SvfKernel<FilterType::SvfLp>, F::SvfLp>(outL, outR, lanes, second); break;
         }
@@ -4132,41 +4261,105 @@ private:
 
     /** A feedback comb whose delay is the period of the cutoff: the
      *  resonance is the feedback (up to 0.98), filter.morph damps the loop.
-     *  The output is scaled so that noise keeps its power. */
+     *  The output is scaled so that noise keeps its power. combLane() runs
+     *  it ahead of the per-sample filters, at engineRate_; the kernel hands
+     *  its output on. */
     struct CombKernel
     {
         static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
         {
-            const int mask = static_cast<int>(v.combLine[0].size()) - 1;
-            if (mask < 63) return;
+            l = lane.combL[s];
+            r = v.stereo ? lane.combR[s] : l;
+        }
+    };
+
+    /** One channel of the comb over the lane's samples [c0, c0 + m), each
+     *  of them @p f samples of @p x at engineRate_, in place. The line's
+     *  write position starts at @p w; the one it reaches is returned. */
+    static int combRun(Voice& v, const Lane& lane, int ch, T* x, int c0, int m, int f, int w) noexcept
+    {
+        const int mask = static_cast<int>(v.combLine[0].size()) - 1;
+        T* line = v.combLine[static_cast<size_t>(ch)].data();
+        T lp = v.combLp[static_cast<size_t>(ch)];
+        for (int j = 0; j < m; ++j)
+        {
+            const auto s = static_cast<size_t>(c0 + j);
             const T feedback = T(0.98) * lane.q[s];
-            const T open = T(1) - T(0.95) * lane.morph[s];
+            const T open = lane.morph[s];
             const int i = std::clamp(static_cast<int>(lane.aux[s]), 2, mask - 4);
             const T mu = std::clamp(lane.aux[s] - static_cast<T>(i), T(0), T(1));
             T before, at, after, beyond;
             cubicWeights(mu, before, at, after, beyond);
             const T scale = std::sqrt(T(1) - feedback * feedback);
-            const int w = v.combWrite;
-            const int channels = v.stereo ? 2 : 1;
-            const T in[2] = { static_cast<T>(l), static_cast<T>(r) };
-            T out[2] = { T(0), T(0) };
-            for (int ch = 0; ch < channels; ++ch)
+            for (int k = 0; k < f; ++k)
             {
-                T* line = v.combLine[static_cast<size_t>(ch)].data();
+                T& io = x[j * f + k];
                 const T read = before * line[(w - i + 1) & mask] + at * line[(w - i) & mask]
                              + after * line[(w - i - 1) & mask] + beyond * line[(w - i - 2) & mask];
-                T& lp = v.combLp[static_cast<size_t>(ch)];
                 lp += open * (read - lp);
-                const T y = in[ch] + feedback * lp;
+                const T y = io + feedback * lp;
                 line[w] = y;
-                out[ch] = y * scale;
+                io = y * scale;
+                w = (w + 1) & mask;
             }
-            v.combWrite = (w + 1) & mask;
-            v.combDirty = true;
-            l = static_cast<double>(out[0]);
-            r = v.stereo ? static_cast<double>(out[1]) : l;
         }
-    };
+        v.combLp[static_cast<size_t>(ch)] = lp;
+        return w;
+    }
+
+    /** The comb over a gathered lane, before its filters run sample by
+     *  sample: at engineRate_, the lane's sources go up to it through the
+     *  voice's combTrip, round the loop and back down (at the 4x internal
+     *  rate, in place). Per-sample values hold for the samples between. */
+    void combLane(Lane& lane) noexcept
+    {
+        Voice& v = *lane.voice;
+        const int count = lane.count;
+        const int channels = v.stereo ? 2 : 1;
+        if (static_cast<int>(v.combLine[0].size()) < 64)
+        {
+            for (int j = 0; j < count; ++j)
+            {
+                lane.combL[static_cast<size_t>(j)] = lane.l[static_cast<size_t>(j)];
+                lane.combR[static_cast<size_t>(j)] = lane.r[static_cast<size_t>(j)];
+            }
+            return;
+        }
+        const int f = engineFactor_;
+        for (int c0 = 0; c0 < count; c0 += kSourceBlock)
+        {
+            const int m = std::min(kSourceBlock, count - c0);
+            std::array<T, kSourceBlock> inL, inR;   // the first m entries are written
+            for (int j = 0; j < m; ++j)
+            {
+                inL[static_cast<size_t>(j)] = static_cast<T>(lane.l[static_cast<size_t>(c0 + j)]);
+                inR[static_cast<size_t>(j)] = static_cast<T>(lane.r[static_cast<size_t>(c0 + j)]);
+            }
+            T* io[2] = { inL.data(), inR.data() };
+            const int w0 = v.combWrite;
+            int w = w0;
+            if (f == 1)
+            {
+                for (int ch = 0; ch < channels; ++ch) w = combRun(v, lane, ch, io[ch], c0, m, 1, w0);
+            }
+            else
+            {
+                auto& trip = v.combTrip[engineSlot()];
+                const AudioBufferView<T> base(io, channels, m);
+                const AudioBufferView<T> hi = trip.upsample(base);
+                for (int ch = 0; ch < channels; ++ch) w = combRun(v, lane, ch, hi.getChannel(ch), c0, m, f, w0);
+                trip.downsample(base);
+            }
+            v.combWrite = w;
+            for (int j = 0; j < m; ++j)
+            {
+                const auto i = static_cast<size_t>(j);
+                lane.combL[static_cast<size_t>(c0 + j)] = static_cast<double>(inL[i]);
+                lane.combR[static_cast<size_t>(c0 + j)] = static_cast<double>(channels == 2 ? inR[i] : inL[i]);
+            }
+        }
+        v.combDirty = true;
+    }
 
     /** Three band-passes side by side on the formants of a vowel. The lane
      *  carries their integrator gains (g, aux, drive), the levels of the
@@ -4260,9 +4453,9 @@ private:
                 else
                     renderWavetable(v, L, R, m, pos0);
                 break;
-            case Engine::Fm:        renderFm(v, L, R, m, pos0); break;
-            case Engine::Fm6:       renderFm6(v, L, R, m, pos0); break;
-            case Engine::String:    renderString(v, L, R, m, pos0); break;
+            case Engine::Fm:
+            case Engine::Fm6:
+            case Engine::String:    renderEngine(v, L, R, m, pos0); break;
             case Engine::Modal:     renderModal(v, L, R, m); break;
             case Engine::Additive:  renderAdditive(v, L, R, m); break;
             case Engine::Granular:  renderGranular(v, L, R, m, pos0); break;
@@ -4331,6 +4524,54 @@ private:
                 L[j] += s;
                 R[j] += s;
             }
+    }
+
+    /** The engine that runs at engineRate_, @p F (engineFactor_) samples
+     *  for each of the voice's @p m. */
+    template <int F>
+    void renderEngineAt(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        switch (v.engine)
+        {
+            case Engine::Fm:  renderFm<F>(v, L, R, m, pos0); break;
+            case Engine::Fm6: renderFm6<F>(v, L, R, m, pos0); break;
+            default:          renderString<F>(v, L, R, m, pos0); break;
+        }
+    }
+
+    /** The FM engines and the string, at engineRate_: engineFactor_ samples
+     *  for each of the voice's, brought down by its engineDown. */
+    void renderEngine(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    {
+        const int f = engineFactor_;
+        if (f == 1)
+        {
+            renderEngineAt<1>(v, L, R, m, pos0);
+            return;
+        }
+        // m * f is at most one control period at 4x: kSourceBlock.
+        const int n = m * f;
+        std::array<double, kSourceBlock> hiL, hiR;   // the first n entries are written
+        std::fill_n(hiL.data(), n, 0.0);
+        std::fill_n(hiR.data(), n, 0.0);
+        if (f == 2) renderEngineAt<2>(v, hiL.data(), hiR.data(), m, pos0);
+        else renderEngineAt<4>(v, hiL.data(), hiR.data(), m, pos0);
+        auto& down = v.engineDown[engineSlot()];
+        const int channels = v.stereo ? 2 : 1;
+        const AudioBufferView<T> hi = down.getHighRateBlock(m);
+        for (int i = 0; i < n; ++i) hi.getChannel(0)[i] = static_cast<T>(hiL[static_cast<size_t>(i)]);
+        if (channels == 2)
+            for (int i = 0; i < n; ++i) hi.getChannel(1)[i] = static_cast<T>(hiR[static_cast<size_t>(i)]);
+        std::array<T, kSourceBlock> outL, outR;   // the first m entries are written
+        T* out[2] = { outL.data(), outR.data() };
+        down.downsample(AudioBufferView<T>(out, channels, m));
+        // A voice that is not stereo has the same samples on both sides.
+        const T* right = channels == 2 ? outR.data() : outL.data();
+        for (int j = 0; j < m; ++j)
+        {
+            L[j] += static_cast<double>(outL[static_cast<size_t>(j)]);
+            R[j] += static_cast<double>(right[j]);
+        }
     }
 
     void renderAnalog(Voice& v, double* L, double* R, int m, int pos0) noexcept
@@ -4450,6 +4691,9 @@ private:
         }
     }
 
+    /** Four operators, @p F samples at engineRate_ for each of the voice's
+     *  @p m (their levels and pitches held across the F). */
+    template <int F>
     void renderFm(Voice& v, double* L, double* R, int m, int pos0) noexcept
     {
         // Modulation index: an operator at full level and envelope deviates
@@ -4480,35 +4724,47 @@ private:
                               * fastSin(twoPi<double> * uv.opPhase[static_cast<size_t>(k)] + pm)
                         : 0.0;
                 };
-                // Operator 4 feeds back the mean of its last two outputs.
-                const double o4 = op(3, v.feedback.at(pos) * pi<double> * 0.5 * (uv.fb1 + uv.fb2));
-                uv.fb2 = uv.fb1;
-                uv.fb1 = o4;
-                double out = 0.0;
-                switch (algorithm)
+                // Held across the F samples: the feedback's depth and, above
+                // the voice's rate, each operator's phase step.
+                const double depth = v.feedback.at(pos) * pi<double> * 0.5;
+                [[maybe_unused]] std::array<double, 4> step {};
+                if constexpr (F > 1)
+                    for (int k = 0; k < 4; ++k)
+                        step[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
+                for (int e = 0; e < F; ++e)
                 {
-                    case 0: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, kIndex * o3);
-                              out = op(0, kIndex * o2); break; }
-                    case 1: { const double o3 = op(2, 0.0); const double o2 = op(1, kIndex * (o3 + o4));
-                              out = op(0, kIndex * o2); break; }
-                    case 2: { const double o3 = op(2, 0.0); const double o2 = op(1, kIndex * o3);
-                              out = op(0, kIndex * (o2 + o4)); break; }
-                    case 3: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, 0.0);
-                              out = op(0, kIndex * (o2 + o3)); break; }
-                    case 4: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, 0.0);
-                              out = 0.5 * (op(0, kIndex * o2) + o3); break; }
-                    case 5: out = (op(0, kIndex * o4) + op(1, kIndex * o4) + op(2, kIndex * o4)) / 3.0; break;
-                    case 6: out = (op(0, 0.0) + op(1, 0.0) + op(2, kIndex * o4)) / 3.0; break;
-                    default: out = 0.25 * (op(0, 0.0) + op(1, 0.0) + op(2, 0.0) + o4); break;
+                    // Operator 4 feeds back the mean of its last two outputs.
+                    const double o4 = op(3, depth * (uv.fb1 + uv.fb2));
+                    uv.fb2 = uv.fb1;
+                    uv.fb1 = o4;
+                    double out = 0.0;
+                    switch (algorithm)
+                    {
+                        case 0: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, kIndex * o3);
+                                  out = op(0, kIndex * o2); break; }
+                        case 1: { const double o3 = op(2, 0.0); const double o2 = op(1, kIndex * (o3 + o4));
+                                  out = op(0, kIndex * o2); break; }
+                        case 2: { const double o3 = op(2, 0.0); const double o2 = op(1, kIndex * o3);
+                                  out = op(0, kIndex * (o2 + o4)); break; }
+                        case 3: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, 0.0);
+                                  out = op(0, kIndex * (o2 + o3)); break; }
+                        case 4: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, 0.0);
+                                  out = 0.5 * (op(0, kIndex * o2) + o3); break; }
+                        case 5: out = (op(0, kIndex * o4) + op(1, kIndex * o4) + op(2, kIndex * o4)) / 3.0; break;
+                        case 6: out = (op(0, 0.0) + op(1, 0.0) + op(2, kIndex * o4)) / 3.0; break;
+                        default: out = 0.25 * (op(0, 0.0) + op(1, 0.0) + op(2, 0.0) + o4); break;
+                    }
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        double& ph = uv.opPhase[static_cast<size_t>(k)];
+                        if constexpr (F > 1) ph += step[static_cast<size_t>(k)];
+                        else ph += uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
+                        if (ph >= 1.0) ph -= 1.0;
+                    }
+                    const int at = j * F + e;
+                    L[at] += out * uv.gainL;
+                    R[at] += out * uv.gainR;
                 }
-                for (int k = 0; k < 4; ++k)
-                {
-                    double& ph = uv.opPhase[static_cast<size_t>(k)];
-                    ph += uv.opFreq[static_cast<size_t>(k)].at(pos) / internalRate_;
-                    if (ph >= 1.0) ph -= 1.0;
-                }
-                L[j] += out * uv.gainL;
-                R[j] += out * uv.gainR;
             }
         }
     }
@@ -4789,6 +5045,9 @@ private:
         { { 0, 0, 8, 0, 32, 0 }, 23, 6, 6 },   { { 0, 0, 8, 16, 0, 0 }, 39, 5, 5 },
         { { 0, 0, 0, 0, 32, 0 }, 31, 6, 6 },   { { 0, 0, 0, 0, 0, 0 }, 63, 6, 6 } };
 
+    /** Six operators, @p F samples at engineRate_ for each of the voice's
+     *  @p m (their levels and pitches held across the F). */
+    template <int F>
     void renderFm6(Voice& v, double* L, double* R, int m, int pos0) noexcept
     {
         // As the four-operator engine: an operator at full level and
@@ -4815,30 +5074,42 @@ private:
             for (int j = 0; j < m; ++j)
             {
                 const int pos = pos0 + j;
-                std::array<double, kNumOperators> out {};
-                double sum = 0.0;
-                for (int k = kNumOperators - 1; k >= 0; --k)
+                // Held across the F samples: the feedback's depth and, above
+                // the voice's rate, each operator's phase step.
+                const double depth = v.feedback.at(pos) * pi<double> * 0.5;
+                [[maybe_unused]] std::array<double, kNumOperators> step {};
+                if constexpr (F > 1)
+                    for (int k = 0; k < kNumOperators; ++k)
+                        step[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
+                for (int e = 0; e < F; ++e)
                 {
-                    const auto ki = static_cast<size_t>(k);
-                    double pm = 0.0;
-                    const int mask = a.modulators[k];
-                    for (int n = k + 1; n < kNumOperators; ++n)
-                        if (((mask >> n) & 1) != 0) pm += out[static_cast<size_t>(n)];
-                    pm *= kIndex;
-                    // The feedback: the mean of its source's last two outputs.
-                    if (k == to) pm += v.feedback.at(pos) * pi<double> * 0.5 * (uv.fb1 + uv.fb2);
-                    if (live[ki])
-                        out[ki] = amp[ki][static_cast<size_t>(j)] * fastSin(twoPi<double> * uv.opPhase[ki] + pm);
-                    if (((a.carriers >> k) & 1) != 0) sum += out[ki];
-                    double& ph = uv.opPhase[ki];
-                    ph += uv.opFreq[ki].at(pos) / internalRate_;
-                    if (ph >= 1.0) ph -= 1.0;
+                    std::array<double, kNumOperators> out {};
+                    double sum = 0.0;
+                    for (int k = kNumOperators - 1; k >= 0; --k)
+                    {
+                        const auto ki = static_cast<size_t>(k);
+                        double pm = 0.0;
+                        const int mask = a.modulators[k];
+                        for (int n = k + 1; n < kNumOperators; ++n)
+                            if (((mask >> n) & 1) != 0) pm += out[static_cast<size_t>(n)];
+                        pm *= kIndex;
+                        // The feedback: the mean of its source's last two outputs.
+                        if (k == to) pm += depth * (uv.fb1 + uv.fb2);
+                        if (live[ki])
+                            out[ki] = amp[ki][static_cast<size_t>(j)] * fastSin(twoPi<double> * uv.opPhase[ki] + pm);
+                        if (((a.carriers >> k) & 1) != 0) sum += out[ki];
+                        double& ph = uv.opPhase[ki];
+                        if constexpr (F > 1) ph += step[ki];
+                        else ph += uv.opFreq[ki].at(pos) / engineRate_;
+                        if (ph >= 1.0) ph -= 1.0;
+                    }
+                    uv.fb2 = uv.fb1;
+                    uv.fb1 = out[static_cast<size_t>(from)];
+                    const double s = sum * share;
+                    const int at = j * F + e;
+                    L[at] += s * uv.gainL;
+                    R[at] += s * uv.gainR;
                 }
-                uv.fb2 = uv.fb1;
-                uv.fb1 = out[static_cast<size_t>(from)];
-                const double s = sum * share;
-                L[j] += s * uv.gainL;
-                R[j] += s * uv.gainR;
             }
         }
     }
@@ -4846,7 +5117,9 @@ private:
     // -- String, modal, additive and granular engines -------------------------------------
 
     /** A delay line as long as the note's period with a damping filter in
-     *  its loop, read between samples by a cubic. */
+     *  its loop, read between samples by a cubic: @p F samples at
+     *  engineRate_ for each of the voice's @p m (the delay held across the F). */
+    template <int F>
     void renderString(Voice& v, double* L, double* R, int m, int pos0) noexcept
     {
         const int mask = lineMask_;
@@ -4860,7 +5133,7 @@ private:
         const double gain = v.stringGain;
         // A loop at its full gain holds whatever mean the pluck left: an
         // 8 Hz high-pass keeps it out of the output.
-        const double settle = twoPi<double> * 8.0 / internalRate_;
+        const double settle = twoPi<double> * 8.0 / engineRate_;
         for (int j = 0; j < m; ++j)
         {
             const double delay = v.stringDelay.at(pos0 + j);
@@ -4868,16 +5141,20 @@ private:
             const double mu = std::clamp(delay - static_cast<double>(i), 0.0, 1.0);
             double before, at, after, beyond;
             cubicWeights(mu, before, at, after, beyond);
-            const double out = before * static_cast<double>(line[(w - i + 1) & mask])
-                             + at * static_cast<double>(line[(w - i) & mask])
-                             + after * static_cast<double>(line[(w - i - 1) & mask])
-                             + beyond * static_cast<double>(line[(w - i - 2) & mask]);
-            lp = out + coef * (lp - out);
-            line[w] = static_cast<T>(gain * lp);
-            w = (w + 1) & mask;
-            dc += settle * (out - dc);
-            L[j] += (out - dc) * uv.gainL;
-            R[j] += (out - dc) * uv.gainR;
+            for (int e = 0; e < F; ++e)
+            {
+                const double out = before * static_cast<double>(line[(w - i + 1) & mask])
+                                 + at * static_cast<double>(line[(w - i) & mask])
+                                 + after * static_cast<double>(line[(w - i - 1) & mask])
+                                 + beyond * static_cast<double>(line[(w - i - 2) & mask]);
+                lp = out + coef * (lp - out);
+                line[w] = static_cast<T>(gain * lp);
+                w = (w + 1) & mask;
+                dc += settle * (out - dc);
+                const int k = j * F + e;
+                L[k] += (out - dc) * uv.gainL;
+                R[k] += (out - dc) * uv.gainR;
+            }
         }
         v.stringWrite = w;
         v.stringLp = lp;
@@ -5041,6 +5318,8 @@ private:
     int maxBlock_ = 512;
     int maxVoices_ = 16;
     int factor_ = 1;
+    int engineFactor_ = 1;            ///< The FM engines', the string's and the comb's rate over internalRate_.
+    double engineRate_ = 48000.0;     ///< internalRate_ * engineFactor_.
     int periodHi_ = kControlPeriod;
     double invPeriod_ = 1.0 / kControlPeriod;
     int shift_ = 0;

@@ -902,9 +902,13 @@ Other engines and sources:
 
 - **FM** (`engine` 1): four operators; `fm.algorithm` picks one of the eight
   classic routings, `opN.ratio`, `opN.level` (modulation index up to 4 pi
-  radians), `opN.attack` .. `opN.release` and `fm.feedback`. A bright FM patch
-  aliases at 1x above a few hundred hertz: set `quality.oversampling` to 4x
-  (measured -24 dB at 1x, -142 dB at 4x for an 880 Hz cascade with feedback).
+  radians), `opN.attack` .. `opN.release` and `fm.feedback`. The FM engines
+  run at 176.4 kHz or more whatever `quality.oversampling` (192 kHz at
+  48 kHz), so a bright patch needs no oversampling: an 880 Hz carrier under a
+  modulator at ratio 4 and full index keeps what lies between its harmonics
+  130 dB under the note at 1x. Only sidebands past half that rate fold back
+  (every operator and the feedback at full: 16 dB under the note at any
+  factor).
 - **Wavetable** (`engine` 2): `wt1.bank` (Basic, Harmonic, Formant, FM or the
   User bank from `loadUserWavetable()`), `wt1.position` morphs across frames.
 - **Samples**, in every engine: load zones, then raise `sample.level`.
@@ -936,10 +940,12 @@ contain it. Zones loop as in `Sampler`; `sample.keyTrack` off plays every key
 at the zone's own pitch (drum one-shots).
 
 `quality.oversampling` at 2x or 4x renders the voices at the higher rate and
-reports the delay through `getLatency()` (64 and 68 samples). It helps FM,
-the driven ladder (-88 dB at 1x, -166 dB at 2x for a 1.76 kHz saw with drive
-4 and resonance 0.9) and the hard-synced sine at high pitch; the linear
-oscillators are cleanest at 1x. Renders are deterministic: the same events,
+reports the delay through `getLatency()` (64 and 68 samples). It helps the
+driven ladder (-88 dB at 1x, -166 dB at 2x for a 1.76 kHz saw with drive 4
+and resonance 0.9) and the hard-synced sine at high pitch; the linear
+oscillators are cleanest at 1x, and the FM engines, the string and the comb
+filter sound the same at every factor (they run at a rate of their own).
+Renders are deterministic: the same events,
 parameters and `voice.seed` give the same samples whatever the block size.
 
 Filters beyond the ladder and the state-variable ones (`filter.type`): a

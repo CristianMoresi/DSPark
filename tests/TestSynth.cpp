@@ -2747,6 +2747,138 @@ DSPARK_TEST(Synth_string_engine_is_in_tune_and_decays_in_its_time)
     EXPECT_GT(rms(x, 0, 4800), 0.01);
 }
 
+// The string at 1x, 2x and 4x: the same harmonics at the same levels while
+// the pluck dies away. Its loop runs at one rate whatever the factor; at the
+// voices' own rate its damping and brightness, a filter per sample, changed
+// with the factor.
+DSPARK_TEST(Synth_string_sounds_the_same_at_every_oversampling)
+{
+    auto pluck = [](float oversampling, size_t& latency) {
+        Synth s;
+        s.setParameter(P::Engine, choiceOf(synthesizer::Engine::String));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::MasterVolume, 0.0f);
+        s.setParameter(P::StringDecay, 2000.0f);
+        s.setParameter(P::Oversampling, oversampling);
+        s.prepare({ kFs, 256, 2 }, 2);
+        latency = static_cast<size_t>(s.getLatency());
+        return playNote(s, 57, 40000);
+    };
+    size_t l1 = 0, l2 = 0, l4 = 0;
+    const auto x1 = pluck(0.0f, l1);
+    const auto x2 = pluck(1.0f, l2);
+    const auto x4 = pluck(2.0f, l4);
+    double worst = 0.0;
+    for (size_t start : { size_t { 4800 }, size_t { 24000 } })
+        for (int k = 1; k <= 8; ++k)
+        {
+            const double hz = 220.0 * k;
+            const double one = levelAt(x1, hz, start + l1, 8192);
+            worst = std::max(worst, std::abs(toDb(levelAt(x2, hz, start + l2, 8192) / one)));
+            worst = std::max(worst, std::abs(toDb(levelAt(x4, hz, start + l4, 8192) / one)));
+        }
+    std::cout << "  string harmonics 1 to 8 at 2x and 4x against 1x: worst " << worst << " dB\n";
+    EXPECT_LT(worst, 0.05);
+}
+
+// A tone at the comb's cutoff, its damping at 0, half and full, at 1x, 2x
+// and 4x: it comes out by scale / (1 - g |H|), g the feedback and H the
+// damping one-pole at the tone (its pole 0.95 times the damping at 48 kHz,
+// with the same time constant at the comb's rate). That is the peak only
+// while the loop is in tune: the damping's own delay left it flat (1.3
+// semitones at 220 Hz and full damping without oversampling).
+DSPARK_TEST(Synth_comb_rings_at_its_cutoff_whatever_the_damping_and_the_oversampling)
+{
+    using FT = synthesizer::FilterType;
+    auto level = [](FT type, float morph, float oversampling) {
+        Synth s;
+        sineVoice(s);
+        s.setParameter(P::FilterType, choiceOf(type));
+        s.setParameter(P::FilterCutoff, 440.0f);
+        s.setParameter(P::FilterResonance, 0.9f);
+        s.setParameter(P::FilterMorph, morph);
+        s.setParameter(P::Oversampling, oversampling);
+        s.prepare({ kFs, 256, 2 }, 4);
+        const auto x = playNote(s, 69, 40000);
+        return levelAt(x, 440.0, 20000, 16384);
+    };
+    const double rate = 4.0 * kFs;   // the comb's rate at 48 kHz, at every factor
+    const double feedback = 0.98 * static_cast<double>(0.9f);
+    const double scale = std::sqrt(1.0 - feedback * feedback);
+    const double w = 2.0 * pi<double> * 440.0 / rate;
+    double worst = 0.0;
+    for (float oversampling : { 0.0f, 1.0f, 2.0f })
+    {
+        const double open = level(FT::Off, 0.0f, oversampling);
+        for (float morph : { 0.0f, 0.5f, 1.0f })
+        {
+            const double b = std::pow(0.95 * static_cast<double>(morph), 48000.0 / rate);
+            const double loss = (1.0 - b) / std::sqrt(1.0 - 2.0 * b * std::cos(w) + b * b);
+            const double model = scale / (1.0 - feedback * loss);
+            const double measured = level(FT::Comb, morph, oversampling) / open;
+            std::cout << "  comb at " << (1 << static_cast<int>(oversampling)) << "x, damping " << morph << ": "
+                      << toDb(measured) << " dB (model " << toDb(model) << ")\n";
+            worst = std::max(worst, std::abs(toDb(measured / model)));
+        }
+    }
+    EXPECT_LT(worst, 0.05);
+}
+
+// FM whose sidebands reach far past half the sample rate, without
+// oversampling: they used to fold back between the note's harmonics; at the
+// engines' own rate they stay where they are.
+DSPARK_TEST(Synth_fm_at_1x_keeps_its_sidebands_from_folding_back)
+{
+    // A modulator at ratio 4 and full level (index 4 pi) on a carrier at
+    // 880 Hz: sidebands every 3520 Hz out to some 48 kHz, all on the
+    // harmonics of 880 Hz. 48 kHz is not a multiple of 880 Hz, so a sideband
+    // folded back lands between them.
+    static const P levels[6] = { P::Op1Level, P::Op2Level, P::Op3Level, P::Op4Level, P::Op5Level, P::Op6Level };
+    static const P attacks[6] = { P::Op1Attack, P::Op2Attack, P::Op3Attack, P::Op4Attack, P::Op5Attack, P::Op6Attack };
+    auto offHarmonics = [](synthesizer::Engine engine) {
+        Synth s;
+        s.setParameter(P::Engine, choiceOf(engine));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::MasterVolume, 0.0f);
+        s.setParameter(P::FmFeedback, 0.0f);
+        s.setParameter(P::FmAlgorithm, 0.0f);    // four operators: 4 into 3 into 2 into 1
+        s.setParameter(P::Fm6Algorithm, 4.0f);   // six operators: 2 into 1 among others
+        for (int k = 0; k < 6; ++k)
+        {
+            s.setParameter(levels[k], k < 2 ? 1.0f : 0.0f);
+            s.setParameter(attacks[k], 0.0f);
+        }
+        s.setParameter(P::Op2Ratio, 4.0f);
+        s.prepare({ kFs, 256, 2 }, 2);
+        const auto x = playNote(s, 81, 60000);
+        constexpr size_t N = 32768;
+        std::vector<double> win(N), t(N), f(N + 2);
+        WindowFunctions<double>::kaiser(win.data(), static_cast<int>(N), 20.0, false);
+        for (size_t i = 0; i < N; ++i) t[i] = x[24000 + i] * win[i];
+        FFTReal<double> fft(N);
+        fft.forward(t.data(), f.data());
+        const double bin = kFs / static_cast<double>(N);
+        double off = 0.0, all = 0.0;
+        for (size_t k = 1; k <= N / 2; ++k)
+        {
+            const double power = f[2 * k] * f[2 * k] + f[2 * k + 1] * f[2 * k + 1];
+            all += power;
+            const double hz = static_cast<double>(k) * bin;
+            const double fromHarmonic = std::abs(hz - 880.0 * std::round(hz / 880.0));
+            if (hz >= 20.0 && hz <= 20000.0 && fromHarmonic > 16.0 * bin) off += power;
+        }
+        return 10.0 * std::log10(std::max(off, 1e-300) / std::max(all, 1e-300));
+    };
+    const double four = offHarmonics(synthesizer::Engine::Fm);
+    const double six = offHarmonics(synthesizer::Engine::Fm6);
+    std::cout << "  power off the harmonics up to 20 kHz, against the whole note: " << four
+              << " dB (four operators), " << six << " dB (six)\n";
+    EXPECT_LT(four, -80.0);
+    EXPECT_LT(six, -80.0);
+}
+
 // The modal engine: the modes of a free bar at their ratios, the first one
 // on the note and dying away in modal.decay.
 DSPARK_TEST(Synth_modal_engine_rings_at_its_modes)

@@ -76,9 +76,9 @@ All notable user-facing changes to DSPark are documented here.
     61 went over the louder of the two presets, most of them held at -1 dBFS
     by the limiter). The slot's first sound takes its values whole (its first
     50 ms peaked at -4.3 dBFS, where the same start with the values in place
-    peaks at -7.8). The two FM presets play at 2x oversampling (at 1x their
-    highest sidebands fold back, 42 and 55 dB down), and the bottom octave's
-    sub is a sine (a square at 8 Hz is a train of clicks).
+    peaks at -7.8). The FM presets play at 1x (the FM engines run at a rate
+    of their own, see Fixed), and the bottom octave's sub is a sine (a square
+    at 8 Hz is a train of clicks).
   - `DSParkLab/CheckSynthesizerPresets.cpp` renders every preset and fails
     when one names a control the slot does not have or leaves that level, when
     the slot's first sound is not at the level of its values, or when a change
@@ -514,6 +514,39 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `Synthesizer`: the FM engines, the string engine and the comb filter now
+  run at a rate of their own whatever `quality.oversampling`: `kEngineRate`
+  (176.4 kHz) or more, 192 kHz at 48 kHz for 1x, 2x and 4x alike, each voice
+  bringing them down through elliptic half-bands of its own (they sound a few
+  samples behind the voice's other sources; `getLatency()` is unchanged).
+  Without oversampling, FM sidebands past half the sample rate folded back
+  between the note's harmonics: an 880 Hz carrier under a modulator at ratio
+  4 and full index left what lies off its harmonics 2.6 dB under the note,
+  now 130 dB. Against a render at 768 kHz, the FM bell of the laboratory went
+  from -53 dB of alias at 1x to nothing measurable and the six-operator brass
+  from -38.8 to -63.3 dB, what 4x gave before. Every operator and the
+  feedback at full still fold back what passes 96 kHz (-15.7 dB against
+  768 kHz, as at 4x before). The string's loop and the comb's damping and
+  brightness, filters run once a sample, changed with the factor: a plucked
+  A3's first eight harmonics differed by up to 14.5 dB between 1x and 4x, now
+  0.003 dB. The comb's damping keeps its time constant at any rate (its pole
+  is defined at 48 kHz) and its loop allows for the damping's own delay: with
+  full damping it rang 1.3 semitones flat at 220 Hz and read -3.85 dB at its
+  cutoff where its model gives 1.14 dB, now within 1e-7 dB of the model at
+  every factor. Cost, eight notes held at 48 kHz (x64 with GCC and with
+  MSVC, Neoverse N2, Apple M1): without oversampling the FM engines take 2.6
+  to 3.1 times what they did, the string 1.9 to 2.1 and the comb on a saw 1.4
+  to 1.8; at 2x, 1.6 to 1.8, 1.4 to 1.5 and 1.06 to 1.27; at 4x the comb
+  takes 0.74 to 0.90 and the FM engines and the string 0.97 to 1.03. The FM
+  quality that took 4x before now costs 0.85 to 0.91 of it at 1x. Memory: two
+  decimators and two comb round trips per voice.
+- `ADSREnvelope`: the release stopped at 1e-4 and dropped to zero from there,
+  a step of -80 dB six times the release's own last step at the defaults
+  (200 ms, curve 3, 48 kHz), on which every note of a synthesizer ended. The
+  release now runs on to where it crosses zero, which its negative target
+  guarantees: the drop to zero is at most 0.93 of the step before it, for
+  curves of 0.5 to 10 and releases of 20 ms to 2 s. A release lasts a few
+  samples longer (six at the defaults).
 - `Synthesizer::reset()` took the parameters of the last block, not those
   set since: a volume set just before a reset came in from the old one, so
   the notes after it started at the old level on their way to the new (a

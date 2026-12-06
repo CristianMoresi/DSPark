@@ -51,12 +51,32 @@ All notable user-facing changes to DSPark are documented here.
   - Memory: `prepare()` reserves three delay lines per voice for the string
     engine and the comb filter, 8192 samples each at 48 kHz (about 3 MiB for
     sixteen voices in float).
+- `Synthesizer`: `fm.rate` (FM Rate: Standard, High). High runs both FM
+  engines at sixteen times their standard rate, 3.07 MHz at 48 kHz at every
+  `quality.oversampling` factor, brought down to that rate by sixteen-times
+  elliptic decimators of the same kind as the engines' own; a voice takes the
+  setting when it starts. The feedback keeps its time: at High it is the
+  source's mean over the stretch of the standard rate's last two samples,
+  which at the standard rate is the mean of those two samples, so a patch
+  keeps its timbre (one operator alone at ratio 11 on C5 with the feedback at
+  0.4: its first three harmonics within 0.16 dB of Standard, which is itself
+  within 0.16 dB of a render at 24.6 MHz). Against renders of the same engine
+  at up to 98.3 MHz, six operators in a stack of four modulators keep what
+  lies between the harmonics 120 dB under the note with the modulators at
+  level 0.5 (Standard: 9.9 dB), 32.2 dB with them at full level (6.8 dB) and
+  18.3 dB with the feedback at full as well (7.4 dB); the same at 1x, 2x and
+  4x to 0.4 dB. Cost: 10 to 16 times what a voice costs at Standard (eight
+  notes of the six-operator brass at 48 kHz take 1.4 to 2.5 s of processing
+  per second of sound on x64 with GCC and MSVC, Neoverse N2 and Apple M1).
+  Memory: per voice three sixteen-times decimators and the feedback's last 64
+  outputs for each unison copy, and one block of 2048 doubles. Standard, the
+  default, gives the same samples as before, bit for bit.
 - DSParkLab: a Synthesizer slot that plays by itself (a held chord, an
   arpeggio or a single note), with a tab for each section of the parameter
   table, a recording of its own for the sample source and the grains,
   tunings, the root note's own bend, pressure and timbre, and a preset for
   each part named above. `build.bat` compiles with `/bigobj`.
-  - 62 presets: the sounds a synthesizer is judged by (basses, leads, pads,
+  - 63 presets: the sounds a synthesizer is judged by (basses, leads, pads,
     keys, drums, effects), ten settings that push it to its limits (every
     voice with eight copies in unison, the top and the bottom of the keyboard,
     full FM depth, resonance and drive at the top, modulation at 100 Hz, voice
@@ -526,7 +546,8 @@ All notable user-facing changes to DSPark are documented here.
   from -53 dB of alias at 1x to nothing measurable and the six-operator brass
   from -38.8 to -63.3 dB, what 4x gave before. Every operator and the
   feedback at full still fold back what passes 96 kHz (-15.7 dB against
-  768 kHz, as at 4x before). The string's loop and the comb's damping and
+  768 kHz, as at 4x before; `fm.rate` High, see Added, renders them at
+  3.07 MHz). The string's loop and the comb's damping and
   brightness, filters run once a sample, changed with the factor: a plucked
   A3's first eight harmonics differed by up to 14.5 dB between 1x and 4x, now
   0.003 dB. The comb's damping keeps its time constant at any rate (its pole

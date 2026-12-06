@@ -129,13 +129,13 @@
  * rate at every factor, and FM at 1x folds back no more than at 4x.
  *
  * `fm.rate` High runs the two FM engines at sixteen times that rate
- * instead (3.07 MHz at 48 kHz) at every factor, for sixteen times their
- * work, and brings them down to it through sixteen-times decimators of the
- * same kind. A stack of operators deep enough to pass half the standard
- * rate folds that much less back: six operators in a stack of four
- * modulators at index 2 pi each (level 0.5) keep what lies between the
- * harmonics some 140 dB under the note (10 dB at Standard), and every
- * operator at full index some 32 dB (7 dB). A voice takes the setting when
+ * instead (3.07 MHz at 48 kHz) at every factor and brings them down to it
+ * through sixteen-times decimators of the same kind, for 10 to 16 times
+ * what a voice costs at Standard. A stack of operators deep enough to pass
+ * half the standard rate folds that much less back: six operators in a
+ * stack of four modulators at index 2 pi each (level 0.5) keep what lies
+ * between the harmonics 120 dB under the note (10 dB at Standard), and
+ * every operator at full index 32 dB (7 dB). A voice takes the setting when
  * it starts. The feedback keeps its time: at High it is the source's mean
  * over the stretch of the standard rate's last two samples, so a patch is
  * the same instrument at both settings. Every operator at full index has

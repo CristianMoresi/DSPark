@@ -906,9 +906,26 @@ Other engines and sources:
   run at 176.4 kHz or more whatever `quality.oversampling` (192 kHz at
   48 kHz), so a bright patch needs no oversampling: an 880 Hz carrier under a
   modulator at ratio 4 and full index keeps what lies between its harmonics
-  130 dB under the note at 1x. Only sidebands past half that rate fold back
-  (every operator and the feedback at full: 16 dB under the note at any
-  factor).
+  130 dB under the note at 1x. Only sidebands past half that rate fold back.
+  `fm.rate` High (FM Rate) runs both FM engines at sixteen times that rate,
+  3.07 MHz at 48 kHz, at every factor, for 10 to 16 times what a voice costs
+  at Standard; the feedback keeps its time, so a patch keeps its timbre.
+  Against renders of the same engine at up to 98.3 MHz, six operators in a
+  stack of four modulators (ratios 1, 3, 2, 5, 7 and 11 on C5, operators 1
+  and 3 heard) keep what lies between the harmonics this far under the note:
+
+  | Modulators, feedback | Standard | High    |
+  |----------------------|----------|---------|
+  | level 0.5, none      | 9.9 dB   | 120 dB  |
+  | level 0.5, 0.5       | 10.2 dB  | 114 dB  |
+  | level 1, none        | 6.8 dB   | 32.2 dB |
+  | level 1, 0.5         | 6.9 dB   | 21.5 dB |
+  | level 1, 1           | 7.4 dB   | 18.3 dB |
+
+  At level 1 the stack's sidebands reach some 12 MHz and only a render at
+  24.6 MHz keeps them from folding back; with the feedback at full as well
+  the patch never settles into a periodic tone, and a render at 49 MHz is
+  still 36 dB away from one at 98.3 MHz.
 - **Wavetable** (`engine` 2): `wt1.bank` (Basic, Harmonic, Formant, FM or the
   User bank from `loadUserWavetable()`), `wt1.position` morphs across frames.
 - **Samples**, in every engine: load zones, then raise `sample.level`.

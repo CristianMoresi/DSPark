@@ -4861,6 +4861,17 @@ private:
             // fm.rate High: the feedback's ring, copied in for the block.
             [[maybe_unused]] std::conditional_t<kHigh, FeedbackRing, NoRing> ring;
             if constexpr (kHigh) ring = v.fbRing[static_cast<size_t>(u)];
+            // At the voice's rate, while no operator's pitch moves, each
+            // phase step is divided once for the block: a ramp that holds is
+            // its start exactly, so the quotient is the per-sample one.
+            [[maybe_unused]] std::array<double, 4> held {};
+            [[maybe_unused]] bool moving = false;
+            if constexpr (F == 1)
+                for (int k = 0; k < 4; ++k)
+                {
+                    moving = moving || uv.opFreq[static_cast<size_t>(k)].step != 0.0;
+                    held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].start / engineRate_;
+                }
             for (int j = 0; j < m; ++j)
             {
                 const int pos = pos0 + j;
@@ -4880,6 +4891,9 @@ private:
                 else if constexpr (F > 1)
                     for (int k = 0; k < 4; ++k)
                         step[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
+                else if (moving)
+                    for (int k = 0; k < 4; ++k)
+                        held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
                 for (int e = 0; e < reps; ++e)
                 {
                     // Operator 4 feeds back the mean of its last two outputs
@@ -4917,7 +4931,7 @@ private:
                     {
                         double& ph = uv.opPhase[static_cast<size_t>(k)];
                         if constexpr (F > 1) ph += step[static_cast<size_t>(k)];
-                        else ph += uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
+                        else ph += held[static_cast<size_t>(k)];
                         if (ph >= 1.0) ph -= 1.0;
                     }
                     const int at = j * reps + e;
@@ -5237,6 +5251,16 @@ private:
             // fm.rate High: the feedback's ring, copied in for the block.
             [[maybe_unused]] std::conditional_t<kHigh, FeedbackRing, NoRing> ring;
             if constexpr (kHigh) ring = v.fbRing[static_cast<size_t>(u)];
+            // At the voice's rate, while no operator's pitch moves: each
+            // phase step once for the block, as in renderFm().
+            [[maybe_unused]] std::array<double, kNumOperators> held {};
+            [[maybe_unused]] bool moving = false;
+            if constexpr (F == 1)
+                for (int k = 0; k < kNumOperators; ++k)
+                {
+                    moving = moving || uv.opFreq[static_cast<size_t>(k)].step != 0.0;
+                    held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].start / engineRate_;
+                }
             for (int j = 0; j < m; ++j)
             {
                 const int pos = pos0 + j;
@@ -5255,6 +5279,11 @@ private:
                     depth = v.feedback.at(pos) * pi<double> * 0.5;
                     for (int k = 0; k < kNumOperators; ++k)
                         step[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
+                }
+                else if (moving)
+                {
+                    for (int k = 0; k < kNumOperators; ++k)
+                        held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
                 }
                 for (int e = 0; e < reps; ++e)
                 {
@@ -5281,7 +5310,7 @@ private:
                         if (((a.carriers >> k) & 1) != 0) sum += out[ki];
                         double& ph = uv.opPhase[ki];
                         if constexpr (F > 1) ph += step[ki];
-                        else ph += uv.opFreq[ki].at(pos) / engineRate_;
+                        else ph += held[ki];
                         if (ph >= 1.0) ph -= 1.0;
                     }
                     if constexpr (kHigh)

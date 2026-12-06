@@ -558,9 +558,11 @@ All notable user-facing changes to DSPark are documented here.
   MSVC, Neoverse N2, Apple M1): without oversampling the FM engines take 2.6
   to 3.1 times what they did, the string 1.9 to 2.1 and the comb on a saw 1.4
   to 1.8; at 2x, 1.6 to 1.8, 1.4 to 1.5 and 1.06 to 1.27; at 4x the comb
-  takes 0.74 to 0.90 and the FM engines and the string 0.97 to 1.03. The FM
-  quality that took 4x before now costs 0.85 to 0.91 of it at 1x. Memory: two
-  decimators and two comb round trips per voice.
+  takes 0.75 to 0.91, the string 1.00 to 1.01 and the FM engines 0.91 to 1.01,
+  their phase steps now divided once a block while no operator's pitch moves
+  (the same samples, bit for bit). The FM quality that took 4x before now
+  costs 0.85 to 0.91 of it at 1x. Memory: two decimators and two comb round
+  trips per voice.
 - `ADSREnvelope`: the release stopped at 1e-4 and dropped to zero from there,
   a step of -80 dB six times the release's own last step at the defaults
   (200 ms, curve 3, 48 kHz), on which every note of a synthesizer ended. The

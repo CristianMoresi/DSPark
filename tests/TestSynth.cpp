@@ -3228,6 +3228,177 @@ DSPARK_TEST(Synth_fm_kernel_matches_its_scalar_form)
 #endif
 }
 
+namespace {
+
+// A block of fm.rate Standard's kernel: 31 samples of the voice at F = 2 from
+// position 1 of the control period (62 samples, so its last group of four is
+// half padding), every pitch moving.
+constexpr int kFmRunCount = 62;
+constexpr int kFmRunFactor = 2;
+constexpr int kFmRunPosition = 1;
+constexpr int kFmRunRow = detail::kFmRunLength;
+
+struct FmRunCase
+{
+    const char* name;
+    unsigned char modulators[6];
+    unsigned char carriers;
+    int from, to;
+    unsigned char loop;   // the feedback loop's operators
+    double depth;         // the feedback's turns per unit, at the block's start
+};
+
+// The six-operator engine's first arrangement (operator 6 fed back by itself)
+// and its fourth (the loop 6, 5, 4, fed back from 4 into 6), as its table has
+// them; the second loop's depth is low enough that the loop does not amplify
+// the sine's rounding from sample to sample.
+const FmRunCase kFmRunCases[2] = { { "one operator fed back", { 2, 0, 8, 16, 32, 0 }, 5, 5, 5, 32, 0.05 },
+                                   { "a loop of three", { 2, 4, 0, 16, 32, 0 }, 9, 3, 5, 56, 0.002 } };
+
+struct FmRunInputs
+{
+    std::vector<double> amp, depth, weight;
+};
+
+FmRunInputs fmRunInputs(const FmRunCase& c)
+{
+    FmRunInputs in;
+    in.amp.assign(static_cast<size_t>(6 * kFmRunRow), 0.0);
+    in.depth.assign(static_cast<size_t>(kFmRunRow), 0.0);
+    in.weight.assign(static_cast<size_t>(kFmRunRow), 0.0);
+    int below = 0;
+    for (int t = 0; t < kFmRunRow; ++t)
+    {
+        const int j = t / kFmRunFactor;
+        if (t < kFmRunCount)
+        {
+            for (int k = 0; k < 6; ++k) in.amp[static_cast<size_t>(k * kFmRunRow + t)] = 0.9 - 0.1 * k + 0.002 * j;
+            in.depth[static_cast<size_t>(t)] = c.depth * (1.0 + 0.01 * j);
+        }
+        in.weight[static_cast<size_t>(t)] = static_cast<double>(t * kFmRunPosition + below);
+        below += t / kFmRunFactor;
+    }
+    return in;
+}
+
+double fmRunGrid(double x)
+{
+    return (x + 384.0) - 384.0;
+}
+
+void fmRunSetup(detail::FmRun& s, const FmRunCase& c, const FmRunInputs& in)
+{
+    s.ops = 6;
+    s.count = kFmRunCount;
+    s.index = 2.0;
+    s.gain = 0.5;
+    s.amp = in.amp.data();
+    s.depth = in.depth.data();
+    s.weight = in.weight.data();
+    for (int k = 0; k < 6; ++k)
+    {
+        s.modulators[k] = c.modulators[k];
+        s.phase[k] = fmRunGrid(0.137 * k + 0.05);
+        s.step[k] = fmRunGrid(2.1e-3 * (k + 1));
+        s.slope[k] = fmRunGrid(1e-6 * (k + 1));
+    }
+    s.live = 63;
+    s.carriers = c.carriers;
+    s.cycle = c.loop;
+    s.from = c.from;
+    s.to = c.to;
+    s.fb1 = 0.3;
+    s.fb2 = -0.2;
+    s.folded = true;   // every amplitude lies in [0, 1]
+}
+
+/** The kernel's rows, its sum heard and the feedback source's last two
+ *  outputs; `folded` false: the loop's long form, as for amplitudes past 1. */
+std::vector<double> fmRunRun(void (*kernel)(detail::FmRun&, double*, double*), const FmRunCase& c,
+                             bool folded = true)
+{
+    const auto in = fmRunInputs(c);
+    detail::FmRun s;
+    fmRunSetup(s, c, in);
+    s.folded = folded;
+    std::vector<double> rows(static_cast<size_t>(7 * kFmRunRow), 0.0);
+    kernel(s, rows.data(), rows.data() + 6 * kFmRunRow);
+    std::vector<double> out;
+    for (int r = 0; r < 7; ++r)
+        for (int t = 0; t < kFmRunCount; ++t) out.push_back(rows[static_cast<size_t>(r * kFmRunRow + t)]);
+    out.push_back(s.fb1);
+    out.push_back(s.fb2);
+    return out;
+}
+
+/** The same block from its definition, sample by sample and operator by
+ *  operator from the last, with std::sin: operator k at sample t is
+ *  amp sin(2 pi (phase + 2 times its modulators' sum)), the loop's target's
+ *  turns raised by depth times the source's last two outputs. */
+std::vector<double> fmRunReference(const FmRunCase& c)
+{
+    const auto in = fmRunInputs(c);
+    detail::FmRun s;
+    fmRunSetup(s, c, in);
+    std::vector<double> rows(static_cast<size_t>(7 * kFmRunCount), 0.0);
+    double f1 = s.fb1, f2 = s.fb2;
+    for (int t = 0; t < kFmRunCount; ++t)
+    {
+        const auto ts = static_cast<size_t>(t);
+        double out[6] = {};
+        for (int k = 5; k >= 0; --k)
+        {
+            double turns = s.phase[k] + t * s.step[k] + in.weight[ts] * s.slope[k];
+            for (int b = k + 1; b < 6; ++b)
+                if (((c.modulators[k] >> b) & 1) != 0) turns += 2.0 * out[b];
+            if (k == c.to) turns += in.depth[ts] * (f1 + f2);
+            out[k] = in.amp[static_cast<size_t>(k * kFmRunRow + t)] * std::sin(2.0 * pi<double> * turns);
+            rows[static_cast<size_t>(k * kFmRunCount + t)] = out[k];
+        }
+        double heard = 0.0;
+        for (int k = 5; k >= 0; --k)
+            if (((c.carriers >> k) & 1) != 0) heard += out[k];
+        rows[static_cast<size_t>(6 * kFmRunCount + t)] = 0.5 * heard;
+        f2 = f1;
+        f1 = out[c.from];
+    }
+    rows.push_back(f1);
+    rows.push_back(f2);
+    return rows;
+}
+
+} // namespace
+
+// fm.rate Standard's kernel against its definition evaluated with std::sin,
+// with one operator fed back by itself and with a loop through three: on each
+// kernel set the build carries, its vector form and its scalar form stay
+// within the sine's 1.06e-11 times what the stack of modulators makes of it.
+DSPARK_TEST(Synth_fm_standard_kernel_matches_its_definition)
+{
+    for (const FmRunCase& c : kFmRunCases)
+    {
+        const auto reference = fmRunReference(c);
+        const double wide = largestDifference(fmRunRun(&simd::fmRunKernel, c), reference);
+        const double one = largestDifference(fmRunRun(&simd::fmRunLanes<1>, c), reference);
+        const double unfolded = largestDifference(fmRunRun(&simd::fmRunKernel, c, false), reference);
+        std::cout << "  " << c.name << ": " << simd::kVecWidth<double> << " lanes " << wide << ", one lane " << one
+                  << ", the loop's long form " << unfolded << " from the definition\n";
+        EXPECT_LT(wide, 1e-7);
+        EXPECT_LT(one, 1e-7);
+        EXPECT_LT(unfolded, 1e-7);
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+        if (simd::runtimeDispatchSupported())
+        {
+            const double wide2 = largestDifference(fmRunRun(&simd::avx2::fmRunKernel, c), reference);
+            const double one2 = largestDifference(fmRunRun(&simd::avx2::fmRunLanes<1>, c), reference);
+            std::cout << "  " << c.name << ", AVX2 set: four lanes " << wide2 << ", one lane " << one2 << "\n";
+            EXPECT_LT(wide2, 1e-7);
+            EXPECT_LT(one2, 1e-7);
+        }
+#endif
+    }
+}
+
 // The modal engine: the modes of a free bar at their ratios, the first one
 // on the note and dying away in modal.decay.
 DSPARK_TEST(Synth_modal_engine_rings_at_its_modes)
@@ -3383,6 +3554,34 @@ DSPARK_TEST(Synth_newer_engines_filters_and_sources_ignore_the_block_size)
             s.setParameter(P::Mod1Source, choiceOf(MS::Lfo1));
             s.setParameter(P::Mod1Destination, choiceOf(MD::Pitch));
             s.setParameter(P::Mod1Amount, 0.3f);
+            s.setParameter(P::FilterCutoff, 5000.0f);
+        } },
+        { "four operators fed back, with vibrato, at 2x", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Fm));
+            s.setParameter(P::FmAlgorithm, 0.0f);
+            s.setParameter(P::Op2Level, 0.5f);  s.setParameter(P::Op2Ratio, 2.0f);
+            s.setParameter(P::Op3Level, 0.4f);  s.setParameter(P::Op3Ratio, 3.0f);
+            s.setParameter(P::Op4Level, 0.6f);
+            s.setParameter(P::FmFeedback, 0.7f);
+            s.setParameter(P::Unison, 2.0f);
+            s.setParameter(P::Lfo1Rate, 6.0f);
+            s.setParameter(P::Mod1Source, choiceOf(MS::Lfo1));
+            s.setParameter(P::Mod1Destination, choiceOf(MD::Pitch));
+            s.setParameter(P::Mod1Amount, 0.4f);
+            s.setParameter(P::Oversampling, 1.0f);
+            s.setParameter(P::FilterCutoff, 5000.0f);
+        } },
+        { "six operators fed back by one, at 4x", [](Synth& s) {
+            s.setParameter(P::Engine, choiceOf(E::Fm6));
+            s.setParameter(P::Fm6Algorithm, 0.0f);
+            s.setParameter(P::Op2Level, 0.6f);  s.setParameter(P::Op2Ratio, 3.0f);
+            s.setParameter(P::Op4Level, 0.7f);  s.setParameter(P::Op4Ratio, 5.0f);
+            s.setParameter(P::Op5Level, 0.4f);
+            s.setParameter(P::Op6Level, 0.5f);  s.setParameter(P::Op6Ratio, 2.0f);
+            s.setParameter(P::FmFeedback, 0.5f);
+            s.setParameter(P::PitchEnvAmount, -5.0f);
+            s.setParameter(P::PitchEnvDecay, 120.0f);
+            s.setParameter(P::Oversampling, 2.0f);
             s.setParameter(P::FilterCutoff, 5000.0f);
         } },
         { "string, K35 and a second filter", [](Synth& s) {

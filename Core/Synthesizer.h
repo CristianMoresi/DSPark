@@ -231,10 +231,37 @@ struct FmStretch
     int count = 0;                    ///< Samples: a multiple of four.
 };
 
+/// The length of a row of detail::FmRun: one control period at 4x.
+inline constexpr int kFmRunLength = 64;
+
+/// One block of an FM voice's operators at fm.rate Standard, as the kernel
+/// of detail/FmKernels.inl reads it (see Synthesizer::renderFmBlock()).
+/// Phases are in turns, on the grid of 2^-44 turns.
+struct FmRun
+{
+    const double* amp = nullptr;      ///< Operator k's amplitudes at amp + k * kFmRunLength (zeros past count).
+    const double* depth = nullptr;    ///< The feedback's turns per unit of its source's output, per sample.
+    const double* weight = nullptr;   ///< Sample t's multiple of an operator's slope (see Synthesizer::renderFmBlock()).
+    double phase[6] {};               ///< Each operator's phase at the first sample.
+    double step[6] {};                ///< Its phase step at the control period's first position.
+    double slope[6] {};               ///< The step's change per position of the control period.
+    double index = 0.0;               ///< Turns of phase per unit of a modulator's output.
+    double gain = 1.0;                ///< The scale of the carriers' sum.
+    double fb1 = 0.0, fb2 = 0.0;      ///< The feedback source's last two outputs: before the block, then after.
+    bool folded = false;              ///< The loop's target's amplitudes lie in [0, 1] (see simd::fmRunChain()).
+    unsigned char modulators[6] {};   ///< Bit b of entry k: operator b modulates operator k (b > k).
+    unsigned char live = 0;           ///< Bit k: operator k sounds (a silent one's row is neither written nor read).
+    unsigned char carriers = 0;       ///< Bit k: operator k is heard.
+    unsigned char cycle = 0;          ///< Bit k: operator k is in the feedback's loop (none while it is off).
+    int from = 0, to = 0;             ///< The feedback's source and target operators.
+    int ops = 0;                      ///< Operators: 4 or 6.
+    int count = 0;                    ///< Samples, at most kFmRunLength.
+};
+
 } // namespace detail
 } // namespace dspark
 
-// The kernel of fm.rate High (detail/FmKernels.inl), once per copy of the
+// The kernels of the FM engines (detail/FmKernels.inl), once per copy of the
 // vector abstraction: the build's own and, in x86-64 builds that select
 // kernels at run time, the AVX2+FMA one.
 #if defined(_MSC_VER)
@@ -276,6 +303,19 @@ inline void fmStretch(const FmStretch& s, double* rows, double* heard) noexcept
     }
 #endif
     simd::fmStretchKernel(s, rows, heard);
+}
+
+/// simd::fmRunKernel() on the kernel set in use.
+inline void fmRun(FmRun& s, double* rows, double* heard) noexcept
+{
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::isRuntimeDispatchActive())
+    {
+        simd::avx2::fmRunKernel(s, rows, heard);
+        return;
+    }
+#endif
+    simd::fmRunKernel(s, rows, heard);
 }
 
 /// simd::fmDecimateKernel() on the kernel set in use.
@@ -4702,12 +4742,10 @@ private:
     template <int F>
     void renderEngineAt(Voice& v, double* L, double* R, int m, int pos0) noexcept
     {
-        switch (v.engine)
-        {
-            case Engine::Fm:  renderFm<F>(v, L, R, m, pos0); break;
-            case Engine::Fm6: renderFm6<F>(v, L, R, m, pos0); break;
-            default:          renderString<F>(v, L, R, m, pos0); break;
-        }
+        if (v.engine == Engine::Fm || v.engine == Engine::Fm6)
+            renderFmBlock<F>(v, L, R, m, pos0);
+        else
+            renderString<F>(v, L, R, m, pos0);
     }
 
     /** The FM engines and the string, at engineRate_: engineFactor_ samples
@@ -5081,98 +5119,155 @@ private:
         }
     }
 
-    /** Four operators, @p F samples at engineRate_ for each of the voice's
-     *  @p m (their levels and pitches held across the F). fm.rate High:
-     *  renderFmHigh(). */
+    /** The FM engines at engineRate_ (fm.rate Standard; High:
+     *  renderFmHigh()): @p F samples for each of the voice's @p m, the
+     *  operators' levels and envelopes and the feedback's depth held across
+     *  the F, through the kernel of detail/FmKernels.inl (detail::fmRun()).
+     *
+     *  Operator k's phase step at position p of the control period is its
+     *  pitch there over engineRate_, step + p slope, each rounded to the grid
+     *  of 2^-44 turns (1.1e-8 Hz at 192 kHz). Its phase at sample t of the
+     *  block is then phase + t step + (t pos0 + G(t)) slope, with G(t) the sum
+     *  of floor(i / F) for i below t: every term lies on that grid, so the sum
+     *  is exact and a sample's phase the same in any block. */
     template <int F>
-    void renderFm(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    void renderFmBlock(Voice& v, double* L, double* R, int m, int pos0) noexcept
     {
-        // Modulation index: an operator at full level and envelope deviates
-        // its target's phase by up to 4 pi radians.
-        constexpr double kIndex = 4.0 * pi<double>;
-        constexpr int kMax = kControlPeriod * 4;
-        const int algorithm = std::clamp(ip(Param::FmAlgorithm), 0, 7);
+        static_assert(loopsAreClosed(), "an arrangement's feedback loop is not one the kernel runs");
+        constexpr int kRow = detail::kFmRunLength;
+        detail::FmRun s;
+        if (v.engine == Engine::Fm)
+        {
+            const Algorithm4& a = kAlgorithms4[static_cast<size_t>(std::clamp(ip(Param::FmAlgorithm), 0, 7))];
+            s.ops = 4;
+            for (int k = 0; k < 4; ++k) s.modulators[k] = a.modulators[k];
+            s.carriers = a.carriers;
+            s.gain = a.gain;
+            s.from = s.to = 3;
+        }
+        else
+        {
+            const Algorithm6& a = kAlgorithms6[static_cast<size_t>(std::clamp(ip(Param::Fm6Algorithm), 0, 31))];
+            s.ops = kNumOperators;
+            for (int k = 0; k < kNumOperators; ++k) s.modulators[k] = a.modulators[k];
+            s.carriers = a.carriers;
+            int heard = 0;
+            for (int k = 0; k < kNumOperators; ++k) heard += (a.carriers >> k) & 1;
+            s.gain = 1.0 / static_cast<double>(std::max(heard, 1));
+            s.from = a.feedbackFrom - 1;
+            s.to = a.feedbackTo - 1;
+        }
+        // An operator at full level and envelope moves its target's phase by
+        // up to 4 pi radians: two turns.
+        s.index = 2.0;
+        const int ops = s.ops;
+        const int n = m * F;
+        const int padded = (n + 3) & ~3;
+        s.count = n;
 
         // Operator amplitudes (level times envelope), shared by the unison
-        // copies. A silent operator costs no sine; its phase keeps running.
-        std::array<std::array<double, kMax>, 4> amp;   // every used entry is written below
-        std::array<bool, 4> live {};
-        for (int k = 0; k < 4; ++k) live[static_cast<size_t>(k)] = v.opLevel[static_cast<size_t>(k)].live();
-        for (int j = 0; j < m; ++j)
-            for (int k = 0; k < 4; ++k)
-                amp[static_cast<size_t>(k)][static_cast<size_t>(j)] =
-                    v.opLevel[static_cast<size_t>(k)].at(pos0 + j) * v.opEnv[static_cast<size_t>(k)].getNextValue();
+        // copies. Every envelope advances; a silent operator has no row. The
+        // feedback's target's within [0, 1] (its key scaling may raise it
+        // past 1) let the kernel's loop take its short form.
+        alignas(64) std::array<std::array<double, kRow>, kNumOperators> amp;   // the live rows are written
+        std::array<double, kRow> env;   // the first m entries are written
+        double lowest = 0.0, highest = 0.0;
+        for (int k = 0; k < ops; ++k)
+        {
+            const auto ki = static_cast<size_t>(k);
+            v.opEnv[ki].processBlock(env.data(), m);
+            if (!v.opLevel[ki].live()) continue;
+            s.live = static_cast<unsigned char>(s.live | (1u << k));
+            double* row = amp[ki].data();
+            for (int j = 0; j < m; ++j)
+            {
+                const double a = v.opLevel[ki].at(pos0 + j) * env[static_cast<size_t>(j)];
+                for (int e = 0; e < F; ++e) row[j * F + e] = a;
+                if (k == s.to)
+                {
+                    lowest = std::min(lowest, a);
+                    highest = std::max(highest, a);
+                }
+            }
+            std::fill(row + n, row + padded, 0.0);
+        }
+        s.amp = amp[0].data();
+        s.folded = lowest >= 0.0 && highest <= 1.0;
 
-        constexpr int reps = F;
+        // The feedback's loop, while it is on: the operators its target
+        // reaches that reach its source. Its depth in turns per unit of the
+        // source's output: f pi / 2 radians, over 2 pi.
+        alignas(64) std::array<double, kRow> depth;   // the first n entries are written while the loop runs
+        if (v.feedback.live())
+        {
+            std::array<unsigned, kNumOperators> reach {};   // bit q of reach[k]: k is q or modulates it
+            for (int k = 0; k < ops; ++k)
+            {
+                reach[static_cast<size_t>(k)] = 1u << k;
+                for (int q = 0; q < k; ++q)
+                    if ((s.modulators[q] >> k & 1u) != 0) reach[static_cast<size_t>(k)] |= reach[static_cast<size_t>(q)];
+            }
+            for (int k = 0; k < ops; ++k)
+                if ((reach[static_cast<size_t>(s.to)] >> k & 1u) != 0 && (reach[static_cast<size_t>(k)] >> s.from & 1u) != 0)
+                    s.cycle = static_cast<unsigned char>(s.cycle | (1u << k));
+            for (int j = 0; j < m; ++j)
+            {
+                const double d = v.feedback.at(pos0 + j) * 0.25;
+                for (int e = 0; e < F; ++e) depth[static_cast<size_t>(j * F + e)] = d;
+            }
+            s.depth = depth.data();
+        }
+
+        // Sample t's multiple of the slope, t pos0 + G(t), and the block
+        // end's (G(n) = F q (q - 1) / 2 + r q, n = q F + r).
+        alignas(64) std::array<double, kRow> weight;   // the first `padded` entries are written
+        int below = 0;
+        for (int t = 0; t < padded; ++t)
+        {
+            weight[static_cast<size_t>(t)] = static_cast<double>(t * pos0 + below);
+            below += t / F;
+        }
+        s.weight = weight.data();
+        const int whole = n / F, part = n % F;
+        const double endWeight = static_cast<double>(n * pos0 + F * whole * (whole - 1) / 2 + part * whole);
+
+        alignas(64) std::array<double, kNumOperators * kRow> rows;   // the live rows are written
+        alignas(64) std::array<double, kRow> heard;                  // the first `padded` entries are written
         for (int u = 0; u < v.unison; ++u)
         {
             auto& uv = v.uni[static_cast<size_t>(u)];
-            // At the voice's rate, while no operator's pitch moves, each
-            // phase step is divided once for the block: a ramp that holds is
-            // its start exactly, so the quotient is the per-sample one.
-            [[maybe_unused]] std::array<double, 4> held {};
-            [[maybe_unused]] bool moving = false;
-            if constexpr (F == 1)
-                for (int k = 0; k < 4; ++k)
-                {
-                    moving = moving || uv.opFreq[static_cast<size_t>(k)].step != 0.0;
-                    held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].start / engineRate_;
-                }
-            for (int j = 0; j < m; ++j)
+            for (int k = 0; k < ops; ++k)
             {
-                const int pos = pos0 + j;
-                auto op = [&](int k, double pm) noexcept {
-                    return live[static_cast<size_t>(k)]
-                        ? amp[static_cast<size_t>(k)][static_cast<size_t>(j)]
-                              * fastSin(twoPi<double> * uv.opPhase[static_cast<size_t>(k)] + pm)
-                        : 0.0;
-                };
-                // Held across the F samples: the feedback's depth and, above
-                // the voice's rate, each operator's phase step.
-                const double depth = v.feedback.at(pos) * pi<double> * 0.5;
-                [[maybe_unused]] std::array<double, 4> step {};
-                if constexpr (F > 1)
-                    for (int k = 0; k < 4; ++k)
-                        step[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
-                else if (moving)
-                    for (int k = 0; k < 4; ++k)
-                        held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
-                for (int e = 0; e < reps; ++e)
-                {
-                    // Operator 4 feeds back the mean of its last two outputs.
-                    const double o4 = op(3, depth * (uv.fb1 + uv.fb2));
-                    uv.fb2 = uv.fb1;
-                    uv.fb1 = o4;
-                    double out = 0.0;
-                    switch (algorithm)
-                    {
-                        case 0: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, kIndex * o3);
-                                  out = op(0, kIndex * o2); break; }
-                        case 1: { const double o3 = op(2, 0.0); const double o2 = op(1, kIndex * (o3 + o4));
-                                  out = op(0, kIndex * o2); break; }
-                        case 2: { const double o3 = op(2, 0.0); const double o2 = op(1, kIndex * o3);
-                                  out = op(0, kIndex * (o2 + o4)); break; }
-                        case 3: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, 0.0);
-                                  out = op(0, kIndex * (o2 + o3)); break; }
-                        case 4: { const double o3 = op(2, kIndex * o4); const double o2 = op(1, 0.0);
-                                  out = 0.5 * (op(0, kIndex * o2) + o3); break; }
-                        case 5: out = (op(0, kIndex * o4) + op(1, kIndex * o4) + op(2, kIndex * o4)) / 3.0; break;
-                        case 6: out = (op(0, 0.0) + op(1, 0.0) + op(2, kIndex * o4)) / 3.0; break;
-                        default: out = 0.25 * (op(0, 0.0) + op(1, 0.0) + op(2, 0.0) + o4); break;
-                    }
-                    for (int k = 0; k < 4; ++k)
-                    {
-                        double& ph = uv.opPhase[static_cast<size_t>(k)];
-                        if constexpr (F > 1) ph += step[static_cast<size_t>(k)];
-                        else ph += held[static_cast<size_t>(k)];
-                        if (ph >= 1.0) ph -= 1.0;
-                    }
-                    const int at = j * reps + e;
-                    L[at] += out * uv.gainL;
-                    R[at] += out * uv.gainR;
-                }
+                const auto ki = static_cast<size_t>(k);
+                s.phase[k] = onGrid(uv.opPhase[ki]);
+                s.step[k] = onGrid(uv.opFreq[ki].start / engineRate_);
+                s.slope[k] = onGrid(uv.opFreq[ki].step / engineRate_);
+            }
+            s.fb1 = uv.fb1;
+            s.fb2 = uv.fb2;
+            detail::fmRun(s, rows.data(), heard.data());
+            uv.fb1 = s.fb1;
+            uv.fb2 = s.fb2;
+            for (int k = 0; k < ops; ++k)
+            {
+                // Exact, as every phase of the block.
+                const double ph = s.phase[k] + static_cast<double>(n) * s.step[k] + endWeight * s.slope[k];
+                uv.opPhase[static_cast<size_t>(k)] = ph - std::floor(ph);
+            }
+            for (int t = 0; t < n; ++t)
+            {
+                L[t] += heard[static_cast<size_t>(t)] * uv.gainL;
+                R[t] += heard[static_cast<size_t>(t)] * uv.gainR;
             }
         }
+    }
+
+    /** @p x rounded to the nearest multiple of 2^-44 for |x| below 128:
+     *  adding and taking away 1.5 * 2^8 leaves 44 bits of fraction. */
+    static double onGrid(double x) noexcept
+    {
+        constexpr double kShift = 384.0;
+        return (x + kShift) - kShift;
     }
 
     // -- Oscillator 2 into oscillator 1 (analog engine) ---------------------------------
@@ -5451,98 +5546,39 @@ private:
         { { 0, 0, 8, 0, 32, 0 }, 23, 6, 6 },   { { 0, 0, 8, 16, 0, 0 }, 39, 5, 5 },
         { { 0, 0, 0, 0, 32, 0 }, 31, 6, 6 },   { { 0, 0, 0, 0, 0, 0 }, 63, 6, 6 } };
 
-    /** Six operators, @p F samples at engineRate_ for each of the voice's
-     *  @p m (their levels and pitches held across the F). fm.rate High:
-     *  renderFmHigh(). */
-    template <int F>
-    void renderFm6(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    /** What renderFmBlock() and its kernel take for granted of an
+     *  arrangement: the feedback's target is modulated by nothing but the
+     *  feedback, its source lies in the loop, and every operator of the loop
+     *  is modulated only by others of the loop or by operators above its
+     *  target (which a group computes before it). */
+    static constexpr bool loopIsClosed(const uint8_t* modulators, int ops, int from, int to) noexcept
     {
-        // As the four-operator engine: an operator at full level and
-        // envelope moves its target's phase by up to 4 pi radians.
-        constexpr double kIndex = 4.0 * pi<double>;
-        const Algorithm6& a = kAlgorithms6[static_cast<size_t>(std::clamp(ip(Param::Fm6Algorithm), 0, 31))];
-        const int from = a.feedbackFrom - 1;
-        const int to = a.feedbackTo - 1;
-        int heard = 0;
-        for (int k = 0; k < kNumOperators; ++k) heard += (a.carriers >> k) & 1;
-        const double share = 1.0 / static_cast<double>(std::max(heard, 1));
-
-        std::array<std::array<double, kSourceBlock>, kNumOperators> amp {};
-        std::array<bool, kNumOperators> live {};
-        for (int k = 0; k < kNumOperators; ++k) live[static_cast<size_t>(k)] = v.opLevel[static_cast<size_t>(k)].live();
-        for (int j = 0; j < m; ++j)
-            for (int k = 0; k < kNumOperators; ++k)
-                amp[static_cast<size_t>(k)][static_cast<size_t>(j)] =
-                    v.opLevel[static_cast<size_t>(k)].at(pos0 + j) * v.opEnv[static_cast<size_t>(k)].getNextValue();
-
-        constexpr int reps = F;
-        for (int u = 0; u < v.unison; ++u)
+        unsigned reach[6] {};
+        for (int k = 0; k < ops; ++k)
         {
-            auto& uv = v.uni[static_cast<size_t>(u)];
-            // At the voice's rate, while no operator's pitch moves: each
-            // phase step once for the block, as in renderFm().
-            [[maybe_unused]] std::array<double, kNumOperators> held {};
-            [[maybe_unused]] bool moving = false;
-            if constexpr (F == 1)
-                for (int k = 0; k < kNumOperators; ++k)
-                {
-                    moving = moving || uv.opFreq[static_cast<size_t>(k)].step != 0.0;
-                    held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].start / engineRate_;
-                }
-            for (int j = 0; j < m; ++j)
-            {
-                const int pos = pos0 + j;
-                // Held across the F samples: the feedback's depth and, above
-                // the voice's rate, each operator's phase step.
-                [[maybe_unused]] double depth = 0.0;
-                [[maybe_unused]] std::array<double, kNumOperators> step {};
-                if constexpr (F > 1)
-                {
-                    depth = v.feedback.at(pos) * pi<double> * 0.5;
-                    for (int k = 0; k < kNumOperators; ++k)
-                        step[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
-                }
-                else if (moving)
-                {
-                    for (int k = 0; k < kNumOperators; ++k)
-                        held[static_cast<size_t>(k)] = uv.opFreq[static_cast<size_t>(k)].at(pos) / engineRate_;
-                }
-                for (int e = 0; e < reps; ++e)
-                {
-                    std::array<double, kNumOperators> out {};
-                    double sum = 0.0;
-                    for (int k = kNumOperators - 1; k >= 0; --k)
-                    {
-                        const auto ki = static_cast<size_t>(k);
-                        double pm = 0.0;
-                        const int mask = a.modulators[k];
-                        for (int n = k + 1; n < kNumOperators; ++n)
-                            if (((mask >> n) & 1) != 0) pm += out[static_cast<size_t>(n)];
-                        pm *= kIndex;
-                        // The feedback: the mean of its source's last two
-                        // outputs.
-                        if (k == to)
-                        {
-                            if constexpr (F > 1) pm += depth * (uv.fb1 + uv.fb2);
-                            else pm += v.feedback.at(pos) * pi<double> * 0.5 * (uv.fb1 + uv.fb2);
-                        }
-                        if (live[ki])
-                            out[ki] = amp[ki][static_cast<size_t>(j)] * fastSin(twoPi<double> * uv.opPhase[ki] + pm);
-                        if (((a.carriers >> k) & 1) != 0) sum += out[ki];
-                        double& ph = uv.opPhase[ki];
-                        if constexpr (F > 1) ph += step[ki];
-                        else ph += held[ki];
-                        if (ph >= 1.0) ph -= 1.0;
-                    }
-                    uv.fb2 = uv.fb1;
-                    uv.fb1 = out[static_cast<size_t>(from)];
-                    const double s = sum * share;
-                    const int at = j * reps + e;
-                    L[at] += s * uv.gainL;
-                    R[at] += s * uv.gainR;
-                }
-            }
+            reach[k] = 1u << k;
+            for (int q = 0; q < k; ++q)
+                if ((modulators[q] >> k & 1u) != 0) reach[k] |= reach[q];
         }
+        unsigned loop = 0;
+        for (int k = 0; k < ops; ++k)
+            if ((reach[to] >> k & 1u) != 0 && (reach[k] >> from & 1u) != 0) loop |= 1u << k;
+        if (modulators[to] != 0 || (loop >> from & 1u) == 0) return false;
+        for (int k = 0; k < ops; ++k)
+            if ((loop >> k & 1u) != 0)
+                for (int b = 0; b <= to; ++b)
+                    if ((modulators[k] >> b & 1u) != 0 && (loop >> b & 1u) == 0) return false;
+        return true;
+    }
+
+    /** loopIsClosed() of every arrangement of both engines. */
+    static constexpr bool loopsAreClosed() noexcept
+    {
+        for (const auto& a : kAlgorithms6)
+            if (!loopIsClosed(a.modulators, kNumOperators, a.feedbackFrom - 1, a.feedbackTo - 1)) return false;
+        for (const auto& a : kAlgorithms4)
+            if (!loopIsClosed(a.modulators, 4, 3, 3)) return false;
+        return true;
     }
 
     // -- String, modal, additive and granular engines -------------------------------------

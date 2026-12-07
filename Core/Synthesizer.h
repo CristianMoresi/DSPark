@@ -363,6 +363,15 @@ inline void fmDecimate(const double* x, const double* taps, int length, int rate
  * speed of the phase, normalized at that speed, and the linear triangle is
  * read dcDelay() samples late with band-limited corners. A pulse width that
  * moves across the phase makes its step at the sample.
+ *
+ * The increment moves every sample, so the phase is integrated to third
+ * order: between two samples the increment is the parabola through the last
+ * three (Adams-Moulton), the phase its cubic integral, and each edge is
+ * placed where that cubic crosses it, on either side of the moment the
+ * phase turns. Taken as constant over each sample instead, the phase put
+ * every edge off by an error that depends on where the samples fall, which
+ * left what is not a harmonic 37 dB under a saw at 1760 Hz (48 kHz, depth
+ * 2); on the cubic, 88 dB in the model the generator was designed on.
  */
 template <typename T>
 class ThroughZeroOscillator
@@ -377,7 +386,7 @@ public:
      *  analog triangle's integrator is set so that the first sample is
      *  @p first, the sample the stream it takes over gives next; with none
      *  (NaN) it stands on its steady curve where the late square stood a
-     *  sample before. */
+     *  sample before. The first sample is at @p phase itself. */
     void start(Wave wave, double phase, double inc, double width,
                double first = std::numeric_limits<double>::quiet_NaN()) noexcept
     {
@@ -385,8 +394,12 @@ public:
         head_ = 0;
         wave_ = wave;
         phase_ = phase - std::floor(phase);
+        fresh_ = true;
+        prev_ = inc;
+        prev2_ = inc;
         width_ = width;
-        incs_.fill(inc);
+        steps_.fill(inc);
+        at_ = 0;
         tri_ = 0.0;
         const double a = std::abs(inc);
         if (!(a > 0.0) || wave == Wave::Sine) return;
@@ -439,127 +452,228 @@ public:
     {
         [[maybe_unused]] const auto& table = MinBlepTable<T>::instance();
         const double delay = static_cast<double>(table.dcDelay());
-        [[maybe_unused]] const int whole = static_cast<int>(delay);
+        [[maybe_unused]] const int whole = std::min(static_cast<int>(delay), kSteps - 2);
         [[maybe_unused]] const double part = delay - static_cast<double>(whole);
         double ph = phase_;
         for (int j = 0; j < m; ++j)
         {
             const double i = inc[j];
+            double next = ph;
+            if (!fresh_)
+            {
+                // The increment from the last sample to this one: the
+                // parabola a + b t + c t^2 through the last three.
+                const double a = prev_;
+                const double b = 0.5 * (i - prev2_);
+                const double c = 0.5 * (i - 2.0 * prev_ + prev2_);
+                next = ph + (a + 0.5 * b + c / 3.0);
+                if constexpr (W != Wave::Sine)
+                {
+                    // An edge between the two phases, or an increment that
+                    // passes zero inside the sample (its end is i): only
+                    // then is the cubic solved.
+                    const double lo = std::min(ph, next), hi = std::max(ph, next);
+                    bool edge = std::floor(hi) > lo;
+                    if constexpr (W == Wave::Pulse) edge = edge || width_ + std::floor(hi - width_) > lo;
+                    else if constexpr (W != Wave::Saw) edge = edge || 0.5 + std::floor(hi - 0.5) > lo;
+                    const bool turns = (a < 0.0) != (i < 0.0)
+                                    || (a * c > 0.0 && a * b < 0.0 && std::abs(b) < 2.0 * std::abs(c) && 4.0 * a * c < b * b);
+                    if (edge || turns) [[unlikely]] cross<W>(ph, next, a, b, c);
+                }
+                push(next - ph);
+            }
+            fresh_ = false;
+            prev2_ = prev_;
+            prev_ = i;
+            next -= std::floor(next);
             if constexpr (W == Wave::Pulse)
             {
                 // The width moved across the phase: its step at this sample.
                 const double w = width[j];
-                if ((ph < w) != (ph < width_)) table.addStepAt(store_.data(), head_, T(ph < w ? 2 : -2), 0.0);
+                if ((next < w) != (next < width_)) table.addStepAt(store_.data(), head_, T(next < w ? 2 : -2), 0.0);
                 width_ = w;
             }
-            const T pending = take();
-            const int slot = head_;
-            double next = ph + i;
             if constexpr (W == Wave::Sine)
             {
-                out[j] = static_cast<T>(fastSin(ph * twoPi<double>)) + pending;
-                next -= std::floor(next);
+                out[j] = static_cast<T>(fastSin(next * twoPi<double>));
             }
             else if constexpr (W == Wave::Saw)
             {
-                out[j] = static_cast<T>(2.0 * ph - 1.0 - 2.0 * i * delay) + pending;
-                if (next >= 1.0)
-                {
-                    table.addStepAt(store_.data(), slot, T(-2), (next - 1.0) / i);
-                    next -= 1.0;
-                }
-                else if (next < 0.0)
-                {
-                    table.addStepAt(store_.data(), slot, T(2), next / i);
-                    next += 1.0;
-                }
+                // The ramp dcDelay() samples late, as the edges' corrections are.
+                out[j] = static_cast<T>(2.0 * (next - lag(whole, part)) - 1.0) + take();
             }
-            else if constexpr (W == Wave::Pulse || W == Wave::Triangle)
+            else if constexpr (W == Wave::Pulse)
             {
-                const bool exact = W == Wave::Triangle;
-                const double w = W == Wave::Pulse ? width_ : 0.5;
-                const T drive = (ph < w ? T(1) : T(-1)) + pending;
-                if constexpr (W == Wave::Pulse)
-                {
-                    out[j] = drive - static_cast<T>(2.0 * w - 1.0);
-                }
-                else
-                {
-                    const double a = std::abs(i);
-                    tri_ = (1.0 - a) * tri_ + i * static_cast<double>(drive);
-                    out[j] = static_cast<T>(tri_ * normAt(a));
-                }
-                // Forwards the falling edge gives -2 and the wrap +2;
-                // backwards each gives the opposite.
-                if (i >= 0.0)
-                {
-                    if (ph < w && next >= w) table.addStepAt(store_.data(), slot, T(-2), (next - w) / i, exact);
-                    if (next >= 1.0)
-                    {
-                        table.addStepAt(store_.data(), slot, T(2), (next - 1.0) / i, exact);
-                        if (next >= 1.0 + w)
-                            table.addStepAt(store_.data(), slot, T(-2), (next - 1.0 - w) / i, exact);
-                        next -= 1.0;
-                    }
-                }
-                else
-                {
-                    if (ph >= w && next < w) table.addStepAt(store_.data(), slot, T(2), (next - w) / i, exact);
-                    if (next < 0.0)
-                    {
-                        table.addStepAt(store_.data(), slot, T(-2), next / i, exact);
-                        if (next < w - 1.0)
-                            table.addStepAt(store_.data(), slot, T(2), (next - (w - 1.0)) / i, exact);
-                        next += 1.0;
-                    }
-                }
+                out[j] = ((next < width_ ? T(1) : T(-1)) + take()) - static_cast<T>(2.0 * width_ - 1.0);
+            }
+            else if constexpr (W == Wave::Triangle)
+            {
+                // The square drives the integrator dcDelay() samples late:
+                // the increment there.
+                const double s = (1.0 - part) * step(whole) + part * step(whole + 1);
+                const double a = std::abs(s);
+                const T drive = (next < 0.5 ? T(1) : T(-1)) + take();
+                tri_ = (1.0 - a) * tri_ + s * static_cast<double>(drive);
+                out[j] = static_cast<T>(tri_ * normAt(a));
             }
             else
             {
-                // The line read dcDelay() samples late: its phase then, from
-                // the increments that led here.
-                double late = ph - part * incs_[static_cast<size_t>(whole)];
-                for (int k = 0; k < whole; ++k) late -= incs_[static_cast<size_t>(k)];
+                double late = next - lag(whole, part);
                 late -= std::floor(late);
-                out[j] = static_cast<T>(late < 0.5 ? 4.0 * late - 1.0 : 3.0 - 4.0 * late) + pending;
-                for (size_t k = incs_.size() - 1; k > 0; --k) incs_[k] = incs_[k - 1];
-                incs_[0] = i;
-                // The peak at a half takes 8 off the slope either way, the
-                // trough at the wrap adds 8 (in cycles: times |i| per sample).
-                if (i >= 0.0)
-                {
-                    if (ph < 0.5 && next >= 0.5)
-                        table.addDelayedRampAt(store_.data(), slot, T(-8.0 * i), (next - 0.5) / i);
-                    if (next >= 1.0)
-                    {
-                        table.addDelayedRampAt(store_.data(), slot, T(8.0 * i), (next - 1.0) / i);
-                        next -= 1.0;
-                    }
-                }
-                else
-                {
-                    if (ph >= 0.5 && next < 0.5)
-                        table.addDelayedRampAt(store_.data(), slot, T(8.0 * i), (next - 0.5) / i);
-                    if (next < 0.0)
-                    {
-                        table.addDelayedRampAt(store_.data(), slot, T(-8.0 * i), next / i);
-                        next += 1.0;
-                    }
-                }
+                out[j] = static_cast<T>(late < 0.5 ? 4.0 * late - 1.0 : 3.0 - 4.0 * late) + take();
             }
             ph = next;
         }
         phase_ = ph;
     }
 
+    /** The phase of the last sample (of the next one before any after start()). */
     [[nodiscard]] double phase() const noexcept { return phase_; }
     [[nodiscard]] Wave wave() const noexcept { return wave_; }
+    /** The phase of the sample after the last one at the increment @p inc. */
+    [[nodiscard]] double nextPhase(double inc) const noexcept
+    {
+        if (fresh_) return phase_;
+        const double p = phase_ + prev_ + 0.25 * (inc - prev2_) + (inc - 2.0 * prev_ + prev2_) / 6.0;
+        return p - std::floor(p);
+    }
 
 private:
     static constexpr int kTaps = MinBlepTable<T>::kTaps;
     /// Two kernels and the margin the table writes past one (see
     /// MinBlepTable::addStepAt()): a correction starts at most kTaps - 1 in.
     static constexpr int kStore = 2 * kTaps + MinBlepTable<T>::kStoreMargin;
+    static constexpr int kSteps = 8;   ///< Phase steps kept (the late reads go back dcDelay() + 1).
+
+    /** The edges of @p W the phase crossed from @p from (the last sample) to
+     *  @p to (this one, unwrapped) on the cubic from + a t + b t^2 / 2 +
+     *  c t^3 / 3, split where its increment a + b t + c t^2 passes zero:
+     *  each correction starts at this sample, 1 - t after its crossing. */
+    template <Wave W>
+    DSPARK_NOINLINE void cross(double from, double to, double a, double b, double c) noexcept
+    {
+        // Where the increment passes zero inside the sample, if it does.
+        double t1 = 1.0, t2 = 1.0;
+        const double end = a + b + c;
+        const bool turns = (a < 0.0) != (end < 0.0);
+        if (c != 0.0)
+        {
+            const double v = -0.5 * b / c;   // the increment's extremum
+            const bool dips = v > 0.0 && v < 1.0 && ((a + b * v + c * v * v) < 0.0) != (a < 0.0);
+            if (turns || dips) [[unlikely]]
+            {
+                const double disc = std::max(b * b - 4.0 * a * c, 0.0);
+                const double q = -0.5 * (b + (b < 0.0 ? -std::sqrt(disc) : std::sqrt(disc)));
+                double r1 = q / c, r2 = q != 0.0 ? a / q : 1.0;
+                if (r1 > r2) std::swap(r1, r2);
+                if (r1 > 0.0 && r1 < 1.0) t1 = r1;
+                if (r2 > 0.0 && r2 < 1.0) { if (t1 < 1.0) t2 = r2; else t1 = r2; }
+            }
+        }
+        else if (turns) [[unlikely]]
+        {
+            t1 = -a / b;
+        }
+        if (t1 >= 1.0) [[likely]]
+        {
+            crossPiece<W>(from, to, from, a, b, c, 0.0, 1.0);
+            return;
+        }
+        const double p1 = cubic(from, a, b, c, t1);
+        crossPiece<W>(from, p1, from, a, b, c, 0.0, t1);
+        if (t2 >= 1.0)
+        {
+            crossPiece<W>(p1, to, from, a, b, c, t1, 1.0);
+            return;
+        }
+        const double p2 = cubic(from, a, b, c, t2);
+        crossPiece<W>(p1, p2, from, a, b, c, t1, t2);
+        crossPiece<W>(p2, to, from, a, b, c, t2, 1.0);
+    }
+
+    /** The phase on the cubic at @p t. */
+    static double cubic(double from, double a, double b, double c, double t) noexcept
+    {
+        return from + t * (a + t * (0.5 * b + t * (c / 3.0)));
+    }
+
+    /** cross() on a stretch [@p t0, @p t1] where the phase moves one way,
+     *  from @p p0 to @p p1. */
+    template <Wave W>
+    void crossPiece(double p0, double p1, double from, double a, double b, double c, double t0, double t1) noexcept
+    {
+        if (p0 == p1) return;
+        const double lo = std::min(p0, p1), hi = std::max(p0, p1);
+        const bool up = p1 > p0;
+        const auto& blep = MinBlepTable<T>::instance();
+        // The edge at @p e (0 to 1) as the stretch would cross it (once at
+        // most: it moves less than a cycle), and whether it does.
+        const auto edgeOf = [&](double e) noexcept { return e + std::floor(hi - e); };
+        const auto when = [&](double edge) noexcept {
+            // Newton from the chord, kept inside the stretch.
+            double t = t0 + (t1 - t0) * (edge - p0) / (p1 - p0);
+            double below = t0, above = t1;
+            for (int k = 0; k < 5; ++k)
+            {
+                const double v = cubic(from, a, b, c, t) - edge;
+                if ((v > 0.0) == up) above = t; else below = t;
+                const double slope = a + t * (b + t * c);
+                double n = slope != 0.0 ? t - v / slope : 0.5 * (below + above);
+                if (!(n >= below && n <= above)) n = 0.5 * (below + above);
+                t = n;
+            }
+            return t;
+        };
+        [[maybe_unused]] const auto jumpAt = [&](double e, T jump) noexcept {
+            const double edge = edgeOf(e);
+            if (edge > lo) blep.addStepAt(store_.data(), head_, up ? jump : -jump, 1.0 - when(edge), W == Wave::Triangle);
+        };
+        if constexpr (W == Wave::Saw)
+        {
+            jumpAt(0.0, T(-2));
+        }
+        else if constexpr (W == Wave::Pulse)
+        {
+            jumpAt(0.0, T(2));
+            jumpAt(width_, T(-2));
+        }
+        else if constexpr (W == Wave::Triangle)
+        {
+            jumpAt(0.0, T(2));
+            jumpAt(0.5, T(-2));
+        }
+        else
+        {
+            // The corners change the slope by 8 times the speed of the
+            // phase there: up at the trough, down at the peak, either way.
+            const auto corner = [&](double e, double sign) noexcept {
+                const double edge = edgeOf(e);
+                if (!(edge > lo)) return;
+                const double t = when(edge);
+                const double speed = std::abs(a + t * (b + t * c));
+                blep.addDelayedRampAt(store_.data(), head_, static_cast<T>(sign * 8.0 * speed), 1.0 - t);
+            };
+            corner(0.0, 1.0);
+            corner(0.5, -1.0);
+        }
+    }
+
+    /** The phase step @p k samples back (0: into this sample). */
+    [[nodiscard]] double step(int k) const noexcept { return steps_[static_cast<size_t>((at_ - k) & (kSteps - 1))]; }
+
+    void push(double s) noexcept
+    {
+        at_ = (at_ + 1) & (kSteps - 1);
+        steps_[static_cast<size_t>(at_)] = s;
+    }
+
+    /** How far the phase moved over the last dcDelay() samples. */
+    [[nodiscard]] double lag(int whole, double part) const noexcept
+    {
+        double sum = part * step(whole);
+        for (int k = 0; k < whole; ++k) sum += step(k);
+        return sum;
+    }
 
     /** The correction pending for this sample, moving on to the next one's;
      *  past the first kernel's length the rest moves back to the start. */
@@ -594,11 +708,14 @@ private:
 
     alignas(64) std::array<T, kStore> store_ {};
     int head_ = 0;
+    int at_ = 0;
     Wave wave_ = Wave::Sine;
+    bool fresh_ = true;
     double phase_ = 0.0;
+    double prev_ = 0.0, prev2_ = 0.0;   ///< The increments of the last two samples, the latest first.
     double width_ = 0.5;
     double tri_ = 0.0;
-    std::array<double, 8> incs_ {};   ///< The last increments, the latest first (the line's late read).
+    std::array<double, kSteps> steps_ {};   ///< The last phase steps, a ring (push(), step()).
 };
 
 } // namespace detail
@@ -5640,11 +5757,13 @@ private:
         const bool synced = ip(oscParam(0, 6)) != 0;
         if (synced && v.throughZero)
         {
-            // Hard sync takes oscillator 1 back where its phase stands.
+            // Hard sync takes oscillator 1 back where its phase stands: its
+            // next sample's, at the pitch it keeps from here.
             for (int u = 0; u < v.unison; ++u)
             {
                 auto& uv = v.uni[static_cast<size_t>(u)];
-                uv.osc[0].setPhase(static_cast<T>(uv.throughZero.phase()));
+                const double inc = uv.freq[0].at(pos0) / internalRate_;
+                uv.osc[0].setPhase(static_cast<T>(uv.throughZero.nextPhase(inc)));
             }
             v.throughZero = false;
         }
@@ -5696,7 +5815,7 @@ private:
                     }
                     else if (z.wave() != kind)
                     {
-                        z.start(kind, z.phase(), inc[0], pw.at(pos0));
+                        z.start(kind, z.nextPhase(inc[0]), inc[0], pw.at(pos0));
                     }
                     switch (kind)
                     {

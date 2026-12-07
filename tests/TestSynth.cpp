@@ -2407,19 +2407,29 @@ DSPARK_TEST(Synth_oscillator_fm_ring_and_wavetable_warps)
     EXPECT_TRUE(soft != plain);
 }
 
+namespace {
+double offHarmonicsDb(const std::vector<double>& x, double hz);
+} // namespace
+
 // Oscillator 2 at the pitch of oscillator 1 moves its frequency by twice
 // itself, f (1 + 2 sin): below zero for a third of every cycle, where the
 // phase runs backwards. The note stays on its pitch. The sine's harmonics
-// are those of the phase the increments add up to, rendered here, and every
-// waveform leaves nothing between its harmonics. Stopped at zero instead,
+// are those of the phase the increments add up to (to third order: the
+// increment between two samples is the parabola through the last three),
+// rendered here, and between them it reads what that phase reads (the
+// window's leakage from the lines); every other waveform leaves nothing
+// between its harmonics, at 220 Hz and at 1760 Hz. Stopped at zero instead,
 // the phase gained 1.218 cycles a cycle and every line fell 0.218 of the
-// note off the harmonics.
+// note off the harmonics; with the phase constant over each sample, every
+// edge was off by an error that depends on where the samples fall, which
+// left a saw at 1760 Hz 37 dB over what is not a harmonic. Every figure is
+// printed before the checks.
 DSPARK_TEST(Synth_oscillator_fm_runs_through_zero)
 {
     using W = synthesizer::OscWave;
     const double f = 220.0;
     auto tone = [](const std::vector<double>& x, double hz) { return levelAt(x, hz, 12000, 16384); };
-    auto play = [](W wave, bool line) {
+    auto play = [](W wave, bool line, int key = 57, int total = 30000) {
         Synth s;
         sineVoice(s);
         s.setParameter(P::Osc1Wave, choiceOf(wave));
@@ -2428,7 +2438,7 @@ DSPARK_TEST(Synth_oscillator_fm_runs_through_zero)
         s.setParameter(P::Osc2Level, 0.0f);
         s.setParameter(P::OscFm, 2.0f);
         s.prepare({ kFs, 256, 2 }, 4);
-        return playNote(s, 57, 30000);   // 220 Hz
+        return playNote(s, key, total);   // key 57: 220 Hz
     };
     // Between the harmonics, against the strongest of the first eight.
     auto between = [&](const std::vector<double>& x) {
@@ -2436,69 +2446,96 @@ DSPARK_TEST(Synth_oscillator_fm_runs_through_zero)
         for (int k = 1; k <= 8; ++k) strongest = std::max(strongest, tone(x, k * f));
         return toDb(std::max(tone(x, 0.2184 * f), tone(x, 1.2184 * f)) / strongest);
     };
+
+    const auto sine = play(W::Sine, false);
+    std::vector<double> ideal(sine.size());
+    auto incAt = [&](size_t n) { return f / kFs * (1.0 + 2.0 * std::sin(2.0 * pi<double> * f * static_cast<double>(n) / kFs)); };
+    double phase = 0.0;
+    for (size_t n = 0; n < ideal.size(); ++n)
     {
-        const auto x = play(W::Sine, false);
-        std::vector<double> ideal(x.size());
-        double phase = 0.0;
-        for (size_t n = 0; n < ideal.size(); ++n)
+        if (n > 0)
         {
-            ideal[n] = std::sin(2.0 * pi<double> * phase);
-            phase += f / kFs * (1.0 + 2.0 * std::sin(2.0 * pi<double> * f * static_cast<double>(n) / kFs));
+            const double i0 = incAt(n > 1 ? n - 2 : 0), i1 = incAt(n - 1), i2 = incAt(n);
+            phase += i1 + 0.25 * (i2 - i0) + (i2 - 2.0 * i1 + i0) / 6.0;
             phase -= std::floor(phase);
         }
-        double worst = 0.0;
-        for (int k = 2; k <= 6; ++k)
-        {
-            const double got = toDb(tone(x, k * f) / tone(x, f));
-            const double model = toDb(tone(ideal, k * f) / tone(ideal, f));
-            worst = std::max(worst, std::abs(got - model));
-        }
-        const double off = between(x);
-        std::cout << "  sine through zero: harmonics 2 to 6 within " << worst << " dB of the phase's, " << off
-                  << " dB between them\n";
-        EXPECT_LT(worst, 0.01);
-        EXPECT_LT(off, -100.0);
+        ideal[n] = std::sin(2.0 * pi<double> * phase);
     }
+    double worst = 0.0;
+    for (int k = 2; k <= 6; ++k)
+    {
+        const double got = toDb(tone(sine, k * f) / tone(sine, f));
+        const double model = toDb(tone(ideal, k * f) / tone(ideal, f));
+        worst = std::max(worst, std::abs(got - model));
+    }
+    const double sineOff = between(sine), idealOff = between(ideal);
+    std::cout << "  sine through zero: harmonics 2 to 6 within " << worst << " dB of the phase's; between them "
+              << sineOff << " dB, the phase's own " << idealOff << " dB\n";
+
     const struct { const char* name; W wave; bool line; } shapes[] = {
         { "saw", W::Saw, false }, { "pulse", W::Pulse, false },
         { "triangle", W::Triangle, false }, { "linear triangle", W::Triangle, true },
     };
-    for (const auto& shape : shapes)
+    std::array<double, 4> off {}, level {};
+    for (size_t i = 0; i < off.size(); ++i)
     {
-        const auto x = play(shape.wave, shape.line);
-        const double off = between(x);
-        std::cout << "  " << shape.name << " through zero: " << off << " dB between the harmonics\n";
-        EXPECT_GT(rms(x, 12000, 28000), 0.01);
-        EXPECT_LT(off, -60.0);
+        const auto x = play(shapes[i].wave, shapes[i].line);
+        off[i] = between(x);
+        level[i] = rms(x, 12000, 28000);
+        std::cout << "  " << shapes[i].name << " through zero: " << off[i] << " dB between the harmonics\n";
     }
+    // At 1760 Hz (key 93) the edges come eight times as often: what is not a
+    // harmonic, up to 20 kHz, against the whole note.
+    std::array<double, 4> high {};
+    for (size_t i = 0; i < high.size(); ++i)
+    {
+        high[i] = offHarmonicsDb(play(shapes[i].wave, shapes[i].line, 93, 60000), 1760.0);
+        std::cout << "  " << shapes[i].name << " through zero at 1760 Hz: " << high[i] << " dB off the harmonics\n";
+    }
+
     // osc.fm coming in during a held note: the through-zero oscillator takes
     // over where the Oscillator stands, its pending corrections and the
     // triangle's integrator with it, so at a depth of 1e-6 the note goes on
     // as it would without, at a low pitch and a high one.
-    for (const int key : { 57, 93 })
-        for (const auto& shape : shapes)
-        {
-            auto hold = [&](bool fm) {
-                Synth s;
-                sineVoice(s);
-                s.setParameter(P::Osc1Wave, choiceOf(shape.wave));
-                s.setParameter(P::TriangleShape, shape.line ? 1.0f : 0.0f);
-                s.setParameter(P::Osc2Wave, 0.0f);
-                s.setParameter(P::Osc2Level, 0.0f);
-                s.prepare({ kFs, 256, 2 }, 4);
-                return left(renderStereo(s, 8192, 256, [&](Synth& sy, int pos, int n) {
-                    at(0, pos, n, [&](int o) { sy.noteOn(key, 1.0, o); });
-                    if (fm && pos == 4096) sy.setParameter(P::OscFm, 1.0e-6f);
-                }));
-            };
-            const auto with = hold(true), without = hold(false);
-            double step = 0.0;
-            for (size_t n = 0; n < with.size(); ++n) step = std::max(step, std::abs(with[n] - without[n]));
-            std::cout << "  " << shape.name << " at key " << key << ": osc.fm comes in " << toDb(step)
-                      << " dB from the note without\n";
-            EXPECT_GT(rms(without, 4096, 8192), 0.01);
-            EXPECT_LT(step, 1.0e-3);
-        }
+    std::array<double, 8> step {}, held {};
+    const int keys[2] = { 57, 93 };
+    for (size_t c = 0; c < step.size(); ++c)
+    {
+        const int key = keys[c / 4];
+        const auto& shape = shapes[c % 4];
+        auto hold = [&](bool fm) {
+            Synth s;
+            sineVoice(s);
+            s.setParameter(P::Osc1Wave, choiceOf(shape.wave));
+            s.setParameter(P::TriangleShape, shape.line ? 1.0f : 0.0f);
+            s.setParameter(P::Osc2Wave, 0.0f);
+            s.setParameter(P::Osc2Level, 0.0f);
+            s.prepare({ kFs, 256, 2 }, 4);
+            return left(renderStereo(s, 8192, 256, [&](Synth& sy, int pos, int n) {
+                at(0, pos, n, [&](int o) { sy.noteOn(key, 1.0, o); });
+                if (fm && pos == 4096) sy.setParameter(P::OscFm, 1.0e-6f);
+            }));
+        };
+        const auto with = hold(true), without = hold(false);
+        for (size_t n = 0; n < with.size(); ++n) step[c] = std::max(step[c], std::abs(with[n] - without[n]));
+        held[c] = rms(without, 4096, 8192);
+        std::cout << "  " << shape.name << " at key " << key << ": osc.fm comes in " << toDb(step[c])
+                  << " dB from the note without\n";
+    }
+
+    EXPECT_LT(worst, 0.01);
+    EXPECT_LT(sineOff, idealOff + 1.0);
+    for (size_t i = 0; i < off.size(); ++i)
+    {
+        EXPECT_GT(level[i], 0.01);
+        EXPECT_LT(off[i], -60.0);
+        EXPECT_LT(high[i], -60.0);
+    }
+    for (size_t c = 0; c < step.size(); ++c)
+    {
+        EXPECT_GT(held[c], 0.01);
+        EXPECT_LT(step[c], 1.0e-3);
+    }
 }
 
 // The six-operator engine: which operators each of the 32 algorithms lets

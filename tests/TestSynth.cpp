@@ -3034,6 +3034,200 @@ DSPARK_TEST(Synth_fm_rate_high_keeps_the_feedback_in_time)
     }
 }
 
+// fm.rate High at full depth: the stack of the first test with every
+// operator at level 1, on six operators and on four (sidebands out to some
+// 12 MHz on C5), and one operator at ratio 11 alone, fed back onto itself at
+// full. At 32 times the engines' rate the stack keeps what lies between the
+// note's harmonics some 42 dB under it (32 dB at sixteen times), and the lone
+// operator's feedback renders whole (34 dB at sixteen times).
+DSPARK_TEST(Synth_fm_rate_high_folds_back_less_at_full_depth)
+{
+    using E = synthesizer::Engine;
+    auto offHarmonics = [](E engine, int oversampling) {
+        Synth s;
+        heldFmVoice(s, engine, 1, oversampling);
+        s.setParameter(P::FmFeedback, 0.0f);
+        s.setParameter(P::FmAlgorithm, 0.0f);
+        s.setParameter(P::Fm6Algorithm, 0.0f);
+        const double six[6] = { 1, 3, 2, 5, 7, 11 };
+        const double four[4] = { 2, 5, 7, 11 };
+        for (int k = 0; k < 6; ++k)
+        {
+            s.setParameter(kOpRatios[k], static_cast<float>(engine == E::Fm6 ? six[k] : (k < 4 ? four[k] : 1.0)));
+            s.setParameter(kOpLevels[k], 1.0f);
+        }
+        s.prepare({ kFs, 256, 2 }, 2);
+        return offHarmonicsDb(playNote(s, 72, 60000), 523.2511306011972);
+    };
+    auto fedBack = [](int oversampling) {
+        Synth s;
+        heldFmVoice(s, E::Fm6, 1, oversampling);
+        s.setParameter(P::FmFeedback, 1.0f);
+        s.setParameter(P::Fm6Algorithm, 31.0f);   // six carriers, operator 6 fed back
+        for (int k = 0; k < 6; ++k)
+        {
+            s.setParameter(kOpRatios[k], 11.0f);
+            s.setParameter(kOpLevels[k], k == 5 ? 1.0f : 0.0f);
+        }
+        s.prepare({ kFs, 256, 2 }, 2);
+        return offHarmonicsDb(playNote(s, 72, 60000), 11.0 * 523.2511306011972);
+    };
+    const double six1x = offHarmonics(E::Fm6, 0);
+    const double six4x = offHarmonics(E::Fm6, 2);
+    const double four1x = offHarmonics(E::Fm, 0);
+    const double alone1x = fedBack(0);
+    const double alone4x = fedBack(2);
+    std::cout << "  every operator at full index, power off the harmonics up to 20 kHz against the whole note:\n"
+              << "  six operators " << six1x << " dB at 1x and " << six4x << " dB at 4x, four operators " << four1x
+              << " dB at 1x; one operator fed back at full " << alone1x << " dB at 1x and " << alone4x
+              << " dB at 4x\n";
+    EXPECT_LT(six1x, -38.0);
+    EXPECT_LT(six4x, -38.0);
+    EXPECT_LT(four1x, -26.0);
+    EXPECT_LT(alone1x, -90.0);
+    EXPECT_LT(alone4x, -90.0);
+}
+
+namespace {
+
+constexpr int kFmKernelCount = 128;
+constexpr double kFmKernelDepth = 0.002;
+
+/** The feedback source's outputs over the two stretches before the kernel's. */
+std::vector<double> fmKernelFed()
+{
+    std::vector<double> fed(static_cast<size_t>(2 * kFmKernelCount));
+    for (int i = 0; i < 2 * kFmKernelCount; ++i) fed[static_cast<size_t>(i)] = 0.3 * std::sin(0.37 * i) + 0.2 * std::cos(0.05 * i);
+    return fed;
+}
+
+/** fm.rate High's kernel on fixed inputs: six operators in their first
+ *  arrangement with the feedback into operator 6, every operator sounding.
+ *  Returns the rows, the feedback's among them, and after them the sum heard. */
+std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*, double*))
+{
+    constexpr int kCount = kFmKernelCount;
+    const auto fed = fmKernelFed();
+    detail::FmStretch s;
+    s.ops = 6;
+    s.count = kCount;
+    s.index = 4.0 * pi<double>;
+    s.depth = kFmKernelDepth;
+    s.before = fed.data();
+    s.last = fed.data() + kCount;
+    const unsigned char modulators[6] = { 2, 0, 8, 16, 32, 64 };
+    for (int k = 0; k < 6; ++k)
+    {
+        s.modulators[k] = modulators[k];
+        s.phase[k] = 0.137 * k + 0.05;
+        s.step[k] = 2.1e-4 * (k + 1);
+        s.amp[k] = 1.0 - 0.07 * k;
+    }
+    s.live = 63;
+    s.carriers = 5;
+    std::vector<double> rows(static_cast<size_t>(8 * kCount), 0.0);
+    kernel(s, rows.data(), rows.data() + 7 * kCount);
+    return rows;
+}
+
+/** The same stretch with the library's sine: operator k's sample i as the
+ *  standard rate's loop computes it, from the last operator to the first,
+ *  and the feedback as its definition reads, sample by sample. */
+std::vector<double> fmKernelReference()
+{
+    constexpr int kCount = kFmKernelCount;
+    const auto fed = fmKernelFed();
+    std::vector<double> rows(static_cast<size_t>(8 * kCount), 0.0);
+    const unsigned modulators[6] = { 2, 0, 8, 16, 32, 64 };
+    for (int i = 0; i < kCount; ++i)
+    {
+        // The source's outputs from 2 count to count samples back, the two
+        // ends halved.
+        double window = 0.0;
+        for (int t = i; t <= i + kCount; ++t) window += fed[static_cast<size_t>(t)];
+        window -= 0.5 * (fed[static_cast<size_t>(i)] + fed[static_cast<size_t>(i + kCount)]);
+        rows[static_cast<size_t>(6 * kCount + i)] = kFmKernelDepth * window;
+        double heard = 0.0;
+        for (int k = 5; k >= 0; --k)
+        {
+            double pm = 0.0;
+            for (int b = k + 1; b <= 6; ++b)
+                if (((modulators[k] >> b) & 1) != 0) pm += rows[static_cast<size_t>(b * kCount + i)];
+            const double phase = 0.137 * k + 0.05 + i * (2.1e-4 * (k + 1));
+            const double out = (1.0 - 0.07 * k) * fastSin(twoPi<double> * phase + 4.0 * pi<double> * pm);
+            rows[static_cast<size_t>(k * kCount + i)] = out;
+            if (k == 0 || k == 2) heard += out;
+        }
+        rows[static_cast<size_t>(7 * kCount + i)] = heard;
+    }
+    return rows;
+}
+
+double largestDifference(const std::vector<double>& a, const std::vector<double>& b)
+{
+    double worst = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::abs(a[i] - b[i]));
+    return worst;
+}
+
+/** fm.rate High's filter down by eight on fixed inputs: sixteen outputs of a
+ *  filter of 29 taps, read as 32 (three zeros). */
+std::vector<double> fmDecimateRun(void (*kernel)(const double*, const double*, int, int, int, double*))
+{
+    std::vector<double> x(160), taps(32, 0.0), out(16, 0.0);
+    for (size_t n = 0; n < x.size(); ++n) x[n] = std::sin(0.11 * static_cast<double>(n)) + 0.25 * std::cos(1.7 * static_cast<double>(n));
+    for (size_t t = 0; t < 29; ++t) taps[t] = 1.0 + static_cast<double>(t * (28 - t)) / 64.0;
+    kernel(x.data(), taps.data(), 32, 8, 16, out.data());
+    for (int q = 0; q < 16; ++q)
+    {
+        double direct = 0.0;
+        for (size_t t = 0; t < 29; ++t) direct += taps[t] * x[static_cast<size_t>(q * 8) + t];
+        out[static_cast<size_t>(q)] -= direct;
+    }
+    return out;
+}
+
+} // namespace
+
+// fm.rate High's kernel takes its lanes along the time: on each kernel set
+// the build carries, its vector form gives its scalar form's samples to the
+// rounding of the arithmetic (the stack multiplies a sine's rounding by the
+// index at each operator), and both give what the standard rate's loop gives
+// sample by sample.
+DSPARK_TEST(Synth_fm_kernel_matches_its_scalar_form)
+{
+    const auto reference = fmKernelReference();
+    const auto wide = fmKernelRun(&simd::fmStretchKernel);
+    const auto scalar = fmKernelRun(&simd::fmStretchLanes<1>);
+    const double apart = largestDifference(wide, scalar);
+    const double fromLoop = largestDifference(scalar, reference);
+    const std::vector<double> none(16, 0.0);
+    const double down = largestDifference(fmDecimateRun(&simd::fmDecimateKernel), none);
+    const double downOne = largestDifference(fmDecimateRun(&simd::fmDecimateLanes<1>), none);
+    std::cout << "  " << simd::kVecWidth<double> << " lanes against one: " << apart
+              << ", one lane against the loop: " << fromLoop << "; the filter down against its sum: " << down
+              << " and " << downOne << " on one lane\n";
+    EXPECT_LT(apart, 1e-9);
+    EXPECT_LT(fromLoop, 1e-6);
+    EXPECT_LT(down, 1e-12);
+    EXPECT_LT(downOne, 1e-12);
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::runtimeDispatchSupported())
+    {
+        const auto wide2 = fmKernelRun(&simd::avx2::fmStretchKernel);
+        const auto scalar2 = fmKernelRun(&simd::avx2::fmStretchLanes<1>);
+        const double apart2 = largestDifference(wide2, scalar2);
+        const double fromLoop2 = largestDifference(scalar2, reference);
+        const double down2 = largestDifference(fmDecimateRun(&simd::avx2::fmDecimateKernel), none);
+        std::cout << "  AVX2 set, four lanes against one: " << apart2 << ", one lane against the loop: " << fromLoop2
+                  << "; the filter down against its sum: " << down2 << "\n";
+        EXPECT_LT(apart2, 1e-9);
+        EXPECT_LT(fromLoop2, 1e-6);
+        EXPECT_LT(down2, 1e-12);
+    }
+#endif
+}
+
 // The modal engine: the modes of a free bar at their ratios, the first one
 // on the note and dying away in modal.decay.
 DSPARK_TEST(Synth_modal_engine_rings_at_its_modes)

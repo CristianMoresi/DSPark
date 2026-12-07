@@ -907,25 +907,28 @@ Other engines and sources:
   48 kHz), so a bright patch needs no oversampling: an 880 Hz carrier under a
   modulator at ratio 4 and full index keeps what lies between its harmonics
   130 dB under the note at 1x. Only sidebands past half that rate fold back.
-  `fm.rate` High (FM Rate) runs both FM engines at sixteen times that rate,
-  3.07 MHz at 48 kHz, at every factor, for 10 to 16 times what a voice costs
-  at Standard; the feedback keeps its time, so a patch keeps its timbre.
-  Against renders of the same engine at up to 98.3 MHz, six operators in a
-  stack of four modulators (ratios 1, 3, 2, 5, 7 and 11 on C5, operators 1
-  and 3 heard) keep what lies between the harmonics this far under the note:
+  `fm.rate` High (FM Rate) runs both FM engines at 32 times that rate,
+  6.14 MHz at 48 kHz, at every factor, 32 samples at a time on the vector
+  unit, for 3 to 11 times what a voice costs at Standard; the feedback keeps
+  its time, so a patch keeps its timbre. Against renders of the same engine
+  at up to 98.3 MHz, six operators in a stack of four modulators (ratios 1,
+  3, 2, 5, 7 and 11 on C5, operators 1 and 3 heard) keep what lies between
+  the harmonics this far under the note:
 
   | Modulators, feedback | Standard | High    |
   |----------------------|----------|---------|
   | level 0.5, none      | 9.9 dB   | 120 dB  |
-  | level 0.5, 0.5       | 10.2 dB  | 114 dB  |
-  | level 1, none        | 6.8 dB   | 32.2 dB |
-  | level 1, 0.5         | 6.9 dB   | 21.5 dB |
-  | level 1, 1           | 7.4 dB   | 18.3 dB |
+  | level 0.5, 0.5       | 10.2 dB  | 115 dB  |
+  | level 1, none        | 6.8 dB   | 41.9 dB |
+  | level 1, 0.5         | 6.9 dB   | 24.5 dB |
+  | level 1, 1           | 7.4 dB   | 23.9 dB |
 
-  At level 1 the stack's sidebands reach some 12 MHz and only a render at
-  24.6 MHz keeps them from folding back; with the feedback at full as well
-  the patch never settles into a periodic tone, and a render at 49 MHz is
-  still 36 dB away from one at 98.3 MHz.
+  One operator alone at ratio 11, fed back onto itself at full, keeps it
+  113.5 dB under the note (Standard: 26.3 dB). At level 1 the stack's
+  sidebands reach some 12 MHz and only a render at 24.6 MHz keeps them from
+  folding back; with the feedback at full as well the patch never settles
+  into a periodic tone, and a render at 49 MHz is still 36 dB away from one
+  at 98.3 MHz.
 - **Wavetable** (`engine` 2): `wt1.bank` (Basic, Harmonic, Formant, FM or the
   User bank from `loadUserWavetable()`), `wt1.position` morphs across frames.
 - **Samples**, in every engine: load zones, then raise `sample.level`.

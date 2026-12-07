@@ -198,8 +198,8 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("Stress: bottom octave", "32.7 Hz with a sine two octaves under it, at 8 Hz, below hearing (a square there would be a train of clicks). Notes must start and end clean and the level must hold steady.",
         { { "Volume", -9 }, { "Root Note", 24 }, { "Pattern", 2 }, { "Tempo", 80 }, { "Note Length", 0.6f }, { "Sub Level", 1 },
           { "Sub Octave", 1 }, { "Sub Wave", 2 }, { "Cutoff", 400 }, { "Voice Mode", 1 } });
-    s.addPreset("Stress: FM at full depth", "Six operators at full level and full feedback, high on the keyboard, at FM Rate High: a harsh, noisy tone by design, the same at every Oversampling setting. Its sidebands reach some 12 MHz; at High (3.07 MHz) what folds back on C5 is 18 dB under the note against a render at 98.3 MHz, at Standard (192 kHz) 7 dB. Switch FM Rate to compare.",
-        { { "Volume", -2.7f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 1 }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },
+    s.addPreset("Stress: FM at full depth", "Six operators at full level and full feedback, high on the keyboard, at FM Rate High: a harsh, noisy tone by design, the same at every Oversampling setting. Its sidebands reach some 12 MHz; at High (6.14 MHz) what folds back on C5 is 24 dB under the note against a render at 98.3 MHz, at Standard (192 kHz) 7 dB. Switch FM Rate to compare.",
+        { { "Volume", -2.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 1 }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },
           { "Op 3 Ratio", 2 }, { "Op 4 Level", 1 }, { "Op 4 Ratio", 5 }, { "Op 5 Level", 1 }, { "Op 5 Ratio", 7 }, { "Op 6 Level", 1 },
           { "Op 6 Ratio", 11 }, { "FM Feedback", 1 }, { "FM Rate", 1 }, { "Filter Type", 0 }, { "Pattern", 1 }, { "Root Note", 72 },
           { "Tempo", 100 } });
@@ -296,7 +296,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", -11.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 1 Level", 0.8f }, { "Op 2 Level", 0.3f }, { "Op 2 Attack", 80 },
           { "Op 3 Level", 0.8f }, { "Op 4 Level", 0.35f }, { "Op 4 Attack", 120 }, { "Op 5 Level", 0.3f }, { "Op 5 Attack", 160 },
           { "Op 6 Level", 0.3f }, { "FM Feedback", 0.4f }, { "Filter Type", 0 } });
-    s.addPreset("FM 6 deep stack", "Four modulators at level 0.5 (index 2 pi each) on C5, at FM Rate High (3.07 MHz): what lies between the harmonics is 120 dB under the note against a render at 98.3 MHz. Switch FM Rate to Standard to hear what folds back from past 96 kHz: 10 dB under the note, a rough haze over the tone.",
+    s.addPreset("FM 6 deep stack", "Four modulators at level 0.5 (index 2 pi each) on C5, at FM Rate High (6.14 MHz): what lies between the harmonics is 120 dB under the note against a render at 98.3 MHz. Switch FM Rate to Standard to hear what folds back from past 96 kHz: 10 dB under the note, a rough haze over the tone.",
         { { "Volume", -1.7f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 0.5f }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },
           { "Op 3 Ratio", 2 }, { "Op 4 Level", 0.5f }, { "Op 4 Ratio", 5 }, { "Op 5 Level", 0.5f }, { "Op 5 Ratio", 7 },
           { "Op 6 Level", 0.5f }, { "Op 6 Ratio", 11 }, { "FM Rate", 1 }, { "Filter Type", 0 }, { "Pattern", 2 }, { "Root Note", 72 } });

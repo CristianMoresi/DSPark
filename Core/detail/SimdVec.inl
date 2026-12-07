@@ -57,6 +57,11 @@ struct Vec<T, 1>
     {
         out[0] = a; out[1] = b; out[2] = c; out[3] = d;
     }
+    /// abs(), minNum() and flipSignBy() as in Vec<double, 2> (flipSignBy()
+    /// takes the sign of s for an a that is not negative).
+    static V abs(V v) noexcept { return std::fabs(v); }
+    static V minNum(V a, V b) noexcept { return b < a ? b : a; }
+    static V flipSignBy(V a, V s) noexcept { return std::copysign(a, s); }
 };
 
 #if defined(DSPARK_VEC_SSE2)
@@ -182,6 +187,11 @@ struct Vec<double, 2>
     static V div(V a, V b) noexcept { return _mm_div_pd(a, b); }
     static V maxOf(V a, V b) noexcept { return _mm_max_pd(b, a); }
     static V maxNum(V a, V b) noexcept { return _mm_max_pd(a, b); }
+    /// The smaller of two numbers (with a value that is not a number, the
+    /// result depends on the target), and a with its sign flipped where s is
+    /// negative (s's sign bit set).
+    static V minNum(V a, V b) noexcept { return _mm_min_pd(a, b); }
+    static V flipSignBy(V a, V s) noexcept { return _mm_xor_pd(a, _mm_and_pd(s, _mm_set1_pd(-0.0))); }
     static M lt(V a, V b) noexcept { return _mm_cmplt_pd(a, b); }
     static M le(V a, V b) noexcept { return _mm_cmple_pd(a, b); }
     static M both(M a, M b) noexcept { return _mm_and_pd(a, b); }
@@ -358,6 +368,13 @@ struct Vec<double, 2>
     static V div(V a, V b) noexcept { return vdivq_f64(a, b); }
     static V maxOf(V a, V b) noexcept { return vbslq_f64(vcltq_f64(a, b), b, a); }
     static V maxNum(V a, V b) noexcept { return vmaxnmq_f64(a, b); }
+    /// minNum() and flipSignBy() as in the SSE2 Vec<double, 2>.
+    static V minNum(V a, V b) noexcept { return vminnmq_f64(a, b); }
+    static V flipSignBy(V a, V s) noexcept
+    {
+        return vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(a),
+                                               vandq_u64(vreinterpretq_u64_f64(s), vdupq_n_u64(0x8000000000000000ull))));
+    }
     static M lt(V a, V b) noexcept { return vcltq_f64(a, b); }
     static M le(V a, V b) noexcept { return vcleq_f64(a, b); }
     static M both(M a, M b) noexcept { return vandq_u64(a, b); }
@@ -653,6 +670,9 @@ struct Vec<double, 4>
     static V div(V a, V b) noexcept { return _mm256_div_pd(a, b); }
     static V maxOf(V a, V b) noexcept { return _mm256_max_pd(b, a); }
     static V maxNum(V a, V b) noexcept { return _mm256_max_pd(a, b); }
+    /// minNum() and flipSignBy() as in Vec<double, 2>.
+    static V minNum(V a, V b) noexcept { return _mm256_min_pd(a, b); }
+    static V flipSignBy(V a, V s) noexcept { return _mm256_xor_pd(a, _mm256_and_pd(s, _mm256_set1_pd(-0.0))); }
     static M lt(V a, V b) noexcept { return _mm256_cmp_pd(a, b, _CMP_LT_OQ); }
     static M le(V a, V b) noexcept { return _mm256_cmp_pd(a, b, _CMP_LE_OQ); }
     static M both(M a, M b) noexcept { return _mm256_and_pd(a, b); }

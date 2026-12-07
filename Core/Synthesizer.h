@@ -55,8 +55,12 @@
  * - **Unison**: 1..8 copies of the engine's oscillators (and of the sample
  *   source) per note, detuned symmetrically and spread across the stereo
  *   field, normalised by 1/sqrt(count).
- * - **Filter per voice**: ladder (LP24, LP12, BP12, HP24; saturating
- *   feedback, so resonance 1 self-oscillates at a bounded level), state
+ * - **Filter per voice**: ladder (LP24, LP12, BP12, HP24; at resonance 1
+ *   the loop sits on its boundary, k = 4, and rings at the level of what
+ *   excites it; `filter.ladderSelfOscillation` takes the loop gain to 1.1
+ *   times the boundary and always through the feedback's saturation, so
+ *   that from resonance 0.91 it oscillates by itself at the cutoff, at a
+ *   level the saturation sets), state
  *   variable (LP, HP, BP at unit peak gain, notch; Q 0.5..50), a diode
  *   ladder and a K35 low-pass and high-pass (each self-oscillates at the
  *   cutoff at resonance 1, at a bounded level), a two-pole filter of gentle
@@ -161,7 +165,10 @@
  *
  * Output: stereo on the first two channels of the view (a single channel
  * receives the mean); further channels are silent. No limiting is applied:
- * leave headroom for chords (master.volume, default -6 dB).
+ * the voices are added as they are, so leave headroom for chords. At the
+ * default master.volume of -12 dB a full-scale saw at velocity 1 plays at
+ * -12 dB (-16.8 dBFS RMS); its edges, band-limited by a minimum-phase
+ * kernel, ring past full scale, so its peaks reach about -9.4 dBFS.
  *
  * Threading:
  * - prepare(): setup thread (allocates; not concurrent with anything else).
@@ -846,6 +853,7 @@ enum class Param : int
     AdditivePartials, AdditiveTilt, AdditiveOddEven, AdditiveStretch,
     GrainSize, GrainDensity, GrainPosition, GrainSpray,
     FmRate,
+    FilterLadderSelfOscillation,
     Count
 };
 inline constexpr int kNumParams = static_cast<int>(Param::Count);
@@ -967,7 +975,7 @@ inline constexpr std::array<ParamInfo, kNumParams> kParams = {{
     table::cont(Param::Drift, "voice.drift", "Analog Drift", 0.0f, 1.0f, 0.0f, ""),
     table::integer(Param::Seed, "voice.seed", "Seed", 0, 65535, 0, ""),
     table::choice(Param::PhaseMode, "voice.phase", "Oscillator Phase", kPhaseLabels, 0),
-    table::cont(Param::MasterVolume, "master.volume", "Volume", -60.0f, 12.0f, -6.0f, "dB"),
+    table::cont(Param::MasterVolume, "master.volume", "Volume", -60.0f, 12.0f, -12.0f, "dB"),
     table::cont(Param::MasterTune, "master.tune", "Tune", -100.0f, 100.0f, 0.0f, "cents"),
     table::choice(Param::Oversampling, "quality.oversampling", "Oversampling", kOversamplingLabels, 0),
     table::choice(Param::TriangleShape, "osc.triangleShape", "Triangle Shape", kTriangleShapeLabels, 0),
@@ -1330,6 +1338,7 @@ inline constexpr std::array<ParamInfo, kNumParams> kParams = {{
     table::cont(Param::GrainPosition, "grain.position", "Grain Position", 0.0f, 1.0f, 0.0f, ""),
     table::cont(Param::GrainSpray, "grain.spray", "Grain Spray", 0.0f, 1.0f, 0.1f, ""),
     table::choice(Param::FmRate, "fm.rate", "FM Rate", kFmRateLabels, 0),
+    table::toggle(Param::FilterLadderSelfOscillation, "filter.ladderSelfOscillation", "Ladder Self Oscillation", false),
 }};
 
 /** @brief True when the table is in Param order, ids are unique and every
@@ -4461,6 +4470,7 @@ private:
             return;
         }
         const bool second = static_cast<Filter2Type>(ip(Param::Filter2Type)) != Filter2Type::Off;
+        const bool selfOsc = ip(Param::FilterLadderSelfOscillation) != 0;
         const int flight = flightOf(type);
         for (int c0 = from; c0 < to; c0 += kChunk)
         {
@@ -4472,11 +4482,11 @@ private:
                 gather(v, lanes_[static_cast<size_t>(pending)], c0, c1, type, hiL, hiR);
                 if (++pending == flight)
                 {
-                    mixLanes(type, hiL, hiR, pending, second);
+                    mixLanes(type, hiL, hiR, pending, second, selfOsc);
                     pending = 0;
                 }
             }
-            if (pending > 0) mixLanes(type, hiL, hiR, pending, second);
+            if (pending > 0) mixLanes(type, hiL, hiR, pending, second, selfOsc);
         }
     }
 
@@ -4641,16 +4651,23 @@ private:
         else mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
     }
 
-    void mixLanes(FilterType type, T* outL, T* outR, int lanes, bool second) noexcept
+    template <detail::LadderTap Tap, FilterType Type>
+    void mixLadder(T* outL, T* outR, int lanes, bool second, bool selfOsc) noexcept
+    {
+        if (selfOsc) [[unlikely]] mixBoth<LadderKernel<Tap, true>, Type>(outL, outR, lanes, second);
+        else mixBoth<LadderKernel<Tap>, Type>(outL, outR, lanes, second);
+    }
+
+    void mixLanes(FilterType type, T* outL, T* outR, int lanes, bool second, bool selfOsc) noexcept
     {
         using detail::LadderTap;
         using F = FilterType;
         switch (type)
         {
-            case FilterType::LadderLp24: mixBoth<LadderKernel<LadderTap::LP24>, F::LadderLp24>(outL, outR, lanes, second); break;
-            case FilterType::LadderLp12: mixBoth<LadderKernel<LadderTap::LP12>, F::LadderLp12>(outL, outR, lanes, second); break;
-            case FilterType::LadderBp12: mixBoth<LadderKernel<LadderTap::BP12>, F::LadderBp12>(outL, outR, lanes, second); break;
-            case FilterType::LadderHp24: mixBoth<LadderKernel<LadderTap::HP24>, F::LadderHp24>(outL, outR, lanes, second); break;
+            case FilterType::LadderLp24: mixLadder<LadderTap::LP24, F::LadderLp24>(outL, outR, lanes, second, selfOsc); break;
+            case FilterType::LadderLp12: mixLadder<LadderTap::LP12, F::LadderLp12>(outL, outR, lanes, second, selfOsc); break;
+            case FilterType::LadderBp12: mixLadder<LadderTap::BP12, F::LadderBp12>(outL, outR, lanes, second, selfOsc); break;
+            case FilterType::LadderHp24: mixLadder<LadderTap::HP24, F::LadderHp24>(outL, outR, lanes, second, selfOsc); break;
             case FilterType::SvfHp:      mixBoth<SvfKernel<FilterType::SvfHp>, F::SvfHp>(outL, outR, lanes, second); break;
             case FilterType::SvfBp:      mixBoth<SvfKernel<FilterType::SvfBp>, F::SvfBp>(outL, outR, lanes, second); break;
             case FilterType::SvfNotch:   mixBoth<SvfKernel<FilterType::SvfNotch>, F::SvfNotch>(outL, outR, lanes, second); break;
@@ -4724,14 +4741,24 @@ private:
         outR[lane.start + j] += static_cast<T>(r * lane.gain[s] * lane.panR[s]);
     }
 
-    template <detail::LadderTap Tap> struct LadderKernel
+    /// Loop gain of the ladder at resonance 1 under filter.ladderSelfOscillation,
+    /// as a multiple of the boundary k = 4: it oscillates from resonance 1 / 1.1.
+    static constexpr double kLadderSelfTop = 1.1;
+
+    /** The ladder; @p Bounded is filter.ladderSelfOscillation: the loop gain
+     *  reaches kLadderSelfTop times the boundary at resonance 1 and the
+     *  feedback always passes the saturation, which then sets the level of
+     *  the oscillation. */
+    template <detail::LadderTap Tap, bool Bounded = false> struct LadderKernel
     {
         static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
         {
-            const auto c = detail::makeLadderCoeffs(lane.g[s], lane.q[s]);
+            T q = lane.q[s];
+            if constexpr (Bounded) q *= static_cast<T>(kLadderSelfTop);
+            const auto c = detail::makeLadderCoeffs(lane.g[s], q);
             const T drive = lane.drive[s];
-            l = static_cast<double>(detail::ladderStep<Tap>(static_cast<T>(l), v.ladder[0], c, drive));
-            r = v.stereo ? static_cast<double>(detail::ladderStep<Tap>(static_cast<T>(r), v.ladder[1], c, drive)) : l;
+            l = static_cast<double>(detail::ladderStep<Tap, Bounded>(static_cast<T>(l), v.ladder[0], c, drive));
+            r = v.stereo ? static_cast<double>(detail::ladderStep<Tap, Bounded>(static_cast<T>(r), v.ladder[1], c, drive)) : l;
         }
     };
 

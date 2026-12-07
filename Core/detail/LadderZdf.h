@@ -43,7 +43,8 @@ template <FloatType T> struct LadderCoeffs
 /**
  * @brief Derives the ladder coefficients.
  * @param g   Prewarped integrator gain, tan(pi * fc / fs).
- * @param res Resonance 0..1; 1 is the self-oscillation boundary (k = 4).
+ * @param res Resonance; k = 4 res, so 1 is the self-oscillation boundary
+ *            (k = 4) and a larger value oscillates.
  */
 template <FloatType T> [[nodiscard]] inline LadderCoeffs<T> makeLadderCoeffs(T g, T res) noexcept
 {
@@ -61,13 +62,18 @@ template <FloatType T> [[nodiscard]] inline LadderCoeffs<T> makeLadderCoeffs(T g
 /**
  * @brief Advances the four TPT one-pole stages and the resolved feedback loop
  *        by one sample.
+ * @tparam Bounded When true the estimated feedback always passes the bounded
+ *              tanh, with a drive of at least 1: a loop gain past the
+ *              boundary (k > 4) then oscillates at the level where the
+ *              saturation's gain meets it, whatever started it.
  * @param input Current input sample.
  * @param z     Integrator states, updated in place.
  * @param c     Coefficients from makeLadderCoeffs().
  * @param drive Feedback saturation: values above 1 pass the estimated
- *              feedback through a bounded tanh, at or below 1 it is linear.
+ *              feedback through a bounded tanh, at or below 1 it is linear
+ *              (unless @p Bounded).
  */
-template <LadderTap Tap, FloatType T>
+template <LadderTap Tap, bool Bounded = false, FloatType T>
 [[nodiscard]] inline T ladderStep(T input, std::array<T, 4>& z, const LadderCoeffs<T>& c,
                                   T drive) noexcept
 {
@@ -81,7 +87,12 @@ template <LadderTap Tap, FloatType T>
     // contribution is shaped, the direct G4*u term stays linear).
     // fastTanh clamps its input, so the saturated loop stays bounded.
     T fbSignal = Sest;
-    if (drive > T(1))
+    if constexpr (Bounded)
+    {
+        const T d = std::max(drive, T(1));
+        fbSignal = fastTanh(fbSignal * d) / d;
+    }
+    else if (drive > T(1))
         fbSignal = fastTanh(fbSignal * drive) / drive;
 
     // Resolve zero-delay loop (denominator precomputed with the coefficients)

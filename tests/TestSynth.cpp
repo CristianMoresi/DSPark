@@ -2261,6 +2261,75 @@ DSPARK_TEST(Synth_diode_ladder_and_k35_self_oscillate_at_the_cutoff)
     EXPECT_GT(quietest, 0.05);
 }
 
+// filter.ladderSelfOscillation: at resonance 1 the ladder oscillates by
+// itself at the cutoff, at a level its saturation sets and not the size of
+// what feeds it; without it the loop sits on its boundary and rings at the
+// level of what excites it (here noise 40 dB apart).
+DSPARK_TEST(Synth_ladder_self_oscillation_sets_its_own_level)
+{
+    using FT = synthesizer::FilterType;
+    auto play = [](FT type, float cutoff, float noise, bool self) {
+        Synth s;
+        s.setParameter(P::Osc1Level, 0.0f);
+        s.setParameter(P::NoiseLevel, noise);
+        s.setParameter(P::FilterType, choiceOf(type));
+        s.setParameter(P::FilterCutoff, cutoff);
+        s.setParameter(P::FilterResonance, 1.0f);
+        s.setParameter(P::FilterLadderSelfOscillation, self ? 1.0f : 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::MasterVolume, 0.0f);
+        s.prepare({ kFs, 256, 2 }, 4);
+        return playNote(s, 60, 144000);
+    };
+    double worstCents = 0.0, worstSpread = 0.0, quietest = 1.0e9, loudest = 0.0, leastSpreadOff = 1.0e9;
+    for (FT type : { FT::LadderLp24, FT::LadderLp12 })
+        for (float cutoff : { 440.0f, 2000.0f })
+        {
+            const auto soft = play(type, cutoff, 1.0e-4f, true);
+            const auto loud = play(type, cutoff, 1.0e-2f, true);
+            const double off = cents(toneHz(loud, 96000, static_cast<double>(cutoff)), static_cast<double>(cutoff));
+            const double a = rms(soft, 96000, 144000), b = rms(loud, 96000, 144000);
+            const double spread = std::abs(toDb(b / a));
+            const double spreadOff = std::abs(toDb(rms(play(type, cutoff, 1.0e-2f, false), 96000, 144000)
+                                                   / rms(play(type, cutoff, 1.0e-4f, false), 96000, 144000)));
+            std::cout << "  type " << static_cast<int>(type) << ", cutoff " << cutoff << " Hz: " << off << " cents, rms "
+                      << a << " and " << b << " (" << spread << " dB apart; without the option " << spreadOff
+                      << " dB apart)\n";
+            worstCents = std::max(worstCents, std::abs(off));
+            worstSpread = std::max(worstSpread, spread);
+            quietest = std::min(quietest, std::min(a, b));
+            loudest = std::max(loudest, std::max(a, b));
+            leastSpreadOff = std::min(leastSpreadOff, spreadOff);
+        }
+    EXPECT_LT(worstCents, 2.0);
+    EXPECT_LT(worstSpread, 1.0);
+    EXPECT_GT(quietest, 0.05);
+    EXPECT_LT(loudest, 2.0);
+    EXPECT_GT(leastSpreadOff, 20.0);
+}
+
+// The default master.volume plays a full-scale saw at velocity 1 at -12 dB,
+// the gain of an initial patch elsewhere, which leaves room for a chord: the
+// saw's RMS, 1 / sqrt(3) of full scale, comes out at -16.8 dBFS (its band
+// limit and the default ladder open at 20 kHz take under 0.1 dB of it at
+// 220 Hz). Its peak, past full scale where the minimum-phase edges ring, is
+// printed beside it.
+DSPARK_TEST(Synth_default_volume_plays_a_full_scale_saw_at_minus_12_db)
+{
+    Synth s;
+    s.prepare({ kFs, 256, 2 }, 4);
+    const auto x = playNote(s, 57, 48000);
+    double peak = 0.0, sum = 0.0;
+    for (double v : x) peak = std::max(peak, std::abs(v));
+    // A tenth of a second in, past the attack.
+    for (size_t i = 4800; i < x.size(); ++i) sum += x[i] * x[i];
+    const double rms = std::sqrt(sum / static_cast<double>(x.size() - 4800));
+    const double expected = -12.0 - 10.0 * std::log10(3.0);
+    std::cout << "  rms " << toDb(rms) << " dBFS (a full-scale saw at -12 dB: " << expected << "), peak " << toDb(peak)
+              << " dBFS\n";
+    EXPECT_NEAR(toDb(rms), expected, 0.1);
+}
+
 // The second filter in series and side by side, the saturator before the
 // filter and the filter FM.
 DSPARK_TEST(Synth_second_filter_saturation_and_filter_fm)

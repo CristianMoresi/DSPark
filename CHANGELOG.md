@@ -194,6 +194,20 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Synthesizer`, FM engines at `fm.rate` Standard: each operator runs four
+  samples at a time on the vector kernels (the AVX2 set chosen at run time
+  on x86-64) and the feedback's loop runs sample by sample beside them. The
+  operators' sine is an odd polynomial in turns within 1.06e-11 of the sine
+  (3.7e-9 before), and every phase lies on a grid of 2^-44 turns, so a
+  sample is the same in any block. Eight notes held at 48 kHz, the time per
+  voice and sample against before: six operators 0.30 to 0.39 with GCC on
+  x64 (Xeon 6975P-C), 0.48 to 0.58 with GCC on arm64 (Neoverse-V3) and 0.32
+  to 0.42 with MSVC on x64; four operators 0.75, 0.82 and 0.82; six
+  operators at 4x 0.56, 0.68 and 0.53. The samples differ from before by the
+  sine's rounding, 100 to 128 dB under the note. A loop through three
+  operators at strong feedback is chaotic (a change of 1e-16 grows to the
+  level of the note within 64 samples), so its samples differ from before
+  as they already differed between two compilers.
 - `Synthesizer`: on Apple's arm64 cores the filters of four voices run
   interleaved instead of two for the ladder, diode ladder, K35 and
   state-variable models. With 8 and 32 voices sounding, a voice and sample
@@ -566,6 +580,14 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `Synthesizer`, modal engine, string material: the stiffness that spreads
+  the upper modes also raised the first one, which rang 0.346 cent sharp.
+  Mode n now sits at n sqrt((1 + B n^2) / (1 + B)) times the note
+  (B = 0.0004): the fundamental is on the note (within 0.02 cent measured)
+  and the ratios between the modes are those of before. The header and the
+  cookbook now say that the damping caps `string.decay` on high notes, as on
+  a real string: at the default damping, 2.7 s at key 79 and 0.56 s at
+  key 88.
 - `Synthesizer`: the FM engines, the string engine and the comb filter now
   run at a rate of their own whatever `quality.oversampling`: `kEngineRate`
   (176.4 kHz) or more, 192 kHz at 48 kHz for 1x, 2x and 4x alike, each voice

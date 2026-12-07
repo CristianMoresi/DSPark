@@ -31,9 +31,13 @@
  *   a plucked string: a delay line read through a cubic and a damping
  *   filter whose own delay is taken off the line, so the note is in tune
  *   whatever the damping; `string.decay` is the time the fundamental takes
- *   to fall 60 dB, as far as the damping allows (the loop never gains). The
- *   damping and the pluck's brightness are one-poles defined at 48 kHz and
- *   kept to the same time constant at every rate.
+ *   to fall 60 dB, as far as the damping allows: the loop never gains, so
+ *   where the damping alone loses more, the note dies in the damping's own
+ *   time, about eight times shorter an octave up, as a real string's high
+ *   notes do (at the default damping, 0.3, 2.7 s at key 79 and 0.56 s at
+ *   key 88, whatever longer `string.decay` asks). The damping and the
+ *   pluck's brightness are one-poles defined at 48 kHz and kept to the same
+ *   time constant at every rate.
  *   Modal - sixteen resonators on the modes of a string, a bar, a membrane
  *   or a bell (`modal.material`), struck at `modal.strike`. Additive - up
  *   to 64 partials summed one by one, with a tilt, an odd/even balance and
@@ -261,9 +265,10 @@ struct FmRun
 } // namespace detail
 } // namespace dspark
 
-// The kernels of the FM engines (detail/FmKernels.inl), once per copy of the
-// vector abstraction: the build's own and, in x86-64 builds that select
-// kernels at run time, the AVX2+FMA one.
+// The kernels of the FM engines (detail/FmKernels.inl) and of the additive
+// engine (detail/AdditiveKernels.inl), once per copy of the vector
+// abstraction: the build's own and, in x86-64 builds that select kernels at
+// run time, the AVX2+FMA one.
 #if defined(_MSC_VER)
   #define DSPARK_FM_INLINE __forceinline
 #elif defined(__GNUC__) || defined(__clang__)
@@ -274,6 +279,7 @@ struct FmRun
 namespace dspark {
 namespace simd {
 #include "detail/FmKernels.inl"
+#include "detail/AdditiveKernels.inl"
 } // namespace simd
 } // namespace dspark
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
@@ -282,6 +288,7 @@ namespace dspark {
 namespace simd {
 namespace avx2 {
 #include "detail/FmKernels.inl"
+#include "detail/AdditiveKernels.inl"
 } // namespace avx2
 } // namespace simd
 } // namespace dspark
@@ -316,6 +323,20 @@ inline void fmRun(FmRun& s, double* rows, double* heard) noexcept
     }
 #endif
     simd::fmRunKernel(s, rows, heard);
+}
+
+/// simd::additiveKernel() on the kernel set in use.
+inline void additive(double* c, double* s, double* a, const double* rc, const double* rs, const double* step,
+                     int count, int m, double* sum) noexcept
+{
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (simd::isRuntimeDispatchActive())
+    {
+        simd::avx2::additiveKernel(c, s, a, rc, rs, step, count, m, sum);
+        return;
+    }
+#endif
+    simd::additiveKernel(c, s, a, rc, rs, step, count, m, sum);
 }
 
 /// simd::fmDecimateKernel() on the kernel set in use.
@@ -2121,6 +2142,24 @@ private:
         [[nodiscard]] bool live() const noexcept { return start > 0.0 || target > 0.0; }
     };
 
+    /** A transcendental of the control tick, recomputed only when its input
+     *  moves: the last input (none at first) and its value, the same bits a
+     *  call would give. */
+    struct Memo
+    {
+        double in = -1.0e300, out = 0.0;
+        template <typename Fn>
+        [[nodiscard]] double operator()(double x, Fn f) noexcept
+        {
+            if (x != in)
+            {
+                in = x;
+                out = f(x);
+            }
+            return out;
+        }
+    };
+
     struct UnisonVoice
     {
         std::array<Oscillator<T>, 3> osc;
@@ -2289,6 +2328,12 @@ private:
         bool fmHigh = false;
         std::array<Oversampling<T, 2>, 3> engineHigh;
         std::array<HighState, kMaxUnison> highState {};
+        // The control tick's pitch ratios (2^(st / 12) of each oscillator and
+        // table, 2^(cents / 1200) of each operator) and each operator's key
+        // scaling (10^(dB / 20)), recomputed only when their inputs move.
+        std::array<Memo, 3> oscRatioMemo;
+        std::array<Memo, 2> wtRatioMemo;
+        std::array<Memo, kNumOperators> opCentsMemo, opKeyMemo;
     };
 
     /** One voice's share of a render chunk, gathered before its filter runs. */
@@ -3220,7 +3265,9 @@ private:
         const double n = static_cast<double>(k + 1);
         switch (material)
         {
-            case ModalMaterial::String:   return n * std::sqrt(1.0 + 0.0004 * n * n);
+            // A stiff string: n sqrt(1 + B n^2), over the first mode's own
+            // factor so that the first mode is the note.
+            case ModalMaterial::String:   return n * std::sqrt((1.0 + 0.0004 * n * n) / 1.0004);
             case ModalMaterial::Bar:
                 // A free bar: the first mode, then the squares of the odd
                 // numbers over the first mode's own factor.
@@ -3452,16 +3499,19 @@ private:
         auto clampHz = [&](double hz) noexcept { return std::clamp(hz, 0.0, limitHz); };
 
         // Only the latched engine reads its pitches.
+        const auto twoTo = [](double x) noexcept { return std::exp2(x); };
         std::array<double, 3> oscRatio {};
         if (v.engine == Engine::Analog)
             for (int k = 0; k < 3; ++k)
-                oscRatio[static_cast<size_t>(k)] = std::exp2((12.0 * p(oscParam(k, 2)) + p(oscParam(k, 3))
-                    + p(oscParam(k, 4)) / 100.0 + mod(dest(ModDest::Osc1Pitch, k))) / 12.0);
+                oscRatio[static_cast<size_t>(k)] = v.oscRatioMemo[static_cast<size_t>(k)](
+                    (12.0 * p(oscParam(k, 2)) + p(oscParam(k, 3)) + p(oscParam(k, 4)) / 100.0
+                     + mod(dest(ModDest::Osc1Pitch, k))) / 12.0, twoTo);
         std::array<double, 2> wtRatio {};
         if (v.engine == Engine::Wavetable)
             for (int k = 0; k < 2; ++k)
-                wtRatio[static_cast<size_t>(k)] = std::exp2((12.0 * p(wtParam(k, 3)) + p(wtParam(k, 4))
-                    + p(wtParam(k, 5)) / 100.0 + mod(dest(ModDest::Osc1Pitch, k))) / 12.0);
+                wtRatio[static_cast<size_t>(k)] = v.wtRatioMemo[static_cast<size_t>(k)](
+                    (12.0 * p(wtParam(k, 3)) + p(wtParam(k, 4)) + p(wtParam(k, 5)) / 100.0
+                     + mod(dest(ModDest::Osc1Pitch, k))) / 12.0, twoTo);
         const bool fm = v.engine == Engine::Fm || v.engine == Engine::Fm6;
         const int numOps = v.engine == Engine::Fm6 ? kNumOperators : 4;
         std::array<double, kNumOperators> opHz {};
@@ -3472,7 +3522,8 @@ private:
                 opFixed[static_cast<size_t>(k)] = ip(opParam(k, 2)) != 0;
                 opHz[static_cast<size_t>(k)] = opFixed[static_cast<size_t>(k)]
                     ? static_cast<double>(p(opParam(k, 3)))
-                    : static_cast<double>(p(opParam(k, 0))) * std::exp2(static_cast<double>(p(opParam(k, 1))) / 1200.0);
+                    : static_cast<double>(p(opParam(k, 0)))
+                          * v.opCentsMemo[static_cast<size_t>(k)](static_cast<double>(p(opParam(k, 1))) / 1200.0, twoTo);
             }
 
         const double driftAmount = static_cast<double>(p(Param::Drift));
@@ -3553,7 +3604,10 @@ private:
                 const double velSens = static_cast<double>(p(opParam(k, 5)));
                 const double keyDb = 6.0 * static_cast<double>(p(opParam(k, 6))) * keyOctaves;
                 const double level = unit(sm(opSmoothed(k)) + mod(opLevelDest(k)))
-                                   * (1.0 - velSens * (1.0 - v.velocity)) * std::pow(10.0, keyDb / 20.0);
+                                   * (1.0 - velSens * (1.0 - v.velocity))
+                                   * v.opKeyMemo[static_cast<size_t>(k)](keyDb / 20.0, [](double x) noexcept {
+                                         return std::pow(10.0, x);
+                                     });
                 setRamp(v.opLevel[static_cast<size_t>(k)], level);
             }
         setRamp(v.feedback, unit(sm(kFeedback) + mod(ModDest::FmFeedback)));
@@ -5660,32 +5714,15 @@ private:
     }
 
     /** One rotation per partial, each at a level that moves in a straight
-     *  line across the control period. */
+     *  line across the control period, the partials in the lanes of a vector
+     *  (detail/AdditiveKernels.inl). */
     void renderAdditive(Voice& v, double* L, double* R, int m) noexcept
     {
+        static_assert(kSourceBlock <= simd::kAdditiveBlock, "a block the additive kernel does not take");
         const auto& uv = v.uni[0];
         std::array<double, kSourceBlock> sum {};
-        for (int n = 0; n < v.addCount; ++n)
-        {
-            const auto ni = static_cast<size_t>(n);
-            const double rc = v.addCos[ni];
-            const double rs = v.addSin[ni];
-            const double step = v.addStep[ni];
-            double c = v.addC[ni];
-            double s = v.addS[ni];
-            double a = v.addAmp[ni];
-            for (int j = 0; j < m; ++j)
-            {
-                sum[static_cast<size_t>(j)] += a * s;
-                const double next = c * rc - s * rs;
-                s = s * rc + c * rs;
-                c = next;
-                a += step;
-            }
-            v.addC[ni] = c;
-            v.addS[ni] = s;
-            v.addAmp[ni] = a;
-        }
+        detail::additive(v.addC.data(), v.addS.data(), v.addAmp.data(), v.addCos.data(), v.addSin.data(),
+                         v.addStep.data(), v.addCount, m, sum.data());
         for (int j = 0; j < m; ++j)
         {
             L[j] += sum[static_cast<size_t>(j)] * uv.gainL;

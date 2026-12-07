@@ -13,8 +13,10 @@
 #include "../Core/WindowFunctions.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -2740,6 +2742,14 @@ DSPARK_TEST(Synth_string_engine_is_in_tune_and_decays_in_its_time)
     const double fall = toDb(levelAt(x, 220.0, 9600, 8192) / levelAt(x, 220.0, 33600, 8192));
     std::cout << "  string decay: " << fall << " dB in half a second (30 asked)\n";
     EXPECT_NEAR(fall, 30.0, 1.0);
+    // Where the damping alone loses more than string.decay asks, the
+    // fundamental dies in the damping's own time: at key 88 with 0.3, 60 dB
+    // in 0.564 s (3 s asked), 26.6 dB in a quarter of a second.
+    const auto high = pluck(88, 0.3f, 3000.0f, 0.0f);
+    const double hz88 = 440.0 * std::exp2(19.0 / 12.0);
+    const double highFall = toDb(levelAt(high, hz88, 9600, 4096) / levelAt(high, hz88, 21600, 4096));
+    std::cout << "  string decay at key 88: " << highFall << " dB in a quarter of a second (the damping's 26.6)\n";
+    EXPECT_NEAR(highFall, 26.6, 1.5);
     // Nothing is left standing in the output.
     double mean = 0.0;
     for (size_t i = 40000; i < 48000; ++i) mean += x[i];
@@ -3399,6 +3409,107 @@ DSPARK_TEST(Synth_fm_standard_kernel_matches_its_definition)
     }
 }
 
+namespace {
+
+// The additive kernel's inputs: count partials (phasors on the unit circle,
+// each turned by its harmonic's rotation, levels that move by a step).
+struct AdditiveState
+{
+    std::array<double, 64> c {}, s {}, a {}, rc {}, rs {}, step {};
+};
+
+AdditiveState additiveInputs(int count)
+{
+    AdditiveState x;
+    for (int n = 0; n < count; ++n)
+    {
+        const auto i = static_cast<size_t>(n);
+        const double start = 0.37 * n + 0.11;
+        const double turn = 0.0123 * (n + 1);
+        x.c[i] = std::cos(start);
+        x.s[i] = std::sin(start);
+        x.rc[i] = std::cos(turn);
+        x.rs[i] = std::sin(turn);
+        x.a[i] = 1.0 / (n + 1);
+        x.step[i] = (n % 3 == 0 ? -1e-4 : 2e-4) / (n + 1);
+    }
+    return x;
+}
+
+using AdditiveKernel = void (*)(double*, double*, double*, const double*, const double*, const double*, int, int,
+                                double*);
+
+// The sum of 64 samples through the kernel, in pieces of the given sizes.
+std::vector<double> additiveRun(AdditiveKernel kernel, int count, std::initializer_list<int> pieces)
+{
+    AdditiveState x = additiveInputs(count);
+    std::vector<double> out;
+    for (const int m : pieces)
+    {
+        std::array<double, 64> sum {};
+        kernel(x.c.data(), x.s.data(), x.a.data(), x.rc.data(), x.rs.data(), x.step.data(), count, m, sum.data());
+        out.insert(out.end(), sum.begin(), sum.begin() + m);
+    }
+    return out;
+}
+
+// The same sum written out partial by partial.
+std::vector<double> additiveReference(int count)
+{
+    AdditiveState x = additiveInputs(count);
+    std::vector<double> out(64, 0.0);
+    for (int n = 0; n < count; ++n)
+    {
+        const auto i = static_cast<size_t>(n);
+        double c = x.c[i], s = x.s[i], a = x.a[i];
+        for (size_t j = 0; j < out.size(); ++j)
+        {
+            out[j] += a * s;
+            const double next = c * x.rc[i] - s * x.rs[i];
+            s = s * x.rc[i] + c * x.rs[i];
+            c = next;
+            a += x.step[i];
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+// The additive engine's kernel against its scalar form: the partials in the
+// lanes of a vector (two vectors at a time, one, then one by one for the
+// rest) give the same sum to rounding on each kernel set the build carries,
+// and the same samples bit for bit in any pieces.
+DSPARK_TEST(Synth_additive_kernel_matches_its_scalar_form)
+{
+    for (const int count : { 3, 13, 64 })
+    {
+        const auto reference = additiveReference(count);
+        const auto whole = additiveRun(&simd::additiveKernel, count, { 64 });
+        const auto pieces = additiveRun(&simd::additiveKernel, count, { 1, 7, 16, 40 });
+        const double wide = largestDifference(whole, reference);
+        const double one = largestDifference(additiveRun(&simd::additiveLanes<1>, count, { 64 }), reference);
+        std::cout << "  " << count << " partials: " << simd::kVecWidth<double> << " lanes " << wide
+                  << ", one lane " << one << " from the scalar form, pieces "
+                  << (pieces == whole ? "identical" : "DIFFERENT") << "\n";
+        EXPECT_LT(wide, 1e-12);
+        EXPECT_LT(one, 1e-12);
+        EXPECT_TRUE(pieces == whole);
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+        if (simd::runtimeDispatchSupported())
+        {
+            const auto whole2 = additiveRun(&simd::avx2::additiveKernel, count, { 64 });
+            const auto pieces2 = additiveRun(&simd::avx2::additiveKernel, count, { 1, 7, 16, 40 });
+            const double wide2 = largestDifference(whole2, reference);
+            std::cout << "  " << count << " partials, AVX2 set: four lanes " << wide2 << ", pieces "
+                      << (pieces2 == whole2 ? "identical" : "DIFFERENT") << "\n";
+            EXPECT_LT(wide2, 1e-12);
+            EXPECT_TRUE(pieces2 == whole2);
+        }
+#endif
+    }
+}
+
 // The modal engine: the modes of a free bar at their ratios, the first one
 // on the note and dying away in modal.decay.
 DSPARK_TEST(Synth_modal_engine_rings_at_its_modes)
@@ -3428,6 +3539,25 @@ DSPARK_TEST(Synth_modal_engine_rings_at_its_modes)
     const double fall = toDb(levelAt(x, 220.0, 9600, 8192) / levelAt(x, 220.0, 33600, 8192));
     std::cout << "  first mode: " << fall << " dB in half a second (30 asked)\n";
     EXPECT_NEAR(fall, 30.0, 0.5);
+}
+
+// The modal engine's stiff string: its first mode on the note (the
+// stiffness raises the modes above it, not the note).
+DSPARK_TEST(Synth_modal_string_rings_on_its_note)
+{
+    Synth s;
+    s.setParameter(P::Engine, choiceOf(synthesizer::Engine::Modal));
+    s.setParameter(P::FilterType, 0.0f);
+    s.setParameter(P::Env1Attack, 0.0f);
+    s.setParameter(P::MasterVolume, 0.0f);
+    s.setParameter(P::ModalMaterial, choiceOf(synthesizer::ModalMaterial::String));
+    s.setParameter(P::ModalDecay, 1000.0f);
+    s.setParameter(P::ModalBrightness, 0.5f);
+    s.prepare({ kFs, 256, 2 }, 2);
+    const auto x = playNote(s, 57, 48000);
+    const double off = cents(toneHz(x, 2400, 220.0), 220.0);
+    std::cout << "  stiff string's first mode: " << off << " cents from the note\n";
+    EXPECT_LT(std::abs(off), 0.02);
 }
 
 // The additive engine: partials at 1 / n, the even ones taken out, the

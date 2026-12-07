@@ -936,7 +936,8 @@ Other engines and sources:
   thirty-two classic routings; `op5.*` and `op6.*` beside the four above.
 - **String** (`engine` 4): a plucked string. `string.damping` darkens it as
   it rings, `string.pick` hollows it, `string.decay` is how long the
-  fundamental lasts.
+  fundamental lasts, as far as the damping allows: high notes die sooner,
+  as on a real string (at the default damping, in 0.56 s at key 88).
 - **Modal** (`engine` 5): sixteen modes of a string, a bar, a membrane or a
   bell (`modal.material`), with `modal.decay`, `modal.brightness` (how long
   the high modes last) and `modal.strike`.

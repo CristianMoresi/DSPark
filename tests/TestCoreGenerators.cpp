@@ -2213,6 +2213,220 @@ DSPARK_TEST(Oscillator_hard_synced_sine_corrects_jump_and_kink)
     EXPECT_LT(d, -42.0);
 }
 
+namespace {
+
+/** The hard-synced slave under setSyncAntiAliasing(PolyBLEP) written out
+ *  from the kernels'
+ *  definitions, the reference the oscillator is held to. A jump J at alpha
+ *  of a step adds J (1 - alpha)^2 / 2 to the sample that starts the step and
+ *  -J alpha^2 / 2 to the next; a change D of the slope per sample adds
+ *  D (1 - alpha)^3 (3 + alpha) / 16 and D alpha^3 (4 - alpha) / 16. The
+ *  slave's own edges and corners come in time order, the master's reset
+ *  after them; what comes after the reset in its step is dropped. Kind 0 is
+ *  the sine, 1 the saw, 2 the symmetric square, 3 the linear triangle; with
+ *  corrected false, the uncorrected synced wave. */
+struct PolySyncReference
+{
+    static constexpr double kTwoPi = 6.283185307179586476925;
+
+    int kind = 1;
+    double inc = 0.0;
+    double slaveInc = 0.0;
+    bool corrected = true;
+    double master = 0.0;
+    double slave = 0.0;
+    double carry = 0.0;
+
+    double value(double ph) const
+    {
+        if (kind == 0) return std::sin(kTwoPi * ph);
+        if (kind == 1) return 2.0 * ph - 1.0;
+        if (kind == 2) return (ph < 0.5) ? 1.0 : -1.0;
+        return (ph < 0.5) ? 4.0 * ph - 1.0 : 3.0 - 4.0 * ph;
+    }
+
+    double slope(double ph) const
+    {
+        if (kind == 0) return kTwoPi * slaveInc * std::cos(kTwoPi * ph);
+        if (kind == 3) return (ph < 0.5) ? 4.0 * slaveInc : -4.0 * slaveInc;
+        return 0.0;
+    }
+
+    double next()
+    {
+        double now = 0.0;
+        double later = 0.0;
+        const auto jump = [&](double a, double j) {
+            now += 0.5 * j * (1.0 - a) * (1.0 - a);
+            later -= 0.5 * j * a * a;
+        };
+        const auto kink = [&](double a, double d) {
+            now += d * (1.0 - a) * (1.0 - a) * (1.0 - a) * (3.0 + a) / 16.0;
+            later += d * a * a * a * (4.0 - a) / 16.0;
+        };
+        const double naive = value(slave);
+        const bool wrap = master + inc >= 1.0;
+        const double aSync = wrap ? (1.0 - master) / inc : 2.0;
+        const double end = slave + slaveInc;
+        for (double c : { 0.5, 1.0 })
+        {
+            if (!(slave < c && c <= end)) continue;
+            const double a = (c - slave) / slaveInc;
+            if (a > aSync || a > 1.0) continue;
+            if (kind == 1 && c == 1.0) jump(a, -2.0);
+            if (kind == 2) jump(a, (c == 0.5) ? -2.0 : 2.0);
+            if (kind == 3) kink(a, (c == 0.5) ? -8.0 * slaveInc : 8.0 * slaveInc);
+        }
+        if (wrap)
+        {
+            double at = slave + aSync * slaveInc;
+            at -= std::floor(at);
+            jump(aSync, value(0.0) - value(at));
+            kink(aSync, slope(0.0) - slope(at));
+            master = master + inc - 1.0;
+            slave = master / inc * slaveInc;
+            slave -= std::floor(slave);
+        }
+        else
+        {
+            master += inc;
+            slave = (end >= 1.0) ? end - 1.0 : end;
+        }
+        if (!corrected) return naive;
+        const double y = naive + carry + now;
+        carry = later;
+        return y;
+    }
+};
+
+/** Sets @p osc up hard-synced under setSyncAntiAliasing(PolyBLEP) for
+ *  PolySyncReference's kind (4: the analog triangle, the leaky integral of
+ *  the synced square); the free-running waveforms keep the default. */
+void setUpPolySync(Oscillator<double>& osc, int kind, double hz, double ratio)
+{
+    using Osc = Oscillator<double>;
+    osc.prepare(48000.0);
+    osc.setSyncAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+    osc.setWaveform(kind == 0   ? Osc::Waveform::Sine
+                    : kind == 1 ? Osc::Waveform::Saw
+                    : kind == 2 ? Osc::Waveform::Square
+                                : Osc::Waveform::Triangle);
+    if (kind == 3) osc.setTriangleShape(Osc::TriangleShape::Linear);
+    osc.setFrequency(hz);
+    osc.setSyncRatio(ratio);
+    osc.reset();
+}
+
+} // namespace
+
+DSPARK_TEST(Oscillator_polyblep_hard_sync_takes_the_two_point_kernels)
+{
+    // Under setSyncAntiAliasing(PolyBLEP) the synced slave is corrected as
+    // the free-running waveforms are under PolyBLEP: each jump by the
+    // triangular kernel two samples wide, each change of slope by the
+    // parabolic one, with no delay. Hard sync had the minBLEP alone (up to
+    // ~0.45 away from this). Pitches and ratios on which every phase is
+    // exact; the analog
+    // triangle is the leaky integral of the corrected square less its DC,
+    // compared up to its normalization once its start has died away.
+    const char* names[] = { "sine", "saw", "square", "linear triangle", "analog triangle" };
+    double worst[5] = {};
+    for (int kind = 0; kind < 5; ++kind)
+        for (double hz : { 375.0, 562.5, 3750.0 })
+            for (double ratio : { 1.5, 2.75, 4.375 })
+            {
+                Oscillator<double> osc;
+                setUpPolySync(osc, kind, hz, ratio);
+                PolySyncReference ref;
+                ref.kind = (kind == 4) ? 2 : kind;
+                ref.inc = hz / 48000.0;
+                ref.slaveInc = ref.inc * ratio;
+                constexpr int kN = 8192;
+                std::vector<double> got(kN), want(kN);
+                for (int i = 0; i < kN; ++i) got[static_cast<size_t>(i)] = osc.getNextSample();
+                for (int i = 0; i < kN; ++i) want[static_cast<size_t>(i)] = ref.next();
+                int from = 0;
+                if (kind == 4)
+                {
+                    const double r = ref.slaveInc / ref.inc;
+                    const double f = r - std::floor(r);
+                    const double dc = (std::min(f, 0.5) - std::max(f - 0.5, 0.0)) / r;
+                    double last = 0.0;
+                    for (int i = 0; i < kN; ++i)
+                    {
+                        last = ref.slaveInc * (want[static_cast<size_t>(i)] - dc) + (1.0 - ref.slaveInc) * last;
+                        want[static_cast<size_t>(i)] = last;
+                    }
+                    from = kN / 2;
+                    size_t top = static_cast<size_t>(from);
+                    for (size_t i = top; i < static_cast<size_t>(kN); ++i)
+                        if (std::abs(want[i]) > std::abs(want[top])) top = i;
+                    const double scale = got[top] / want[top];
+                    for (size_t i = static_cast<size_t>(from); i < static_cast<size_t>(kN); ++i) want[i] *= scale;
+                }
+                for (size_t i = static_cast<size_t>(from); i < static_cast<size_t>(kN); ++i)
+                    worst[kind] = std::max(worst[kind], std::abs(got[i] - want[i]));
+            }
+    for (int kind = 0; kind < 5; ++kind)
+        std::cout << "  " << names[kind] << ": largest difference from the kernels " << worst[kind] << "\n";
+    EXPECT_LT(worst[0], 1e-8);   // the oscillator's sine is a polynomial within 4e-9
+    EXPECT_LT(worst[1], 1e-12);
+    EXPECT_LT(worst[2], 1e-12);
+    EXPECT_LT(worst[3], 1e-12);
+    EXPECT_LT(worst[4], 1e-9);
+}
+
+DSPARK_TEST(Oscillator_polyblep_hard_sync_stays_within_full_scale)
+{
+    // The 2-point kernels leave each sample between the values on the two
+    // sides of the jump or the corner, so under setSyncAntiAliasing(PolyBLEP)
+    // the synced saw, symmetric square and linear triangle stay inside
+    // [-1, 1] at any pitch and ratio. Hard sync had the minBLEP alone, whose
+    // edges ring to ~1.45 full scale.
+    double worst = 0.0;
+    for (int kind : { 1, 2, 3 })
+        for (double hz : { 110.0, 880.0, 3520.0, 7040.0, 12000.0 })
+            for (double ratio : { 1.01, 1.5, 2.7, 4.3, 7.9, 15.3 })
+            {
+                Oscillator<double> osc;
+                setUpPolySync(osc, kind, hz, ratio);
+                for (int i = 0; i < 12000; ++i) worst = std::max(worst, std::abs(osc.getNextSample()));
+            }
+    std::cout << "  largest synced peak under PolyBLEP " << worst << "\n";
+    EXPECT_LT(worst, 1.0 + 1e-9);
+}
+
+DSPARK_TEST(Oscillator_polyblep_hard_sync_floor_beats_the_uncorrected_wave)
+{
+    // What the 2-point kernels of setSyncAntiAliasing(PolyBLEP) take off the
+    // synced wave left uncorrected, on the floor of the other tests (the
+    // minBLEP, the default, goes much further: see
+    // Oscillator_hard_sync_floor_saw_square_triangle).
+    const char* names[] = { "sine", "saw", "square", "linear triangle" };
+    const double fs = 48000.0;
+    double least = 1e9;
+    for (int kind = 0; kind < 4; ++kind)
+        for (const auto& [hz, ratio] : { std::pair { 440.0, 1.5 }, std::pair { 440.0, 2.7 },
+                                         std::pair { 880.0, 4.3 }, std::pair { 2500.0, 2.7 } })
+        {
+            const double f0 = binPitch(hz, fs);
+            Oscillator<double> osc;
+            setUpPolySync(osc, kind, f0, ratio);
+            const double poly = inharmonicFloorDb([&] { return osc.getNextSample(); }, f0, fs);
+            PolySyncReference ref;
+            ref.kind = kind;
+            ref.inc = f0 / fs;
+            ref.slaveInc = std::min(ref.inc * ratio, 0.5);
+            ref.corrected = false;
+            const double naive = inharmonicFloorDb([&] { return ref.next(); }, f0, fs);
+            std::cout << "  " << names[kind] << " " << hz << " Hz x" << ratio << ": uncorrected " << naive
+                      << " dB, PolyBLEP " << poly << " dB\n";
+            least = std::min(least, naive - poly);
+        }
+    std::cout << "  least gain " << least << " dB\n";
+    EXPECT_GT(least, 10.0);
+}
+
 DSPARK_TEST(MinBlepTable_delayed_ramp_settles_and_matches_the_integral)
 {
     // The delayed-reference ramp correction must vanish at the kernel's end
@@ -3389,10 +3603,10 @@ DSPARK_TEST(Oscillator_polyblep_triangle_keeps_its_kernel_only_while_it_holds)
 }
 
 // getNextSample() takes its way from one byte kept with the settings (the
-// waveform, the correction, hard sync, the sum of harmonics). After any of
-// them changes and a reset(), it must give what an oscillator set that way
-// from the start gives, bit for bit: a change that did not reach the byte
-// would send the samples down another path.
+// waveform, the correction, hard sync and its correction, the sum of
+// harmonics). After any of them changes and a reset(), it must give what an
+// oscillator set that way from the start gives, bit for bit: a change that
+// did not reach the byte would send the samples down another path.
 DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
 {
     using Osc = Oscillator<float>;
@@ -3403,6 +3617,7 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
     {
         WF wave;
         AA mode;
+        AA syncMode;
         float sync;
         TS shape;
     };
@@ -3410,11 +3625,14 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
     for (const WF w : { WF::Sine, WF::Saw, WF::Square, WF::Triangle })
         for (const AA m : { AA::MinBLEP, AA::PolyBLEP })
             for (const float s : { 0.0f, 2.7f })
-                for (const TS shape : { TS::Analog, TS::Linear })
-                    if (shape == TS::Analog || w == WF::Triangle) settings.push_back({ w, m, s, shape });
+                for (const AA sm : { AA::MinBLEP, AA::PolyBLEP })
+                    for (const TS shape : { TS::Analog, TS::Linear })
+                        if ((shape == TS::Analog || w == WF::Triangle) && (s > 0.0f || sm == AA::MinBLEP))
+                            settings.push_back({ w, m, sm, s, shape });
     const auto setUp = [](Osc& o, const Setting& s) {
         o.setWaveform(s.wave);
         o.setAntiAliasing(s.mode);
+        o.setSyncAntiAliasing(s.syncMode);
         o.setSyncRatio(s.sync);
         o.setTriangleShape(s.shape);
     };
@@ -4201,8 +4419,9 @@ namespace {
 // waveform then plays by itself, and comes back. The state they leave is
 // compared after every block.
 template <typename T>
-[[nodiscard]] long syncBlockMismatches(int kind, typename Oscillator<T>::AntiAliasing mode, double frequency,
-                                       double ratio, double width, bool leaves)
+[[nodiscard]] long syncBlockMismatches(int kind, typename Oscillator<T>::AntiAliasing mode,
+                                       typename Oscillator<T>::AntiAliasing syncMode, double frequency, double ratio,
+                                       double width, bool leaves)
 {
     using Osc = Oscillator<T>;
     using WF = typename Osc::Waveform;
@@ -4218,6 +4437,7 @@ template <typename T>
         o->prepare(48000.0);
         play(*o, kind);
         o->setAntiAliasing(mode);
+        o->setSyncAntiAliasing(syncMode);
         o->setPulseWidth(static_cast<T>(width));
         o->setFrequency(static_cast<T>(frequency));
         o->setSyncRatio(static_cast<T>(ratio));
@@ -4277,9 +4497,9 @@ template <typename T>
             if (sampleBits(single.getNextSample()) != sampleBits(blocked.getNextSample())) ++bad;
         }
     if (bad != 0)
-        std::cout << "  synced block differs: kind " << kind << " mode " << static_cast<int>(mode) << " f " << frequency
-                  << " ratio " << ratio << " width " << width << " leaves " << leaves << " bytes " << sizeof(T) << ": "
-                  << bad << "\n";
+        std::cout << "  synced block differs: kind " << kind << " mode " << static_cast<int>(mode) << " sync mode "
+                  << static_cast<int>(syncMode) << " f " << frequency << " ratio " << ratio << " width " << width
+                  << " leaves " << leaves << " bytes " << sizeof(T) << ": " << bad << "\n";
     return bad;
 }
 
@@ -4294,12 +4514,13 @@ template <typename T>
     long bad = 0;
     for (int kind = 0; kind < 5; ++kind)
         for (const AA mode : { AA::MinBLEP, AA::PolyBLEP })
-            for (const auto& note : kNotes)
-                for (const double width : { 0.5, 0.12 })
-                {
-                    if (width != 0.5 && kind != 2) continue;
-                    bad += syncBlockMismatches<T>(kind, mode, note[0], note[1], width, leaves);
-                }
+            for (const AA syncMode : { AA::MinBLEP, AA::PolyBLEP })
+                for (const auto& note : kNotes)
+                    for (const double width : { 0.5, 0.12 })
+                    {
+                        if (width != 0.5 && kind != 2) continue;
+                        bad += syncBlockMismatches<T>(kind, mode, syncMode, note[0], note[1], width, leaves);
+                    }
     return bad;
 }
 
@@ -4311,7 +4532,8 @@ template <typename T>
 // frequencies takes each sample's increments without a call of
 // setFrequency(). Both must give what getNextSample() gives (after
 // setFrequency() for the second), bit for bit, and leave the same state:
-// every waveform and both corrections, slow and fast masters, a slave held
+// every waveform and both corrections, of the free-running waveforms and of
+// the sync, slow and fast masters, a slave held
 // at Nyquist, parameters and the waveform changed between blocks, a pitch of
 // zero, one beyond Nyquist and one that is not a number inside a block; on
 // both kernel sets, each compared with its own per-sample path.

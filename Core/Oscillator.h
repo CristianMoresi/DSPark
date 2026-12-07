@@ -17,9 +17,10 @@
  * pitch so that its zero falls on the loudest alias; or, with
  * setTriangleShape(), straight segments whose corners are corrected as
  * band-limited changes of slope (a parabolic-kernel PolyBLAMP, or the
- * table's minBLAMP). Hard sync always uses the
- * minBLEP, whose causal kernel survives the arbitrary jump amplitudes sync
- * creates.
+ * table's minBLAMP). Hard sync takes the minBLEP by default, whose causal
+ * kernel survives the arbitrary jump amplitudes sync creates, or the 2-point
+ * kernels of the free-running waveforms when setSyncAntiAliasing() selects
+ * them (less work, and the saw, square and linear triangle inside [-1, 1]).
  *
  * Features:
  * - Sine / Saw / Square / Triangle, band-limited. Worst inharmonic component
@@ -531,8 +532,9 @@ class Oscillator
 public:
     enum class Waveform { Sine, Saw, Square, Triangle };
 
-    /** @brief Discontinuity correction used when hard sync is off. */
-    enum class AntiAliasing
+    /** @brief Discontinuity correction: of the free-running waveforms (see
+     *         setAntiAliasing()) and of hard sync (see setSyncAntiAliasing()). */
+    enum class AntiAliasing : std::uint8_t
     {
         MinBLEP,  ///< Minimum-phase band-limited step table (default; audio duty).
         PolyBLEP  ///< 2-point polynomial step (no overshoot; LFO duty).
@@ -650,7 +652,7 @@ public:
      * MinBLEP (the default) is the audio-rate choice; its band-limited edges
      * ring to ~1.45x full scale. PolyBLEP keeps every waveform inside [-1, 1]
      * at the cost of far more aliasing: use it for LFOs and control signals. Pending minBLEP corrections are discarded on a
-     * change. Hard sync always uses the minBLEP.
+     * change. Hard sync takes its own (see setSyncAntiAliasing()).
      *
      * @param mode Correction method.
      */
@@ -671,6 +673,42 @@ public:
 
     /** @brief Returns the discontinuity correction in use (see setAntiAliasing()). */
     [[nodiscard]] AntiAliasing getAntiAliasing() const noexcept { return antiAliasing_; }
+
+    /**
+     * @brief Selects the discontinuity correction under hard sync (see
+     *        setSyncRatio()), whatever setAntiAliasing() selects.
+     *
+     * MinBLEP (the default) corrects every jump and change of slope of the
+     * slave with the minimum-phase table: no alias over -135 dB for the saw,
+     * the square and the triangle (see the file's features), its edges
+     * ringing past full scale. PolyBLEP corrects each jump (the slave's own
+     * edges and the master's resets) with the triangular kernel two samples
+     * wide and each change of slope (the sine's and the linear triangle's at
+     * a reset, the linear triangle's corners) with the parabolic one, as the
+     * free-running waveforms are corrected, with no delay: far less work and
+     * the saw, the symmetric square and the linear triangle inside [-1, 1]
+     * (the synced sine passes it with a slave near Nyquist), at the cost of
+     * far more aliasing (-17 dB at a 3520 Hz master x 2.7). Pending
+     * corrections are dropped on a change under sync.
+     *
+     * @param mode Correction method.
+     */
+    void setSyncAntiAliasing(AntiAliasing mode) noexcept
+    {
+        if (mode == syncAntiAliasing_) return;
+        syncAntiAliasing_ = mode;
+        if (!syncOn_) return;
+        // Each correction keeps its own pending part (the store, or the
+        // sample after a PolyBLEP step): the other's is dropped, and a
+        // waveform read late starts its history here.
+        clearCorrections();
+        polyCarry_ = 0.0;
+        seedSyncPast();
+        markPrimed();
+    }
+
+    /** @brief Returns the correction hard sync takes (see setSyncAntiAliasing()). */
+    [[nodiscard]] AntiAliasing getSyncAntiAliasing() const noexcept { return syncAntiAliasing_; }
 
     /**
      * @brief Selects the shape of the Triangle waveform.
@@ -737,15 +775,18 @@ public:
      * runs at `ratio` times that frequency and is phase-reset every master
      * cycle -- the classic ripping sync timbre. Every discontinuity (the
      * slave's own edges and the reset jump, scaled to its actual amplitude)
-     * is corrected with a table minBLEP (see MinBlepTable): a minimum-phase
-     * band-limited step whose correction is fully causal, pushing aliasing
-     * to the windowed-sinc stopband instead of the ~-40 dB envelope of a
-     * 2-point polynomial kernel.
+     * is corrected as setSyncAntiAliasing() selects: by default with a table
+     * minBLEP (see MinBlepTable), a minimum-phase band-limited step whose
+     * correction is fully causal, pushing aliasing to the windowed-sinc
+     * stopband instead of the ~-40 dB envelope of a 2-point polynomial
+     * kernel; under PolyBLEP with that 2-point kernel, for less work.
      *
      * @note A band-limited (brickwall) rendition of the synced waveform
-     * legitimately overshoots the naive one: peaks may reach ~1.5x full
-     * scale (Gibbs), unlike the sync-off waveforms which stay within
-     * [-1, 1]. Leave headroom or follow with a gain stage.
+     * legitimately overshoots the naive one: on the minBLEP peaks may reach
+     * ~1.5x full scale (Gibbs), unlike the sync-off waveforms which stay
+     * within [-1, 1]. Leave headroom or follow with a gain stage. Under
+     * setSyncAntiAliasing(PolyBLEP) the synced saw, symmetric square and
+     * linear triangle stay within [-1, 1].
      *
      * @param ratio Slave/master frequency ratio. Values <= 1 disable sync
      *              (a small guard band just above 1 also disables it -- a
@@ -800,7 +841,7 @@ public:
         const Phase ph = syncOn_ ? slavePhase_ : phase_;
         const bool wasHigh = ph < old;
         const bool isHigh = ph < w;
-        if (wasHigh != isHigh && (syncOn_ || antiAliasing_ == AntiAliasing::MinBLEP))
+        if (wasHigh != isHigh && (syncOn_ ? syncAntiAliasing_ : antiAliasing_) == AntiAliasing::MinBLEP)
             scheduleMinBlep(isHigh ? T(2) : T(-2), T(0));
     }
 
@@ -859,6 +900,7 @@ public:
         slavePhase_ = 0.0;
         clearStep();
         clearCorrections();
+        polyCarry_ = 0.0;
         if (syncOn_) seedSyncPast();
         else primeMinBlep();
         seedTriangle();
@@ -867,9 +909,11 @@ public:
 
     /**
      * @brief Computes and returns the next single audio sample.
-     * @return A band-limited sample. PolyBLEP output stays in [-1.0, 1.0];
-     *         minBLEP edges (the default, and hard sync) ring to ~1.45x full
-     *         scale -- Gibbs, see setAntiAliasing().
+     * @return A band-limited sample. PolyBLEP output stays in [-1.0, 1.0]
+     *         (under hard sync, see setSyncAntiAliasing(), the saw's, the
+     *         symmetric square's and the linear triangle's);
+     *         minBLEP edges (the default, and hard sync's) ring to ~1.45x
+     *         full scale -- Gibbs, see setAntiAliasing().
      */
     [[nodiscard]] DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE T getNextSample() noexcept
     {
@@ -6274,14 +6318,24 @@ private:
     static constexpr int kSyncSquare = 2;
     static constexpr int kSyncTriangle = 3;
     static constexpr int kSyncLine = 4;
+    /// Added to a kind under setSyncAntiAliasing(PolyBLEP), whose run takes
+    /// the 2-point corrections (see polySyncStep()).
+    static constexpr int kSyncPoly = 5;
 
     /** @brief The waveform hard sync plays as set (see kSyncSine). */
-    [[nodiscard]] int syncKind() const noexcept
+    [[nodiscard]] int syncWave() const noexcept
     {
         static_assert(static_cast<int>(Waveform::Sine) == kSyncSine && static_cast<int>(Waveform::Saw) == kSyncSaw
                       && static_cast<int>(Waveform::Square) == kSyncSquare
                       && static_cast<int>(Waveform::Triangle) == kSyncTriangle, "a kind is its waveform's number");
         return lineOn() ? kSyncLine : static_cast<int>(waveform_);
+    }
+
+    /** @brief syncWave(), and kSyncPoly more under setSyncAntiAliasing(PolyBLEP). */
+    [[nodiscard]] int syncKind() const noexcept
+    {
+        const int kind = syncWave();
+        return (syncAntiAliasing_ == AntiAliasing::PolyBLEP) ? kind + kSyncPoly : kind;
     }
 
     /// What a run of hard-synced samples keeps in registers from one sample
@@ -6608,13 +6662,31 @@ private:
         // The special way without sync: the linear triangle (see
         // nextSpecialSample()).
         if (!syncOn_) [[unlikely]] return nextLineSample();
-        switch (syncKind())
+        // The 2-point corrections by a test of their own: the table's switch
+        // keeps its five cases, which compilers test in a chain, where ten
+        // made GCC jump through a table on every sample (4 to 10 % of a low
+        // note one sample at a time on x64).
+        if (syncAntiAliasing_ == AntiAliasing::PolyBLEP) [[unlikely]] return nextPolySyncSample();
+        switch (syncWave())
         {
             case kSyncSaw:      return syncSample<kSyncSaw>();
             case kSyncSquare:   return syncSample<kSyncSquare>();
             case kSyncTriangle: return syncSample<kSyncTriangle>();
             case kSyncLine:     return syncSample<kSyncLine>();
             default:            return syncSample<kSyncSine>();
+        }
+    }
+
+    /** @brief nextSyncSample() under setSyncAntiAliasing(PolyBLEP). */
+    [[nodiscard]] DSPARK_NOINLINE T nextPolySyncSample() noexcept
+    {
+        switch (syncWave())
+        {
+            case kSyncSaw:      return polySyncSample<kSyncSaw>();
+            case kSyncSquare:   return polySyncSample<kSyncSquare>();
+            case kSyncTriangle: return polySyncSample<kSyncTriangle>();
+            case kSyncLine:     return polySyncSample<kSyncLine>();
+            default:            return polySyncSample<kSyncSine>();
         }
     }
 
@@ -6635,11 +6707,16 @@ private:
     {
         switch (syncKind())
         {
-            case kSyncSaw:      renderSync<kSyncSaw>(out, n); return;
-            case kSyncSquare:   renderSync<kSyncSquare>(out, n); return;
-            case kSyncTriangle: renderSync<kSyncTriangle>(out, n); return;
-            case kSyncLine:     renderSync<kSyncLine>(out, n); return;
-            default:            renderSync<kSyncSine>(out, n); return;
+            case kSyncSaw:                  renderSync<kSyncSaw>(out, n); return;
+            case kSyncSquare:               renderSync<kSyncSquare>(out, n); return;
+            case kSyncTriangle:             renderSync<kSyncTriangle>(out, n); return;
+            case kSyncLine:                 renderSync<kSyncLine>(out, n); return;
+            case kSyncPoly + kSyncSine:     renderPolySync<kSyncSine>(out, n); return;
+            case kSyncPoly + kSyncSaw:      renderPolySync<kSyncSaw>(out, n); return;
+            case kSyncPoly + kSyncSquare:   renderPolySync<kSyncSquare>(out, n); return;
+            case kSyncPoly + kSyncTriangle: renderPolySync<kSyncTriangle>(out, n); return;
+            case kSyncPoly + kSyncLine:     renderPolySync<kSyncLine>(out, n); return;
+            default:                        renderSync<kSyncSine>(out, n); return;
         }
     }
 
@@ -6711,12 +6788,352 @@ private:
     {
         switch (syncKind())
         {
-            case kSyncSaw:      return renderMovingSync<kSyncSaw>(out, n, frequencies);
-            case kSyncSquare:   return renderMovingSync<kSyncSquare>(out, n, frequencies);
-            case kSyncTriangle: return renderMovingSync<kSyncTriangle>(out, n, frequencies);
-            case kSyncLine:     return renderMovingSync<kSyncLine>(out, n, frequencies);
-            default:            return renderMovingSync<kSyncSine>(out, n, frequencies);
+            case kSyncSaw:                  return renderMovingSync<kSyncSaw>(out, n, frequencies);
+            case kSyncSquare:               return renderMovingSync<kSyncSquare>(out, n, frequencies);
+            case kSyncTriangle:             return renderMovingSync<kSyncTriangle>(out, n, frequencies);
+            case kSyncLine:                 return renderMovingSync<kSyncLine>(out, n, frequencies);
+            case kSyncPoly + kSyncSine:     return renderMovingPolySync<kSyncSine>(out, n, frequencies);
+            case kSyncPoly + kSyncSaw:      return renderMovingPolySync<kSyncSaw>(out, n, frequencies);
+            case kSyncPoly + kSyncSquare:   return renderMovingPolySync<kSyncSquare>(out, n, frequencies);
+            case kSyncPoly + kSyncTriangle: return renderMovingPolySync<kSyncTriangle>(out, n, frequencies);
+            case kSyncPoly + kSyncLine:     return renderMovingPolySync<kSyncLine>(out, n, frequencies);
+            default:                        return renderMovingSync<kSyncSine>(out, n, frequencies);
         }
+    }
+
+    /// The 2-point corrections of the discontinuities inside one step of the
+    /// slave under PolyBLEP: what the sample at the start of the step takes
+    /// and what the sample at its end takes (see polySyncStep()).
+    struct PolyPair
+    {
+        Phase before;
+        Phase after;
+    };
+
+    /** @brief The corrections @p a and @p b together. */
+    [[nodiscard]] static DSPARK_OSC_INLINE PolyPair polySum(PolyPair a, PolyPair b) noexcept
+    {
+        return { a.before + b.before, a.after + b.after };
+    }
+
+    /**
+     * @brief The 2-point correction of a jump @p jump at @p alpha of a step
+     *        (in (0, 1]): the jump through the triangular kernel two samples
+     *        wide, less the jump itself, at the two samples that bound the
+     *        step. With t = 1 - alpha, the time from the jump to the second:
+     *        jump t^2 / 2 at the first and -jump (1 - t)^2 / 2 at the second
+     *        (polyBlep()'s residual). The two add up to jump (t - 1/2) for any
+     *        place of the jump, so the integral of a corrected square (the
+     *        synced triangle) takes every jump alike.
+     */
+    [[nodiscard]] static DSPARK_OSC_INLINE PolyPair polyJump(Phase jump, Phase alpha) noexcept
+    {
+        const Phase half = 0.5 * jump;
+        const Phase t = 1.0 - alpha;
+        Phase early = t * t;
+        DSPARK_OSC_ROUNDED(early);
+        Phase late = alpha * alpha;
+        DSPARK_OSC_ROUNDED(late);
+        return { half * early, -(half * late) };
+    }
+
+    /**
+     * @brief The 2-point correction of a change @p slope of the slope (per
+     *        sample) at @p alpha of a step: the corner through the parabolic
+     *        kernel 3/4 (1 - x^2) two samples wide, less the corner itself,
+     *        the PolyBLAMP the free-running linear triangle takes. With
+     *        t = 1 - alpha: slope t^3 (4 - t) / 16 at the first sample and
+     *        slope (1 - t)^3 (3 + t) / 16 at the second.
+     */
+    [[nodiscard]] static DSPARK_OSC_INLINE PolyPair polyKink(Phase slope, Phase alpha) noexcept
+    {
+        const Phase t = 1.0 - alpha;
+        Phase early = t * t;
+        DSPARK_OSC_ROUNDED(early);
+        early *= t;
+        DSPARK_OSC_ROUNDED(early);
+        Phase late = alpha * alpha;
+        DSPARK_OSC_ROUNDED(late);
+        late *= alpha;
+        DSPARK_OSC_ROUNDED(late);
+        const Phase scale = 0.0625 * slope;
+        return { scale * early * (4.0 - t), scale * late * (3.0 + t) };
+    }
+
+    /**
+     * @brief polySyncStep()'s natural edge of the slave, a jump of 2 Sign at
+     *        the phase @p at inside the step from @p slaveOld at the increment
+     *        @p slaveInc: its correction when the edge comes before the
+     *        master's reset (at @p alphaSync of the step; 2 for none), none
+     *        otherwise. On an exact tie the edge wins and the reset's jump
+     *        measures zero. A rise and a fall each by a call of its own (see
+     *        syncEdge()).
+     */
+    template <int Sign>
+    [[nodiscard]] DSPARK_NOINLINE static PolyPair polySyncEdge(Phase at, Phase slaveOld, Phase slaveInc,
+                                                               Phase alphaSync) noexcept
+    {
+        const Phase alphaEdge = (at - slaveOld) / slaveInc;
+        if (alphaEdge <= alphaSync && alphaEdge <= 1.0) return polyJump(2.0 * Sign, alphaEdge);
+        return { 0.0, 0.0 };
+    }
+
+    /**
+     * @brief polySyncStep()'s corners of the linear triangle inside the
+     *        slave's step from @p slaveOld to @p slaveNow (not yet wrapped)
+     *        that come before the master's reset (at @p alphaSync of the
+     *        step; 2 for none): its slope falls by 8 increments a sample at
+     *        half the cycle and rises by as much at the wrap (see
+     *        lineSyncCorners()).
+     */
+    [[nodiscard]] DSPARK_NOINLINE static PolyPair polyLineCorners(Phase slaveOld, Phase slaveNow, Phase slaveInc,
+                                                                  Phase alphaSync) noexcept
+    {
+        PolyPair c { 0.0, 0.0 };
+        const Phase turn = 8.0 * slaveInc;
+        if (slaveOld < 0.5 && slaveNow >= 0.5)
+        {
+            const Phase alphaEdge = (0.5 - slaveOld) / slaveInc;
+            if (alphaEdge <= alphaSync && alphaEdge <= 1.0) c = polyKink(-turn, alphaEdge);
+        }
+        if (slaveNow >= 1.0)
+        {
+            const Phase alphaEdge = (1.0 - slaveOld) / slaveInc;
+            if (alphaEdge <= alphaSync && alphaEdge <= 1.0)
+            {
+                const PolyPair r = polyKink(turn, alphaEdge);
+                c.before += r.before;
+                c.after += r.after;
+            }
+        }
+        return c;
+    }
+
+    /**
+     * @brief polySyncStep()'s master reset inside the slave's step from
+     *        @p slaveOld at the increment @p slaveInc, at @p alphaSync of the
+     *        step: the jump from the slave's value the instant before it (the
+     *        wrap folded in) to its value at phase 0 and, for the sine and
+     *        the linear triangle, the change of slope there too (see
+     *        syncReset()).
+     */
+    template <int Kind>
+    [[nodiscard]] DSPARK_NOINLINE PolyPair polySyncReset(Phase slaveOld, Phase slaveInc, Phase alphaSync) const noexcept
+    {
+        Phase atJump = slaveOld + alphaSync * slaveInc;
+        atJump -= std::floor(atJump);
+        if constexpr (Kind == kSyncSine || Kind == kSyncLine)
+        {
+            // The sine's slope per sample goes from 2 pi inc cos(2 pi atJump)
+            // to 2 pi inc; the linear triangle's to 4 inc from 4 inc (rising)
+            // or -4 inc (falling, from half the cycle on).
+            Phase jump, slope;
+            if constexpr (Kind == kSyncLine)
+            {
+                jump = lineNaive(0.0) - lineNaive(atJump);
+                slope = (atJump < 0.5) ? 0.0 : 8.0 * slaveInc;
+            }
+            else
+            {
+                jump = -fastSin(atJump * twoPi<Phase>);
+                slope = twoPi<Phase> * slaveInc * (1.0 - std::cos(twoPi<Phase> * atJump));
+            }
+            PolyPair c = polyJump(jump, alphaSync);
+            const PolyPair r = polyKink(slope, alphaSync);
+            c.before += r.before;
+            c.after += r.after;
+            return c;
+        }
+        else
+        {
+            Phase jump;
+            if constexpr (Kind == kSyncSaw)
+                jump = -1.0 - (2.0 * atJump - 1.0);
+            else if constexpr (Kind == kSyncSquare)
+                jump = (atJump < static_cast<Phase>(pulseWidth_)) ? 0.0 : 2.0;
+            else
+                jump = (atJump < 0.5) ? 0.0 : 2.0;
+            if (jump == 0.0) return { 0.0, 0.0 };
+            return polyJump(jump, alphaSync);
+        }
+    }
+
+    /**
+     * @brief One sample of the hard-synced slave under PolyBLEP, for the
+     *        waveform @p Kind (kSyncSine to kSyncLine), on the run's state
+     *        @p s and the correction @p carry the sample takes from the step
+     *        before it.
+     *
+     * The same events as syncStep() (the slave's own edges and corners, in
+     * time order, then the master's reset), each corrected by the 2-point
+     * kernel of the free-running waveforms under PolyBLEP: a jump by the
+     * triangular kernel, a change of slope by the parabolic one. That kernel
+     * reaches one sample on each side of the event, so the sample emitted
+     * takes the corrections of the step that starts at it (its increment is
+     * known then, a pitch moved every sample included), and the sample after
+     * it takes the rest (@p carry). Nothing is read late, and nothing goes
+     * through the correction store: every waveform is its own value at the
+     * sample plus at most two corrections. What a discontinuity adds lies
+     * behind calls, which give the sample and the blocks the same rounding.
+     */
+    template <int Kind>
+    [[nodiscard]] DSPARK_OSC_INLINE T polySyncStep(SyncRun& s, Phase& carry) noexcept
+    {
+        Phase naive;
+        if constexpr (Kind == kSyncSine)
+            naive = fastSin(s.slave * twoPi<Phase>);
+        else if constexpr (Kind == kSyncLine)
+            naive = lineNaive(s.slave);
+        else if constexpr (Kind == kSyncSaw)
+            naive = 2.0 * s.slave - 1.0;
+        else if constexpr (Kind == kSyncSquare)
+            naive = (s.slave < static_cast<Phase>(pulseWidth_)) ? 1.0 : -1.0;
+        else
+            naive = (s.slave < 0.5) ? 1.0 : -1.0;
+
+        // --- advance both phases; the corrections in time order ------------
+        const Phase masterOld = s.phase;
+        const Phase slaveOld = s.slave;
+        s.phase += s.inc;
+        s.slave += s.slaveInc;
+
+        const bool masterWrap = s.phase >= 1.0;
+        const Phase alphaSync = masterWrap ? (1.0 - masterOld) / s.inc : 2.0;
+
+        // The corrections of the step: no lambda that takes them by
+        // reference, which a compiler may leave out of line and so keep them
+        // in memory.
+        PolyPair c { 0.0, 0.0 };
+        if constexpr (Kind == kSyncLine)
+        {
+            if ((slaveOld < 0.5 && s.slave >= 0.5) || s.slave >= 1.0)
+                c = polyLineCorners(slaveOld, s.slave, s.slaveInc, alphaSync);
+        }
+        else if constexpr (Kind == kSyncSquare || Kind == kSyncTriangle)
+        {
+            // Falling edge, wrap, and (narrow pulse) the next falling edge,
+            // in time order; the symmetric square crosses at most one.
+            Phase edge = 0.5;
+            if constexpr (Kind == kSyncSquare) edge = static_cast<Phase>(pulseWidth_);
+            if (slaveOld < edge && s.slave >= edge) c = polySyncEdge<-1>(edge, slaveOld, s.slaveInc, alphaSync);
+            if (s.slave >= 1.0)
+            {
+                c = polySum(c, polySyncEdge<1>(1.0, slaveOld, s.slaveInc, alphaSync));
+                if (s.slave >= 1.0 + edge) c = polySum(c, polySyncEdge<-1>(1.0 + edge, slaveOld, s.slaveInc, alphaSync));
+            }
+        }
+        else if constexpr (Kind == kSyncSaw)
+        {
+            // The saw falls by 2 at its wrap.
+            if (s.slave >= 1.0) c = polySyncEdge<-1>(1.0, slaveOld, s.slaveInc, alphaSync);
+        }
+        if (s.slave >= 1.0) s.slave -= 1.0;
+
+        if (masterWrap)
+        {
+            c = polySum(c, polySyncReset<Kind>(slaveOld, s.slaveInc, alphaSync));
+            s.phase -= 1.0;
+            s.slave = (s.phase / std::max(s.inc, 1e-12)) * s.slaveInc;
+            s.slave -= std::floor(s.slave);
+        }
+
+        const Phase raw = naive + carry + c.before;
+        carry = c.after;
+        if constexpr (Kind == kSyncSquare)
+        {
+            return static_cast<T>(raw - static_cast<Phase>(pulseDc_));   // the free-running pulse's DC
+        }
+        else if constexpr (Kind == kSyncTriangle)
+        {
+            // The integrator takes the corrected square less its duty's DC
+            // (see syncStep()); what it keeps is rounded before the sum.
+            const double inc = static_cast<double>(s.slaveInc);
+            double kept = (1.0 - inc) * s.last;
+            DSPARK_OSC_ROUNDED(kept);
+            s.last = inc * (raw - syncSquareDc_) + kept;
+            return static_cast<T>(s.last) * triNorm_;
+        }
+        else
+        {
+            return static_cast<T>(raw);
+        }
+    }
+
+    /** @brief getNextSample() under hard sync and PolyBLEP for the waveform
+     *         @p Kind: one step on the object's state. */
+    template <int Kind>
+    [[nodiscard]] DSPARK_NOINLINE T polySyncSample() noexcept
+    {
+        SyncRun s = beginSyncRun<Kind>();
+        Phase carry = polyCarry_;
+        const T value = polySyncStep<Kind>(s, carry);
+        polyCarry_ = carry;
+        endSyncRun<Kind>(s);
+        return value;
+    }
+
+    /** @brief processBlock() under hard sync and PolyBLEP for the waveform
+     *         @p Kind: what getNextSample() returns for each sample, bit for
+     *         bit, the run's state in registers throughout. */
+    template <int Kind>
+    DSPARK_NOINLINE void renderPolySync(T* out, size_t n) noexcept
+    {
+        SyncRun s = beginSyncRun<Kind>();
+        Phase carry = polyCarry_;
+        for (size_t i = 0; i < n; ++i)
+            out[i] = polySyncStep<Kind>(s, carry);
+        polyCarry_ = carry;
+        endSyncRun<Kind>(s);
+    }
+
+    /** @brief processBlock() with frequencies under hard sync and PolyBLEP
+     *         for the waveform @p Kind (see renderMovingSync()).
+     *  @return The samples written: @p n, or those before a pitch of zero. */
+    template <int Kind>
+    [[nodiscard]] DSPARK_NOINLINE size_t renderMovingPolySync(T* out, size_t n, const T* frequencies) noexcept
+    {
+        SyncRun s = beginSyncRun<Kind>();
+        Phase carry = polyCarry_;
+        const Phase ratio = static_cast<Phase>(syncRatio_);
+        T frequency = frequency_;
+        size_t i = 0;
+        for (; i < n; ++i)
+        {
+            const T asked = frequencies[i];
+            // A NaN keeps the frequency before it, as setFrequency() does.
+            if (asked == asked)
+            {
+                const T clamped = std::clamp(asked, T(0), nyquist_);
+                const Phase inc = toGrid(std::min(static_cast<Phase>(clamped) * invSampleRate_, 0.5));
+                if (!(inc > 0.0)) [[unlikely]] break;
+                [[maybe_unused]] const Phase held = s.inc;
+                frequency = clamped;
+                s.inc = inc;
+                s.slaveInc = std::min(inc * ratio, 0.5);
+                if constexpr (Kind == kSyncTriangle || Kind == kSyncLine)
+                {
+                    // The Triangle's part of a change of pitch (see
+                    // renderMovingSync()).
+                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);
+                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);
+                    if (triangleSingle(held, antiAliasing_) && !triangleSingle(inc, antiAliasing_)) [[unlikely]]
+                    {
+                        if constexpr (Kind == kSyncTriangle) tri_.last = s.last;
+                        tri_.align(inc);
+                    }
+                }
+            }
+            out[i] = polySyncStep<Kind>(s, carry);
+        }
+        polyCarry_ = carry;
+        endSyncRun<Kind>(s);
+        // What setFrequency() leaves besides (see renderMovingSync()).
+        frequency_ = frequency;
+        phaseInc_ = s.inc;
+        slaveInc_ = s.slaveInc;
+        sawDelay_ = static_cast<T>(2.0 * s.inc * blepDelay_);
+        if constexpr (Kind == kSyncLine) syncSquareDc_ = syncSquareDc(s.inc, s.slaveInc);
+        return i;
     }
 
     /**
@@ -6862,6 +7279,7 @@ private:
         slavePhase_ = phase_ * r;
         slavePhase_ -= std::floor(slavePhase_);
         clearCorrections();
+        polyCarry_ = 0.0;
         seedSyncPast();
     }
 
@@ -7365,6 +7783,7 @@ private:
     std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
+    AntiAliasing syncAntiAliasing_ = AntiAliasing::MinBLEP;   ///< Hard sync's (see setSyncAntiAliasing()), in the byte after antiAliasing_.
     bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
@@ -7396,7 +7815,18 @@ private:
     std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
     std::uint64_t quietReach_ = kCycleUnits / 2;   ///< Half a stretch between discontinuities (see quietTableBlock()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
-    Phase    stepInc_    = 0.0;      ///< The increment of the last step while stepPending_ (see holdStep()).
+    /// Two values never needed at once, in one place (the object stays
+    /// within its size): the increment of the last step while stepPending_
+    /// (see holdStep()), which only stands without hard sync and is written
+    /// before it is read; and under hard sync and its PolyBLEP the correction
+    /// the next sample takes from the step before it (see polySyncStep()),
+    /// which the start of the sync (reseedSlave()), reset() and
+    /// setSyncAntiAliasing() set to zero.
+    union
+    {
+        Phase stepInc_ = 0.0;
+        Phase polyCarry_;
+    };
     Phase    triBlend_   = 0.0;      ///< triangleBlendAt() at triAnchorInc_: the PolyBLEP triangle's kernel.
 
     // A held step (see holdStep()) and a steady waveform as the sum of its

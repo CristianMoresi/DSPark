@@ -21,7 +21,13 @@ All notable user-facing changes to DSPark are documented here.
     note's sample zone; a grain starts where it can end inside the
     recording).
   - Oscillators: oscillator 2 moves the frequency of oscillator 1 through
-    zero (`osc.fm`) and multiplies it (`osc.ring`); each wavetable takes a
+    zero (`osc.fm`) and multiplies it (`osc.ring`). Below zero the phase and
+    the waveform of oscillator 1 run backwards with every edge band-limited,
+    each edge timed on the phase integrated to third order: with the
+    frequency swept through zero at 1760 Hz, what is not a harmonic lies
+    87.5 dB under the note for the saw, 89.9 dB for the pulse and 69.1 dB
+    for the triangle (about 37 dB for the saw with a phase that held its
+    increment over each sample). Each wavetable takes a
     warp of its phase (`wt1.warp`, `wt2.warp`: bend, squeeze, sync, soft
     sync, phase distortion, formant) and table 2 can push the phase of
     table 1. A pitch envelope (`pitchEnv.amount`, attack, decay).

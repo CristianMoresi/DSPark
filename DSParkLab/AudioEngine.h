@@ -22,6 +22,9 @@
 //   device before it opens the next one, so the block in flight drains first.
 //   The output's counts are written by the audio thread alone and read here
 //   (see OutputMonitor.h).
+// - setMasterDb(), getMasterDb(): interface thread only. The level travels to
+//   the audio thread in one atomic word (see MasterVolume.h).
+// - loadSettings(), saveSettings(): static, interface thread.
 // - Every readout -- isLoading(), isPlaying(), isLooping(), isBypassed(),
 //   hasFile(), getPosition(), getDurationSeconds(), getSampleRate(),
 //   getChannels(), getFilePath(), getSpec(), getPeakL(), getPeakR(),
@@ -71,6 +74,7 @@
 
 #include "../DSPark.h"
 #include "EffectSlot.h"
+#include "MasterVolume.h"
 #include "OutputMonitor.h"
 
 #define MINIAUDIO_IMPLEMENTATION
@@ -283,6 +287,8 @@ public:
         std::string device;                ///< Name of the device; empty for the default.
         bool        exclusive = false;     ///< Exclusive mode, else shared.
         int         blockFrames = kBlockSize;   ///< Frames the device asks for at a time.
+
+        bool operator==(const OutputSettings&) const = default;
     };
 
     /// The block sizes offered, in frames.
@@ -348,11 +354,28 @@ public:
     /// The output's counts back to zero (the audio thread adopts it at its next block).
     void resetOutputCounts() noexcept { monitor_.requestReset(); }
 
-    /// The settings saveOutputSettings() wrote to this file, or the defaults
-    /// when there is none.
-    [[nodiscard]] static OutputSettings loadOutputSettings(const std::filesystem::path& file)
+    // --- Master volume -------------------------------------------------------
+    //
+    // The level the program plays at, after everything the readouts show (see
+    // MasterVolume.h): it only attenuates, and 0 dB leaves the output
+    // untouched.
+
+    void setMasterDb(float db) noexcept { master_.setDb(db); }
+    [[nodiscard]] float getMasterDb() const noexcept { return master_.getDb(); }
+
+    // --- Settings kept between sessions -------------------------------------
+
+    struct SavedSettings
     {
-        OutputSettings s;
+        OutputSettings output;
+        float          masterDb = 0.0f;
+    };
+
+    /// The settings saveSettings() wrote to this file, or the defaults when
+    /// there is none.
+    [[nodiscard]] static SavedSettings loadSettings(const std::filesystem::path& file)
+    {
+        SavedSettings s;
         if (file.empty()) return s;
         std::ifstream in(file, std::ios::binary);
         std::string line;
@@ -362,24 +385,27 @@ public:
             const size_t eq = line.find('=');
             if (eq == std::string::npos) continue;
             const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
-            if (key == "device") s.device = value;
-            else if (key == "exclusive") s.exclusive = value == "1";
-            else if (key == "block") s.blockFrames = std::atoi(value.c_str());
+            if (key == "device") s.output.device = value;
+            else if (key == "exclusive") s.output.exclusive = value == "1";
+            else if (key == "block") s.output.blockFrames = std::atoi(value.c_str());
+            else if (key == "master") s.masterDb = static_cast<float>(std::atof(value.c_str()));
         }
-        if (std::find(kBlockChoices.begin(), kBlockChoices.end(), s.blockFrames) == kBlockChoices.end())
-            s.blockFrames = kBlockSize;
+        if (std::find(kBlockChoices.begin(), kBlockChoices.end(), s.output.blockFrames) == kBlockChoices.end())
+            s.output.blockFrames = kBlockSize;
+        if (!std::isfinite(s.masterDb)) s.masterDb = 0.0f;
+        s.masterDb = std::clamp(s.masterDb, MasterVolume::kMinDb, 0.0f);
         return s;
     }
 
-    /// Writes the settings for loadOutputSettings(), creating the folder.
-    static void saveOutputSettings(const std::filesystem::path& file, const OutputSettings& s)
+    /// Writes the settings for loadSettings(), creating the folder.
+    static void saveSettings(const std::filesystem::path& file, const SavedSettings& s)
     {
         if (file.empty()) return;
         std::error_code ec;
         std::filesystem::create_directories(file.parent_path(), ec);
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
-        out << "device=" << s.device << "\nexclusive=" << (s.exclusive ? 1 : 0)
-            << "\nblock=" << s.blockFrames << "\n";
+        out << "device=" << s.output.device << "\nexclusive=" << (s.output.exclusive ? 1 : 0)
+            << "\nblock=" << s.output.blockFrames << "\nmaster=" << s.masterDb << "\n";
     }
 
     // --- Bypass (A/B) -------------------------------------------------------
@@ -630,8 +656,9 @@ private:
     }
 
     /// Sets everything the audio thread renders with for a sample rate: the
-    /// work buffer, the analyzer, the meter and the effect chain. Interface
-    /// thread, and only while no device is running (see finalizeLoad()). The
+    /// work buffer, the analyzer, the meter, the effect chain and the master
+    /// volume's ramp. Interface thread, and only while no device is running
+    /// (see finalizeLoad()). The
     /// slots take their defaults, or keep the values they have when the rate
     /// changes under them (keepValues: the output moved to another device).
     void prepareChain(double sampleRate, bool keepValues = false)
@@ -651,6 +678,7 @@ private:
         meter_.prepare(spec_);
         meter_.setAttackMs(5.0f);
         meter_.setReleaseMs(100.0f);
+        master_.prepare(fileSampleRate_);
 
         if (effects_)
         {
@@ -687,6 +715,9 @@ private:
         auto* self = static_cast<AudioEngine*>(device->pUserData);
         self->monitor_.blockStarted(nowSeconds(), static_cast<int>(frameCount));
         renderOutput(device, output, input, frameCount);
+        // The master volume: last, after every readout has taken the block.
+        self->master_.process(static_cast<float*>(output), static_cast<int>(frameCount),
+                              static_cast<int>(device->playback.channels));
         self->monitor_.blockEnded(nowSeconds());
     }
 
@@ -1142,6 +1173,8 @@ private:
     std::string    outputNote_;
     /// Counts the output's dropouts: written by the audio thread alone.
     OutputMonitor  monitor_;
+    /// The level the program plays at (see MasterVolume.h).
+    MasterVolume   master_;
 
     // Async load (worker thread + staging)
     std::thread                loadThread_;

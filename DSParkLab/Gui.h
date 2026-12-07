@@ -1,6 +1,7 @@
 // DSParkLab - GUI
 // ImGui interface built for auditioning processors: a transport bar with the
-// A/B switch, an effect browser with search, and, for the selected effect, a
+// A/B switch, the output dialog and the master volume, an effect browser with
+// search, and, for the selected effect, a
 // large display (spectrum, its response or live gain curves, what it detects,
 // draggable nodes), an activity strip (gain-reduction history, scope, output
 // meters, test tone and THD), and the controls as knobs on tabs, so no long
@@ -44,8 +45,9 @@ public:
     /// The scale of the display (1 at 96 dpi): every size of the layout follows it.
     static void setScale(float s) noexcept { uiScale() = std::clamp(s, 0.5f, 4.0f); }
 
-    /// Where a change of the output (device, mode, block) is saved; empty keeps none.
-    void setOutputSettingsFile(std::filesystem::path file) { outputSettingsFile_ = std::move(file); }
+    /// Where the output (device, mode, block) and the master volume are saved
+    /// when they change; empty keeps none.
+    void setSettingsFile(std::filesystem::path file) { settingsFile_ = std::move(file); }
 
     // Dark theme with an amber accent (call once after StyleColorsDark()).
     static void applyTheme()
@@ -148,7 +150,9 @@ private:
     std::array<float, AudioEngine::kBlockSize> waveL_ {};
     std::array<float, AudioEngine::kBlockSize> waveR_ {};
     std::vector<std::string> outputDevices_;   // listed when the output panel opens
-    std::filesystem::path outputSettingsFile_;
+    AudioEngine::OutputSettings outputEdit_;   // the panel's choice until OK or Apply
+    bool outputListOpen_ = false;              // a list of the panel was open last frame
+    std::filesystem::path settingsFile_;
 
     // --- Mapping helpers -----------------------------------------------------------
 
@@ -217,7 +221,9 @@ private:
     void handleKeys(AudioEngine& engine, EffectSlot* sel)
     {
         const ImGuiIO& io = ImGui::GetIO();
-        if (io.WantTextInput || ImGui::IsAnyItemActive()) return;
+        // Nothing behind an open dialog or list answers the keys.
+        if (io.WantTextInput || ImGui::IsAnyItemActive()
+            || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) engine.togglePlay();
         if (ImGui::IsKeyPressed(ImGuiKey_B, false)) engine.setBypass(!engine.isBypassed());
         if (sel && ImGui::IsKeyPressed(ImGuiKey_E, false)) sel->enabled = !sel->enabled.get();
@@ -280,9 +286,12 @@ private:
         ImGui::PopStyleColor(2);
         ImGui::SetItemTooltip("Switch between the processed and the dry signal (B)");
 
-        // The output: its device, mode and block, and the dropouts counted.
+        // The output: its device, mode and block, the dropouts counted, and
+        // the level everything plays at.
         ImGui::SameLine(0, px(16.0f));
         drawOutputButton(engine);
+        ImGui::SameLine(0, px(10.0f));
+        drawMasterVolume(engine);
 
         // Seek bar: the transport jumps when the bar is released.
         ImGui::SameLine(0, px(16.0f));
@@ -338,49 +347,48 @@ private:
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.18f, 0.16f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66f, 0.24f, 0.20f, 1.0f));
         }
+        static constexpr const char* kPanel = "Output###OutputPanel";
         if (ImGui::Button(label))
         {
             outputDevices_ = engine.listOutputDevices();
-            ImGui::OpenPopup("OutputPanel");
+            outputEdit_ = engine.getOutput();
+            outputListOpen_ = false;
+            ImGui::OpenPopup(kPanel);
         }
         if (alarm) ImGui::PopStyleColor(2);
         if (!engine.getOutputStatus().empty())
             ImGui::SetItemTooltip("%s", engine.getOutputStatus().c_str());
 
-        if (ImGui::BeginPopup("OutputPanel"))
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal(kPanel, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
         {
             drawOutputPanel(engine);
             ImGui::EndPopup();
         }
     }
 
+    /// The output dialog. The choice of device, mode and block is held here
+    /// until OK or Apply opens it, so a look through the lists does not
+    /// reopen the device at every step; Cancel (or Escape) leaves the output
+    /// as it was.
     void drawOutputPanel(AudioEngine& engine)
     {
         const ImVec4 red(1.0f, 0.42f, 0.36f, 1.0f), green(0.45f, 0.85f, 0.50f, 1.0f), amber(1.0f, 0.78f, 0.30f, 1.0f);
         const float wrap = px(440.0f);
-        AudioEngine::OutputSettings s = engine.getOutput();
-        bool changed = false;
-
-        ImGui::TextDisabled("OUTPUT");
+        AudioEngine::OutputSettings& s = outputEdit_;
 
         ImGui::SetNextItemWidth(px(330.0f));
         if (ImGui::BeginCombo("Device", s.device.empty() ? "System default" : s.device.c_str()))
         {
             if (ImGui::Selectable("System default", s.device.empty()))
-            {
                 s.device.clear();
-                changed = true;
-            }
             for (const std::string& name : outputDevices_)
                 if (ImGui::Selectable(name.c_str(), name == s.device))
-                {
                     s.device = name;
-                    changed = true;
-                }
             ImGui::EndCombo();
         }
 
-        if (ImGui::Checkbox("Exclusive mode", &s.exclusive)) changed = true;
+        ImGui::Checkbox("Exclusive mode", &s.exclusive);
         ImGui::SetItemTooltip("The device plays this program alone, without the system's mixer: the shortest path\n"
                               "to the converter. The device then runs at the rate and format set for it in the\n"
                               "system's sound settings, and other programs fall silent on it meanwhile.");
@@ -396,24 +404,19 @@ private:
                 char text[48];
                 std::snprintf(text, sizeof(text), "%d frames (%.1f ms)", frames, 1000.0 * frames / rate);
                 if (ImGui::Selectable(text, frames == s.blockFrames))
-                {
                     s.blockFrames = frames;
-                    changed = true;
-                }
             }
             ImGui::EndCombo();
         }
         ImGui::SetItemTooltip("Frames the device asks for at a time; the buffer holds a few such blocks.\n"
                               "A larger block rides out interruptions better and answers later.");
 
-        if (changed)
-        {
-            engine.setOutput(s);
-            AudioEngine::saveOutputSettings(outputSettingsFile_, engine.getOutput());
-        }
+        const bool pending = !(s == engine.getOutput());
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+        if (pending)
+            ImGui::TextDisabled("Not in use yet: OK or Apply switches the output to this choice.");
 
         ImGui::Separator();
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
         if (!engine.getOutputStatus().empty())
             ImGui::TextUnformatted(engine.getOutputStatus().c_str());
         if (!engine.getOutputNote().empty())
@@ -440,6 +443,68 @@ private:
         ImGui::SetItemTooltip("The longest a block took to render, against the time it lasts.");
         if (ImGui::Button("Reset counts")) engine.resetOutputCounts();
         ImGui::PopTextWrapPos();
+
+        // OK opens the choice and closes; Apply opens it and stays, to read
+        // what the device took; Cancel and Escape close and change nothing.
+        // Escape that closes a list of the panel does not close the panel too.
+        ImGui::Separator();
+        const ImVec2 button(px(88.0f), 0.0f);
+        if (ImGui::Button("OK", button))
+        {
+            if (pending) applyOutput(engine);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!pending);
+        if (ImGui::Button("Apply", button)) applyOutput(engine);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool listOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+        const bool escape = !listOpen && !outputListOpen_ && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        if (ImGui::Button("Cancel", button) || escape)
+            ImGui::CloseCurrentPopup();
+        outputListOpen_ = listOpen;
+    }
+
+    /// Opens the panel's choice and keeps it for the next session.
+    void applyOutput(AudioEngine& engine)
+    {
+        engine.setOutput(outputEdit_);
+        outputEdit_ = engine.getOutput();
+        saveSettings(engine);
+    }
+
+    void saveSettings(const AudioEngine& engine) const
+    {
+        AudioEngine::saveSettings(settingsFile_, { engine.getOutput(), engine.getMasterDb() });
+    }
+
+    // --- Master volume -----------------------------------------------------------------
+
+    /// The level everything plays at, always in view. It comes after every
+    /// readout, so the meters, the spectrum and the THD keep the chain's own
+    /// level. Right-click returns it to 0 dB; Ctrl+click types a value.
+    void drawMasterVolume(AudioEngine& engine)
+    {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Master");
+        ImGui::SameLine();
+        float db = engine.getMasterDb();
+        const char* format = MasterVolume::isOff(db) ? "Off" : "%.1f dB";
+        ImGui::SetNextItemWidth(px(130.0f));
+        if (ImGui::SliderFloat("##master", &db, MasterVolume::kMinDb, 0.0f, format))
+            engine.setMasterDb(db);
+        bool save = ImGui::IsItemDeactivatedAfterEdit();
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && engine.getMasterDb() != 0.0f)
+        {
+            engine.setMasterDb(0.0f);
+            save = true;
+        }
+        if (save) saveSettings(engine);
+        ImGui::SetItemTooltip("The level the Lab plays at, after the meters and the analysis: it only turns\n"
+                              "the sound down, so the output never goes past what the chain delivers.\n"
+                              "Off at the bottom. Right-click: 0 dB. Ctrl+click: type a value.");
     }
 
     // --- Browser -----------------------------------------------------------------------

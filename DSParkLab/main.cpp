@@ -182,20 +182,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR cmdLine, int)
     }
     dsplab::AudioEngine engine;
     engine.setEffects(&effects);
-    // The output chosen last time (device, mode, block), kept per user.
-    std::filesystem::path outputSettings;
+    // The output chosen last time (device, mode, block) and the master volume,
+    // kept per user.
+    std::filesystem::path settingsFile;
     {
         wchar_t appData[MAX_PATH] = {};
         const DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
         if (n > 0 && n < MAX_PATH)
-            outputSettings = std::filesystem::path(appData) / L"DSParkLab" / L"output.ini";
+            settingsFile = std::filesystem::path(appData) / L"DSParkLab" / L"output.ini";
     }
-    engine.setOutput(dsplab::AudioEngine::loadOutputSettings(outputSettings));
+    const dsplab::AudioEngine::SavedSettings saved = dsplab::AudioEngine::loadSettings(settingsFile);
+    engine.setOutput(saved.output);
+    engine.setMasterDb(saved.masterDb);
     // The audio is up before any file is opened: the Synthesizer slot and the
     // test tone are heard with no file.
     engine.startWithoutFile();
     dsplab::Gui gui;
-    gui.setOutputSettingsFile(outputSettings);
+    gui.setSettingsFile(settingsFile);
 
     // Main loop
     ImVec4 clearColor(0.06f, 0.06f, 0.08f, 1.0f);

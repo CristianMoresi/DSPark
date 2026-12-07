@@ -873,7 +873,8 @@ jobs:
   # stay at the level they are set to: the synthesizer limits nothing, so a
   # preset out of place would reach the converter over full scale. The slot's
   # first sound and a change of preset while the audio runs are checked too,
-  # and so is the count of the output's dropouts, on a model of the output.
+  # and so are the count of the output's dropouts, on a model of the output,
+  # and the master volume every sound leaves through.
   # ---------------------------------------------------------------------------
   laboratory:
     name: Laboratory (build + synthesizer preset levels)
@@ -908,6 +909,12 @@ jobs:
         run: |
           cl -nologo -std:c++20 -O2 -W4 -WX -EHsc -I . DSParkLab/CheckOutputMonitor.cpp -Fe:check_output.exe
           ./check_output.exe
+      - name: Check the master volume
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          cl -nologo -std:c++20 -O2 -W4 -WX -EHsc -I . DSParkLab/CheckMasterVolume.cpp -Fe:check_master.exe
+          ./check_master.exe
 
   # ---------------------------------------------------------------------------
   # EBU R128 conformance against the official EBU loudness test set

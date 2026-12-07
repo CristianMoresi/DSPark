@@ -20,9 +20,9 @@
   },
   "counts": {
     "binary_exact": 184,
-    "first_party_ascii_text": 339,
+    "first_party_ascii_text": 341,
     "third_party_utf8_exact": 84,
-    "total": 607
+    "total": 609
   },
   "gitattributes_required_lines": [
     "* text=auto",
@@ -545,6 +545,10 @@
     },
     {
       "kind": "first_party_ascii_text",
+      "path": "DSParkLab/CheckMasterVolume.cpp"
+    },
+    {
+      "kind": "first_party_ascii_text",
       "path": "DSParkLab/CheckOutputMonitor.cpp"
     },
     {
@@ -562,6 +566,10 @@
     {
       "kind": "first_party_ascii_text",
       "path": "DSParkLab/Gui.h"
+    },
+    {
+      "kind": "first_party_ascii_text",
+      "path": "DSParkLab/MasterVolume.h"
     },
     {
       "kind": "first_party_ascii_text",

@@ -111,7 +111,16 @@ All notable user-facing changes to DSPark are documented here.
   the system's scheduler (it ran at a raised priority without it). In
   exclusive mode the system's mixer leaves the path: with no file open the
   chain runs at the device's own rate, and a file at another rate plays in
-  shared mode, with a note that says why.
+  shared mode, with a note that says why. The panel is a dialog: its choice
+  takes effect with OK or Apply, and Cancel or Escape leaves the output as it
+  was, so a look through the lists does not reopen the device.
+  - A master volume beside it, always in view: the last stage before the
+    device, after the meters and the analysis, from 0 dB down to -60 dB and
+    off, ramped over 30 ms and kept between sessions. It only attenuates, and
+    at 0 dB the output is the chain's bit for bit.
+    `DSParkLab/CheckMasterVolume.cpp` checks both, the ramps (no step larger
+    than the ramp's own, arrival on time, a change in mid ramp) and the
+    silence of off, at 44.1 to 96 kHz and blocks of 128 to 2048 frames.
   - The panel counts the moments the output fell behind real time (each a
     gap of silence, heard as a click), the time they lost and the slowest
     block; the button turns red with the count. A fault after the output (the

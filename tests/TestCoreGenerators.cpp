@@ -2184,9 +2184,14 @@ DSPARK_TEST(Oscillator_minblep_floor_at_both_common_rates)
 
 DSPARK_TEST(Oscillator_hard_sync_floor_saw_square_triangle)
 {
+    // The waveforms come from a named array: GCC 13 on arm64 dropped the
+    // stores of the braced list {Saw, Square, Triangle} here once another
+    // test of this file looped over the braced list {1, 2, 3} (the same
+    // bytes), so the helper was handed uninitialized waveforms.
     using WF = Oscillator<double>::Waveform;
+    const WF waves[] = { WF::Saw, WF::Square, WF::Triangle };
     double worst = -400.0;
-    for (auto wf : { WF::Saw, WF::Square, WF::Triangle })
+    for (const WF wf : waves)
         for (double hz : { 220.0, 880.0, 2500.0 })
             for (double ratio : { 1.5, 2.7, 4.3 })
                 worst = std::max(worst, oscillatorFloorDb(wf, hz, 48000.0, 0.5, ratio));
@@ -2383,8 +2388,11 @@ DSPARK_TEST(Oscillator_polyblep_hard_sync_stays_within_full_scale)
     // the synced saw, symmetric square and linear triangle stay inside
     // [-1, 1] at any pitch and ratio. Hard sync had the minBLEP alone, whose
     // edges ring to ~1.45 full scale.
+    // A named array, not a braced list (see
+    // Oscillator_hard_sync_floor_saw_square_triangle).
+    const int kinds[] = { 1, 2, 3 };
     double worst = 0.0;
-    for (int kind : { 1, 2, 3 })
+    for (const int kind : kinds)
         for (double hz : { 110.0, 880.0, 3520.0, 7040.0, 12000.0 })
             for (double ratio : { 1.01, 1.5, 2.7, 4.3, 7.9, 15.3 })
             {

@@ -352,6 +352,255 @@ inline void fmDecimate(const double* x, const double* taps, int length, int rate
     simd::fmDecimateKernel(x, taps, length, rate, outputs, out);
 }
 
+/**
+ * Oscillator 1 of the analog engine under `osc.fm`, whose frequency
+ * f (1 + depth wave) falls below zero once the depth passes 1: the phase
+ * then runs backwards, and the waveform with it (through-zero FM). The
+ * waveforms are Oscillator's, with its phase, levels and corrections: every
+ * discontinuity is corrected by MinBlepTable's minimum-phase step in the
+ * direction the phase crosses it, the saw's ramp is delayed by that step's
+ * own delay, the analog triangle is the leaky integral of the square at the
+ * speed of the phase, normalized at that speed, and the linear triangle is
+ * read dcDelay() samples late with band-limited corners. A pulse width that
+ * moves across the phase makes its step at the sample.
+ */
+template <typename T>
+class ThroughZeroOscillator
+{
+public:
+    enum class Wave { Sine, Saw, Pulse, Triangle, Line };
+
+    /** Starts @p wave at @p phase (cycles), the increment @p inc (cycles per
+     *  sample) and the pulse width @p width as the continuation of a stream
+     *  that had been running there: the tails of the edges it crossed over
+     *  the last kTaps samples are pending (Oscillator::primeMinBlep()). The
+     *  analog triangle's integrator is set so that the first sample is
+     *  @p first, the sample the stream it takes over gives next; with none
+     *  (NaN) it stands on its steady curve where the late square stood a
+     *  sample before. */
+    void start(Wave wave, double phase, double inc, double width,
+               double first = std::numeric_limits<double>::quiet_NaN()) noexcept
+    {
+        store_.fill(T(0));
+        head_ = 0;
+        wave_ = wave;
+        phase_ = phase - std::floor(phase);
+        width_ = width;
+        incs_.fill(inc);
+        tri_ = 0.0;
+        const double a = std::abs(inc);
+        if (!(a > 0.0) || wave == Wave::Sine) return;
+        const auto& table = MinBlepTable<T>::instance();
+        const double period = 1.0 / a;
+        const bool forward = inc > 0.0;
+        // An edge at @p edge, crossed forwards with the jump @p jump (the
+        // opposite backwards; a corner's change of slope is the same either
+        // way), once a period over the store's length.
+        const auto prime = [&](double edge, T jump, bool ramp) noexcept {
+            double age = (forward ? phase_ - edge : edge - phase_) * period;
+            if (age < 0.0) age += period;
+            for (; age < static_cast<double>(kTaps); age += period)
+            {
+                if (ramp) table.addDelayedRampAt(store_.data(), 0, jump, age);
+                else table.addStepAt(store_.data(), 0, forward ? jump : -jump, age, wave == Wave::Triangle);
+            }
+        };
+        switch (wave)
+        {
+            case Wave::Saw: prime(0.0, T(-2), false); break;
+            case Wave::Pulse: prime(0.0, T(2), false); prime(width, T(-2), false); break;
+            case Wave::Triangle: prime(0.0, T(2), false); prime(0.5, T(-2), false); break;
+            case Wave::Line: prime(0.0, T(8.0 * a), true); prime(0.5, T(-8.0 * a), true); break;
+            case Wave::Sine: break;
+        }
+        if (wave == Wave::Triangle && std::isfinite(first))
+        {
+            // run()'s first step, solved for the state before it.
+            const double drive = (phase_ < 0.5 ? 1.0 : -1.0) + static_cast<double>(store_[0]);
+            tri_ = (first / normAt(a) - inc * drive) / (1.0 - a);
+        }
+        else if (wave == Wave::Triangle)
+        {
+            // Backwards the integrator follows the forward curve at 1 - phase.
+            double late = phase_ - inc * (1.0 + static_cast<double>(table.dcDelay()));
+            late -= std::floor(late);
+            const double u = forward ? late : 1.0 - late;
+            const double p = 1.0 / normAt(a);
+            const double decay = std::log1p(-a) / a;
+            tri_ = u < 0.5 ? 1.0 - (1.0 + p) * std::exp(decay * u)
+                           : -1.0 + (1.0 + p) * std::exp(decay * (u - 0.5));
+        }
+    }
+
+    /** @p m samples into @p out at the increments @p inc (cycles per sample,
+     *  |inc| at most 0.45) and, for the pulse, the widths @p width. */
+    template <Wave W>
+    void run(T* out, int m, const double* inc, [[maybe_unused]] const double* width) noexcept
+    {
+        [[maybe_unused]] const auto& table = MinBlepTable<T>::instance();
+        const double delay = static_cast<double>(table.dcDelay());
+        [[maybe_unused]] const int whole = static_cast<int>(delay);
+        [[maybe_unused]] const double part = delay - static_cast<double>(whole);
+        double ph = phase_;
+        for (int j = 0; j < m; ++j)
+        {
+            const double i = inc[j];
+            if constexpr (W == Wave::Pulse)
+            {
+                // The width moved across the phase: its step at this sample.
+                const double w = width[j];
+                if ((ph < w) != (ph < width_)) table.addStepAt(store_.data(), head_, T(ph < w ? 2 : -2), 0.0);
+                width_ = w;
+            }
+            const T pending = take();
+            const int slot = head_;
+            double next = ph + i;
+            if constexpr (W == Wave::Sine)
+            {
+                out[j] = static_cast<T>(fastSin(ph * twoPi<double>)) + pending;
+                next -= std::floor(next);
+            }
+            else if constexpr (W == Wave::Saw)
+            {
+                out[j] = static_cast<T>(2.0 * ph - 1.0 - 2.0 * i * delay) + pending;
+                if (next >= 1.0)
+                {
+                    table.addStepAt(store_.data(), slot, T(-2), (next - 1.0) / i);
+                    next -= 1.0;
+                }
+                else if (next < 0.0)
+                {
+                    table.addStepAt(store_.data(), slot, T(2), next / i);
+                    next += 1.0;
+                }
+            }
+            else if constexpr (W == Wave::Pulse || W == Wave::Triangle)
+            {
+                const bool exact = W == Wave::Triangle;
+                const double w = W == Wave::Pulse ? width_ : 0.5;
+                const T drive = (ph < w ? T(1) : T(-1)) + pending;
+                if constexpr (W == Wave::Pulse)
+                {
+                    out[j] = drive - static_cast<T>(2.0 * w - 1.0);
+                }
+                else
+                {
+                    const double a = std::abs(i);
+                    tri_ = (1.0 - a) * tri_ + i * static_cast<double>(drive);
+                    out[j] = static_cast<T>(tri_ * normAt(a));
+                }
+                // Forwards the falling edge gives -2 and the wrap +2;
+                // backwards each gives the opposite.
+                if (i >= 0.0)
+                {
+                    if (ph < w && next >= w) table.addStepAt(store_.data(), slot, T(-2), (next - w) / i, exact);
+                    if (next >= 1.0)
+                    {
+                        table.addStepAt(store_.data(), slot, T(2), (next - 1.0) / i, exact);
+                        if (next >= 1.0 + w)
+                            table.addStepAt(store_.data(), slot, T(-2), (next - 1.0 - w) / i, exact);
+                        next -= 1.0;
+                    }
+                }
+                else
+                {
+                    if (ph >= w && next < w) table.addStepAt(store_.data(), slot, T(2), (next - w) / i, exact);
+                    if (next < 0.0)
+                    {
+                        table.addStepAt(store_.data(), slot, T(-2), next / i, exact);
+                        if (next < w - 1.0)
+                            table.addStepAt(store_.data(), slot, T(2), (next - (w - 1.0)) / i, exact);
+                        next += 1.0;
+                    }
+                }
+            }
+            else
+            {
+                // The line read dcDelay() samples late: its phase then, from
+                // the increments that led here.
+                double late = ph - part * incs_[static_cast<size_t>(whole)];
+                for (int k = 0; k < whole; ++k) late -= incs_[static_cast<size_t>(k)];
+                late -= std::floor(late);
+                out[j] = static_cast<T>(late < 0.5 ? 4.0 * late - 1.0 : 3.0 - 4.0 * late) + pending;
+                for (size_t k = incs_.size() - 1; k > 0; --k) incs_[k] = incs_[k - 1];
+                incs_[0] = i;
+                // The peak at a half takes 8 off the slope either way, the
+                // trough at the wrap adds 8 (in cycles: times |i| per sample).
+                if (i >= 0.0)
+                {
+                    if (ph < 0.5 && next >= 0.5)
+                        table.addDelayedRampAt(store_.data(), slot, T(-8.0 * i), (next - 0.5) / i);
+                    if (next >= 1.0)
+                    {
+                        table.addDelayedRampAt(store_.data(), slot, T(8.0 * i), (next - 1.0) / i);
+                        next -= 1.0;
+                    }
+                }
+                else
+                {
+                    if (ph >= 0.5 && next < 0.5)
+                        table.addDelayedRampAt(store_.data(), slot, T(8.0 * i), (next - 0.5) / i);
+                    if (next < 0.0)
+                    {
+                        table.addDelayedRampAt(store_.data(), slot, T(-8.0 * i), next / i);
+                        next += 1.0;
+                    }
+                }
+            }
+            ph = next;
+        }
+        phase_ = ph;
+    }
+
+    [[nodiscard]] double phase() const noexcept { return phase_; }
+    [[nodiscard]] Wave wave() const noexcept { return wave_; }
+
+private:
+    static constexpr int kTaps = MinBlepTable<T>::kTaps;
+    /// Two kernels and the margin the table writes past one (see
+    /// MinBlepTable::addStepAt()): a correction starts at most kTaps - 1 in.
+    static constexpr int kStore = 2 * kTaps + MinBlepTable<T>::kStoreMargin;
+
+    /** The correction pending for this sample, moving on to the next one's;
+     *  past the first kernel's length the rest moves back to the start. */
+    T take() noexcept
+    {
+        const T value = store_[static_cast<size_t>(head_)];
+        store_[static_cast<size_t>(head_)] = T(0);
+        if (++head_ == kTaps)
+        {
+            std::copy(store_.begin() + kTaps, store_.end(), store_.begin());
+            std::fill(store_.begin() + (kStore - kTaps), store_.end(), T(0));
+            head_ = 0;
+        }
+        return value;
+    }
+
+    /** The analog triangle's normalization at the increment @p a (0 to
+     *  0.45): 1 / p for the integrator's steady peak p = (1 - q) / (1 + q),
+     *  q = (1 - a)^(1 / (2 a)) (Oscillator's), by its polynomial of degree
+     *  10 on that range, within 1e-11 of its value: under FM the increment
+     *  moves every sample. */
+    [[nodiscard]] static double normAt(double a) noexcept
+    {
+        constexpr double c[] = { 4.082988165053507, -1.95884903394701, -0.3061555955081998,
+                                 -0.14644169945137045, -0.0900723006090205, -0.05655459335403217,
+                                 -0.07757283540820957, 0.08571951440296473, -0.3165543628777162,
+                                 0.37044872954639557, -0.27368136827317696 };
+        double v = c[10];
+        for (int k = 9; k >= 0; --k) v = v * a + c[k];
+        return v;
+    }
+
+    alignas(64) std::array<T, kStore> store_ {};
+    int head_ = 0;
+    Wave wave_ = Wave::Sine;
+    double phase_ = 0.0;
+    double width_ = 0.5;
+    double tri_ = 0.0;
+    std::array<double, 8> incs_ {};   ///< The last increments, the latest first (the line's late read).
+};
+
 } // namespace detail
 
 /**
@@ -2184,6 +2433,9 @@ private:
         std::array<double, 3> spread {};   ///< Per-oscillator static drift ratio.
         double driftCents = 0.0;
         AnalogRandom::Generator<double> drift { 1 };
+        /// Oscillator 1 under osc.fm, from the first block that renders it
+        /// to the end of the note (see renderAnalogCoupled()).
+        detail::ThroughZeroOscillator<T> throughZero;
     };
 
     /** fm.rate High: what a unison copy of an FM voice keeps from one
@@ -2334,6 +2586,9 @@ private:
         std::array<Memo, 3> oscRatioMemo;
         std::array<Memo, 2> wtRatioMemo;
         std::array<Memo, kNumOperators> opCentsMemo, opKeyMemo;
+        // Oscillator 1 runs on each unison copy's throughZero from the first
+        // block osc.fm moves it until the note ends (or hard sync takes it).
+        bool throughZero = false;
     };
 
     /** One voice's share of a render chunk, gathered before its filter runs. */
@@ -3109,6 +3364,7 @@ private:
         }
         v.modalHz = -1.0;
         v.addHz = -1.0;
+        v.throughZero = false;
         v.stringAmount = -1.0;
         v.combAmount = -1.0;
         v.modeC = {};
@@ -3715,7 +3971,7 @@ private:
                     auto& o = uv.osc[static_cast<size_t>(k)];
                     // Oscillator 2 also runs to modulate oscillator 1, and both for the ring.
                     const bool on = v.oscLevel[static_cast<size_t>(k)].live()
-                                 || (k == 1 && (v.oscFm.live() || v.ring.live()))
+                                 || (k == 1 && (v.oscFm.live() || v.ring.live() || v.throughZero))
                                  || (k == 0 && v.ring.live());
                     o.setWaveform(waveOf(static_cast<OscWave>(ip(oscParam(k, 0)))));
                     o.setTriangleShape(triangleShape);
@@ -4707,7 +4963,7 @@ private:
         switch (v.engine)
         {
             case Engine::Analog:
-                if (v.oscFm.live() || v.ring.live()) renderAnalogCoupled(v, L, R, m, pos0);
+                if (v.oscFm.live() || v.ring.live() || v.throughZero) renderAnalogCoupled(v, L, R, m, pos0);
                 else renderAnalog(v, L, R, m, pos0);
                 break;
             case Engine::Wavetable:
@@ -5374,16 +5630,38 @@ private:
 
     /** The analog engine while osc.fm or osc.ring is up. Oscillator 2 is
      *  rendered first: its wave moves oscillator 1's frequency sample by
-     *  sample (f (1 + depth wave), never below zero; a synced oscillator 1
-     *  keeps its pitch) and multiplies it for the ring. */
+     *  sample, f (1 + depth wave), through zero (oscillator 1 then runs
+     *  backwards, on each unison copy's throughZero from the first block of
+     *  osc.fm to the end of the note; a synced oscillator 1 keeps its pitch
+     *  on its Oscillator), and multiplies it for the ring. */
     void renderAnalogCoupled(Voice& v, double* L, double* R, int m, int pos0) noexcept
     {
-        const bool fm = v.oscFm.live() && ip(oscParam(0, 6)) == 0;
+        using Tz = detail::ThroughZeroOscillator<T>;
+        const bool synced = ip(oscParam(0, 6)) != 0;
+        if (synced && v.throughZero)
+        {
+            // Hard sync takes oscillator 1 back where its phase stands.
+            for (int u = 0; u < v.unison; ++u)
+            {
+                auto& uv = v.uni[static_cast<size_t>(u)];
+                uv.osc[0].setPhase(static_cast<T>(uv.throughZero.phase()));
+            }
+            v.throughZero = false;
+        }
+        const bool fm = (v.oscFm.live() || v.throughZero) && !synced;
+        const bool starting = fm && !v.throughZero;
         const bool ring = v.ring.live();
         const bool one = v.oscLevel[0].live() || ring;
-        const bool pulse = static_cast<OscWave>(ip(oscParam(0, 0))) == OscWave::Pulse;
+        const auto wave = static_cast<OscWave>(ip(oscParam(0, 0)));
+        const bool line = static_cast<TriangleShape>(ip(Param::TriangleShape)) == TriangleShape::Linear;
+        const auto kind = wave == OscWave::Sine    ? Tz::Wave::Sine
+                        : wave == OscWave::Saw     ? Tz::Wave::Saw
+                        : wave == OscWave::Pulse   ? Tz::Wave::Pulse
+                        : line                     ? Tz::Wave::Line
+                                                   : Tz::Wave::Triangle;
         const auto& pw = v.pulseWidth[0];
         const double top = 0.45 * internalRate_;
+        const double perHz = 1.0 / internalRate_;
         for (int u = 0; u < v.unison; ++u)
         {
             auto& uv = v.uni[static_cast<size_t>(u)];
@@ -5393,26 +5671,40 @@ private:
             {
                 if (fm)
                 {
-                    auto& o = uv.osc[0];
+                    auto& z = uv.throughZero;
                     const auto& fr = uv.freq[0];
-                    std::array<T, kSourceBlock> hz {};
+                    std::array<double, kSourceBlock> inc {}, width {};
                     for (int j = 0; j < m; ++j)
                     {
                         const double swing = 1.0 + v.oscFm.at(pos0 + j) * static_cast<double>(wave2[static_cast<size_t>(j)]);
-                        hz[static_cast<size_t>(j)] = static_cast<T>(std::clamp(fr.at(pos0 + j) * swing, 0.0, top));
+                        inc[static_cast<size_t>(j)] = std::clamp(fr.at(pos0 + j) * swing, -top, top) * perHz;
                     }
-                    if (pulse && pw.step != 0.0)
+                    if (wave == OscWave::Pulse)
+                        for (int j = 0; j < m; ++j) width[static_cast<size_t>(j)] = pw.at(pos0 + j);
+                    // From the Oscillator's phase at the first block (the
+                    // analog triangle from the sample it gives next: the
+                    // Oscillator is not heard again before hard sync resets
+                    // it), and afresh where the waveform changes (the
+                    // pending tails belong to the other waveform's edges).
+                    if (starting)
                     {
-                        for (int j = 0; j < m; ++j)
-                        {
-                            o.setFrequency(hz[static_cast<size_t>(j)]);
-                            o.setPulseWidth(static_cast<T>(pw.at(pos0 + j)));
-                            wave1[static_cast<size_t>(j)] = o.getNextSample();
-                        }
+                        auto& o = uv.osc[0];
+                        const double phase = static_cast<double>(o.getPhase());
+                        const double first = kind == Tz::Wave::Triangle ? static_cast<double>(o.getNextSample())
+                                                                       : std::numeric_limits<double>::quiet_NaN();
+                        z.start(kind, phase, inc[0], pw.at(pos0), first);
                     }
-                    else
+                    else if (z.wave() != kind)
                     {
-                        o.processBlock(wave1.data(), static_cast<size_t>(m), hz.data());
+                        z.start(kind, z.phase(), inc[0], pw.at(pos0));
+                    }
+                    switch (kind)
+                    {
+                        case Tz::Wave::Sine:     z.template run<Tz::Wave::Sine>(wave1.data(), m, inc.data(), width.data()); break;
+                        case Tz::Wave::Saw:      z.template run<Tz::Wave::Saw>(wave1.data(), m, inc.data(), width.data()); break;
+                        case Tz::Wave::Pulse:    z.template run<Tz::Wave::Pulse>(wave1.data(), m, inc.data(), width.data()); break;
+                        case Tz::Wave::Triangle: z.template run<Tz::Wave::Triangle>(wave1.data(), m, inc.data(), width.data()); break;
+                        case Tz::Wave::Line:     z.template run<Tz::Wave::Line>(wave1.data(), m, inc.data(), width.data()); break;
                     }
                 }
                 else
@@ -5434,6 +5726,7 @@ private:
                 R[j] += s * uv.gainR;
             }
         }
+        if (fm && one) v.throughZero = true;
     }
 
     // -- Wavetable warps and table 2 into table 1 ----------------------------------------

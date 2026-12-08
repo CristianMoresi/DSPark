@@ -506,11 +506,13 @@ struct AdaaExciter
         }
 
         // General case: break points inside (lo, hi), at most 1 + 2 + 6.
+        static constexpr std::array<double, 2> edges = { -kLimit, kLimit };
+        static constexpr std::array<double, 2> levels = { -1.0, 1.0 };
         double cuts[12];
         int n = 0;
         cuts[n++] = lo;
         cuts[n++] = mid;
-        for (const double edge : { -kLimit, kLimit })
+        for (const double edge : edges)
             if (edge > lo && edge < hi) cuts[n++] = edge;
         const double a = std::max(lo, -kLimit), b = std::min(hi, kLimit);
         if (a < b)
@@ -521,7 +523,7 @@ struct AdaaExciter
                 if (crit[k] > a && crit[k] < b) piece[pieces++] = crit[k];
             piece[pieces] = b;
             for (int k = 0; k < pieces; ++k)
-                for (const double level : { -1.0, 1.0 })
+                for (const double level : levels)
                 {
                     double s = piece[k], e = piece[k + 1];
                     double fs = p(s) - level, fe = p(e) - level;

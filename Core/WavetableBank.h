@@ -1200,13 +1200,14 @@ public:
         static constexpr std::array<double, 8> weight = {
             0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
             0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541 };
+        static constexpr std::array<double, 2> signs = { -1.0, 1.0 };
         double sum = 0.0;
         for (int k = -2; k <= 3; ++k)
         {
             double y[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
             y[k + 2] = 1.0;
             for (size_t q = 0; q < node.size(); ++q)
-                for (const double s : { -1.0, 1.0 })
+                for (const double s : signs)
                 {
                     const double x = 0.5 + 0.5 * s * node[q];
                     sum += 0.5 * weight[q] * interpolate(y, x)
@@ -1517,6 +1518,7 @@ private:
         for (const double p : peak) bankPeak = std::max(bankPeak, p);
         if (!(bankPeak > 0.0) || !std::isfinite(bankPeak)) return false;
 
+        static constexpr std::array<bool, 2> copies = { false, true };
         std::vector<float> data(total + kTailPad, 0.0f);
         for (int f = 0; f < numFrames; ++f)
         {
@@ -1525,7 +1527,7 @@ private:
                 ? (framePeak > 0.0 ? 1.0 / framePeak : 0.0)
                 : 1.0 / bankPeak;
             for (int L = 0; L < kMipLevels; ++L)
-                for (const bool copy : { false, true })
+                for (const bool copy : copies)
                 {
                     const auto l = static_cast<size_t>(L);
                     if (copy && copySizes[l] == 0) continue;

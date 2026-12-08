@@ -81,6 +81,7 @@
 #include "PitchDetector.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -678,7 +679,8 @@ private:
                 }
                 else
                 {
-                    for (const double oct : { -24.0, -12.0, 12.0, 24.0 })
+                    static constexpr std::array<double, 4> octaves = { -24.0, -12.0, 12.0, 24.0 };
+                    for (const double oct : octaves)
                     {
                         if (std::abs(st + oct - targetSt_) < 1.5)
                         {

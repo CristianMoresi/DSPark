@@ -794,9 +794,8 @@ private:
     {
         const auto u = static_cast<size_t>(i);
         const int apart = apart_[u], reach = reach_[u], beside = beside_[u];
-        static constexpr std::array<int, 2> sides = { -1, 1 };
         T loudest = T(-1000);
-        for (const int side : sides)
+        for (int side = -1; side <= 1; side += 2)
         {
             if (deep)
             {

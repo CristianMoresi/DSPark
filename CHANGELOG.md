@@ -621,6 +621,13 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `WavetableBank`, `ResonanceSuppressor`, `Saturation` (exciter) and
+  `PitchFollower`: the six loops over constant braced lists now run over
+  named arrays or an index. One compiler (GCC 13 on arm64, GNU mode) was
+  seen to drop the stores of such a list when another list of the same bytes
+  sat in the same translation unit, and to read the stack slot anyway; no
+  build of the library showed it, and the output is the same bit for bit on
+  every platform of the CI.
 - `Synthesizer`, modal engine, string material: the stiffness that spreads
   the upper modes also raised the first one, which rang 0.346 cent sharp.
   Mode n now sits at n sqrt((1 + B n^2) / (1 + B)) times the note

@@ -534,7 +534,7 @@ public:
 
     /** @brief Discontinuity correction: of the free-running waveforms (see
      *         setAntiAliasing()) and of hard sync (see setSyncAntiAliasing()). */
-    enum class AntiAliasing : std::uint8_t
+    enum class AntiAliasing
     {
         MinBLEP,  ///< Minimum-phase band-limited step table (default; audio duty).
         PolyBLEP  ///< 2-point polynomial step (no overshoot; LFO duty).
@@ -695,9 +695,9 @@ public:
      */
     void setSyncAntiAliasing(AntiAliasing mode) noexcept
     {
-        if (mode == syncAntiAliasing_) return;
-        syncAntiAliasing_ = mode;
-        refreshSyncPath();
+        const bool poly = mode == AntiAliasing::PolyBLEP;
+        if (poly == syncPoly()) return;
+        syncPath_ = static_cast<std::uint8_t>((poly ? kSyncPolyBit : 0) | (syncOn_ ? kSyncOnBit : 0));
         if (!syncOn_) return;
         // Each correction keeps its own pending part (the store, or the
         // sample after a PolyBLEP step): the other's is dropped, and a
@@ -709,7 +709,10 @@ public:
     }
 
     /** @brief Returns the correction hard sync takes (see setSyncAntiAliasing()). */
-    [[nodiscard]] AntiAliasing getSyncAntiAliasing() const noexcept { return syncAntiAliasing_; }
+    [[nodiscard]] AntiAliasing getSyncAntiAliasing() const noexcept
+    {
+        return syncPoly() ? AntiAliasing::PolyBLEP : AntiAliasing::MinBLEP;
+    }
 
     /**
      * @brief Selects the shape of the Triangle waveform.
@@ -842,7 +845,7 @@ public:
         const Phase ph = syncOn_ ? slavePhase_ : phase_;
         const bool wasHigh = ph < old;
         const bool isHigh = ph < w;
-        if (wasHigh != isHigh && (syncOn_ ? syncAntiAliasing_ : antiAliasing_) == AntiAliasing::MinBLEP)
+        if (wasHigh != isHigh && (syncOn_ ? !syncPoly() : antiAliasing_ == AntiAliasing::MinBLEP))
             scheduleMinBlep(isHigh ? T(2) : T(-2), T(0));
     }
 
@@ -4208,18 +4211,23 @@ private:
     static constexpr std::uint8_t kSampleTable = 0;
     static constexpr std::uint8_t kSamplePlain = 4;
     static constexpr std::uint8_t kSampleSpecial = 8;
-    /// Which way nextSyncSample() takes (syncPath_): no hard sync (the
-    /// linear triangle), hard sync with the table, or with the 2-point
-    /// kernels (see setSyncAntiAliasing()).
-    static constexpr std::uint8_t kSyncPathNone = 0;
-    static constexpr std::uint8_t kSyncPathTable = 1;
-    static constexpr std::uint8_t kSyncPathPoly = 2;
+    /// syncPath_ holds kSyncOnBit while hard sync runs (syncOn_) and
+    /// kSyncPolyBit while setSyncAntiAliasing() selects PolyBLEP: one byte,
+    /// in the padding after lateAt_, so that every other member keeps its
+    /// place. nextSyncSample() compares it with kSyncPathTable, hard sync
+    /// with the table, alone.
+    static constexpr std::uint8_t kSyncOnBit = 1;
+    static constexpr std::uint8_t kSyncPolyBit = 2;
+    static constexpr std::uint8_t kSyncPathTable = kSyncOnBit;
 
-    /** @brief syncPath_ for the settings as they are. */
+    /** @brief setSyncAntiAliasing() selects PolyBLEP (see syncPath_). */
+    [[nodiscard]] bool syncPoly() const noexcept { return (syncPath_ & kSyncPolyBit) != 0; }
+
+    /** @brief syncPath_ after a change of syncOn_ (see updateSync() and
+     *         endSpecial(), its only writers). */
     void refreshSyncPath() noexcept
     {
-        if (!syncOn_) syncPath_ = kSyncPathNone;
-        else syncPath_ = (syncAntiAliasing_ == AntiAliasing::MinBLEP) ? kSyncPathTable : kSyncPathPoly;
+        syncPath_ = static_cast<std::uint8_t>((syncPath_ & kSyncPolyBit) | (syncOn_ ? kSyncOnBit : 0));
     }
 
     /** @brief blockPath_, samplePath_, polyLimit_ and polySpan_ for the
@@ -4247,7 +4255,6 @@ private:
         polySpan_ = bounds.ownSpan;
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
-        refreshSyncPath();
         const auto w = static_cast<std::uint8_t>(waveform_);
         if (special_) samplePath_ = kSampleSpecial;
         else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
@@ -6350,7 +6357,7 @@ private:
     [[nodiscard]] int syncKind() const noexcept
     {
         const int kind = syncWave();
-        return (syncAntiAliasing_ == AntiAliasing::PolyBLEP) ? kind + kSyncPoly : kind;
+        return syncPoly() ? kind + kSyncPoly : kind;
     }
 
     /// What a run of hard-synced samples keeps in registers from one sample
@@ -6674,16 +6681,21 @@ private:
      *         function. */
     [[nodiscard]] DSPARK_NOINLINE T nextSyncSample() noexcept
     {
-        // Hard sync with the table by one test of a byte kept with the
-        // settings (syncPath_), as the sync flag alone was tested before
-        // setSyncAntiAliasing(): a second test here cost 4 to 8 % of a low
-        // note one sample at a time on x64, and five more cases in the switch
-        // made GCC jump through a table on every sample. The special way
-        // without sync (the linear triangle, see nextSpecialSample()) and the
-        // 2-point corrections go on from the value already read.
-        const std::uint8_t path = syncPath_;
-        if (path != kSyncPathTable) [[unlikely]]
-            return (path == kSyncPathNone) ? nextLineSample() : nextPolySyncSample();
+        // Hard sync with the table by one comparison of a byte kept with the
+        // settings (syncPath_) in memory, as the sync flag alone was tested
+        // before setSyncAntiAliasing(): a second test here cost 4 to 8 % of a
+        // low note one sample at a time on x64, the byte kept in a register
+        // for a second use 3 to 5 % of the synced linear triangle, and five
+        // more cases in the switch made GCC jump through a table on every
+        // sample. The special way without sync (the linear triangle, see
+        // nextSpecialSample()) is told from the 2-point corrections by the
+        // sync flag itself, here: behind one more call it cost the linear
+        // triangle 6 % of a low note.
+        if (syncPath_ != kSyncPathTable) [[unlikely]]
+        {
+            if (!syncOn_) return nextLineSample();
+            return nextPolySyncSample();
+        }
         switch (syncWave())
         {
             case kSyncSaw:      return syncSample<kSyncSaw>();
@@ -7491,6 +7503,7 @@ private:
             syncOn_ = false;
             special_ = false;
             refreshBlockPath();
+            refreshSyncPath();
             // The synced triangle steps its integrator one sample at a time.
             tri_.align(phaseInc_);
             // The history the linear triangle reads late held the slave's.
@@ -7538,6 +7551,7 @@ private:
         syncOn_ = phaseInc_ > 0.0;
         special_ = syncOn_;
         refreshBlockPath();
+        refreshSyncPath();
         // Clamp the slave below Nyquist like any oscillator frequency.
         slaveInc_ = std::min(phaseInc_ * static_cast<Phase>(syncRatio_), 0.5);
         syncSquareDc_ = syncOn_ ? syncSquareDc(phaseInc_, slaveInc_) : 0.0;
@@ -7798,14 +7812,13 @@ private:
     bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
     bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).
     std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).
+    std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit), in the last byte of that padding.
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
-    AntiAliasing syncAntiAliasing_ = AntiAliasing::MinBLEP;   ///< Hard sync's (see setSyncAntiAliasing()), in the byte after antiAliasing_.
     bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
-    std::uint8_t syncPath_ = kSyncPathNone;   ///< Which way nextSyncSample() goes (see refreshSyncPath()), in the padding before polySpan_.
     Phase    polySpan_   = 0.0;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop (in the padding before tri_).
     TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
 

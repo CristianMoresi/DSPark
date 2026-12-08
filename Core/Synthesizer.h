@@ -2443,11 +2443,19 @@ public:
         adoptPending();
         snapshotParameters(false);
 
+        // The parameters hold for the whole block (the events change none of
+        // them), so filter.ladderSelfOscillation is tested once here and
+        // every other setting renders through main's renderPiece().
+        const bool selfOscillating = ip(Param::FilterLadderSelfOscillation) != 0
+                                  && isLadder(static_cast<FilterType>(ip(Param::FilterType)));
         int e = 0;
         for (int start = 0; start < n; start += maxBlock_)
         {
             const int len = std::min(maxBlock_, n - start);
-            renderPiece(out, start, len, e, start + len >= n);
+            if (selfOscillating) [[unlikely]]
+                renderSelfOscillatingPiece(out, start, len, e, start + len >= n);
+            else
+                renderPiece<false>(out, start, len, e, start + len >= n);
         }
         eventCount_ = 0;
 
@@ -4387,6 +4395,14 @@ private:
     // Rendering
     // ===================================================================================
 
+    /** renderPiece() for a ladder under filter.ladderSelfOscillation. */
+    DSPARK_NOINLINE void renderSelfOscillatingPiece(AudioBufferView<T> out, int start, int len, int& e,
+                                                    bool lastPiece) noexcept
+    {
+        renderPiece<true>(out, start, len, e, lastPiece);
+    }
+
+    template <bool SelfOscillating>
     void renderPiece(AudioBufferView<T> out, int start, int len, int& e, bool lastPiece) noexcept
     {
         const int lenHi = len * factor_;
@@ -4409,12 +4425,12 @@ private:
             if (!lastPiece && offset >= start + len) break;
             const int local = std::clamp(offset - start, 0, len);
             const int atHi = (local >= len) ? lenHi : local * factor_ + shift_;
-            if (atHi > cursor) { renderFilters(hiL, hiR, cursor, atHi); cursor = atHi; }
+            if (atHi > cursor) { renderFilters<SelfOscillating>(hiL, hiR, cursor, atHi); cursor = atHi; }
             offsetHi_ = cursor;
             apply(ev);
             ++e;
         }
-        if (cursor < lenHi) renderFilters(hiL, hiR, cursor, lenHi);
+        if (cursor < lenHi) renderFilters<SelfOscillating>(hiL, hiR, cursor, lenHi);
         timeHi_ += lenHi;
         offsetHi_ = 0;
 
@@ -4461,18 +4477,16 @@ private:
     // renders its whole stretch and adds itself to the output as it goes.
 
     /** renderVoices(), or renderSelfOscillating() for a ladder under
-     *  filter.ladderSelfOscillation: tested here, ahead of renderVoices(),
-     *  the setting leaves the filters' loop and its kernels as those of
-     *  every other setting. */
+     *  filter.ladderSelfOscillation (chosen once a block by processBlock()):
+     *  apart from renderVoices(), the setting leaves the filters' loop and
+     *  its kernels as those of every other setting. */
+    template <bool SelfOscillating>
     void renderFilters(T* hiL, T* hiR, int from, int to) noexcept
     {
-        if (ip(Param::FilterLadderSelfOscillation) != 0
-            && isLadder(static_cast<FilterType>(ip(Param::FilterType)))) [[unlikely]]
-        {
+        if constexpr (SelfOscillating)
             renderSelfOscillating(static_cast<FilterType>(ip(Param::FilterType)), hiL, hiR, from, to);
-            return;
-        }
-        renderVoices(hiL, hiR, from, to);
+        else
+            renderVoices(hiL, hiR, from, to);
     }
 
     void renderVoices(T* hiL, T* hiR, int from, int to) noexcept

@@ -82,12 +82,37 @@ All notable user-facing changes to DSPark are documented here.
   unison copy, the feedback source's last 64 outputs at that rate, and one
   block of 2048 doubles. Standard, the default, gives the same samples as
   before, bit for bit.
+- `Oscillator`: `setSyncAntiAliasing()` selects the correction of hard sync
+  apart from that of the free-running waveforms. MinBLEP, the default, keeps
+  the table under either `setAntiAliasing()` (the same samples as before).
+  PolyBLEP corrects each jump of the slave (its own edges and the master's
+  resets) with the triangular kernel two samples wide and each change of
+  slope (the sine's and the linear triangle's at a reset, the linear
+  triangle's corners) with the parabolic one, with no delay: the synced saw,
+  symmetric square and linear triangle stay inside [-1, 1] (the table's ring
+  to 1.45), with the aliasing of a 2-point kernel (worst -17 dB at a 3520 Hz
+  master x 2.7, against -143 dB on the table). In blocks it takes less work
+  than the table from 440 Hz up (down to 0.14 of its time at 3520 Hz) and up
+  to 1.14 of it at 110 Hz; one sample at a time, up to 1.57 of it below
+  1760 Hz.
+- `Synthesizer`: `filter.ladderSelfOscillation` (Ladder Self Oscillation,
+  off by default). The ladder filters then take their loop gain to 1.1 times
+  the self-oscillation boundary at resonance 1 and always pass the feedback
+  estimate through the saturation (with a drive of at least 1), so they
+  oscillate by themselves from resonance 0.91 at a level the saturation sets,
+  whatever excites them: a voice of noise at 1e-4 and at 1e-2 of full scale,
+  the cutoff at 440 or 2000 Hz, rings at the same level to 0.001 dB (RMS at a
+  `master.volume` of 0 dB: 0.45 of full scale through the four-pole low-pass,
+  0.90 through the two-pole) and within
+  0.11 cent of the cutoff, where without the option the two differ by 32 to
+  40 dB (at resonance 1 the loop sits on the boundary and rings at the level
+  of what excites it). Off, the ladders give the same samples as before.
 - DSParkLab: a Synthesizer slot that plays by itself (a held chord, an
   arpeggio or a single note), with a tab for each section of the parameter
   table, a recording of its own for the sample source and the grains,
   tunings, the root note's own bend, pressure and timbre, and a preset for
   each part named above. `build.bat` compiles with `/bigobj`.
-  - 63 presets: the sounds a synthesizer is judged by (basses, leads, pads,
+  - 64 presets: the sounds a synthesizer is judged by (basses, leads, pads,
     keys, drums, effects), ten settings that push it to its limits (every
     voice with eight copies in unison, the top and the bottom of the keyboard,
     full FM depth, resonance and drive at the top, modulation at 100 Hz, voice
@@ -200,6 +225,12 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Synthesizer`: `master.volume` defaults to -12 dB (it was -6 dB), the gain
+  an initial patch has in other synthesizers: a full-scale saw at velocity 1
+  plays at -12 dB (-16.8 dBFS RMS; its edges, band-limited by a
+  minimum-phase kernel, peak at -9.4 dBFS), where at -6 dB a chord of two
+  such notes could already reach full scale. A state that sets the volume
+  keeps it; the DSParkLab presets carry their own.
 - `Synthesizer`, FM engines at `fm.rate` Standard: each operator runs four
   samples at a time on the vector kernels (the AVX2 set chosen at run time
   on x86-64) and the feedback's loop runs sample by sample beside them. The

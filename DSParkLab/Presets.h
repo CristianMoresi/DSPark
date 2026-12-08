@@ -187,7 +187,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Env 1 Attack", 10 }, { "Env 1 Release", 250 }, { "Pattern", 1 }, { "Root Note", 60 }, { "Chord", 1 }, { "Tempo", 100 },
           { "Note Length", 0.8f }, { "Velocity", 1 } });
     s.addPreset("FX: the ladder oscillates", "The same arpeggio with Ladder Self Oscillation on and a hundred times less noise: past resonance 0.91 the ladder oscillates by itself, at a level its saturation sets, so the whistle is as loud with Noise Level near 0 as near 1. Turn the option off to hear it fall back to the level of the noise.",
-        { { "Volume", -8.0f }, { "Osc 1 Level", 0 }, { "Noise Level", 0.01f }, { "Resonance", 1 }, { "Ladder Self Oscillation", 1 },
+        { { "Volume", -6.8f }, { "Osc 1 Level", 0 }, { "Noise Level", 0.01f }, { "Resonance", 1 }, { "Ladder Self Oscillation", 1 },
           { "Key Track", 1 }, { "Cutoff", 261.6f }, { "Env 1 Attack", 10 }, { "Env 1 Release", 250 }, { "Pattern", 1 },
           { "Root Note", 60 }, { "Chord", 1 }, { "Tempo", 100 }, { "Note Length", 0.8f }, { "Velocity", 1 } });
 

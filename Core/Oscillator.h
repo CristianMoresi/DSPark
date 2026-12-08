@@ -6687,23 +6687,29 @@ private:
         // low note one sample at a time on x64, the byte kept in a register
         // for a second use 3 to 5 % of the synced linear triangle, and five
         // more cases in the switch made GCC jump through a table on every
-        // sample. The special way without sync (the linear triangle, see
-        // nextSpecialSample()) is told from the 2-point corrections by the
-        // sync flag itself, here: behind one more call it cost the linear
-        // triangle 6 % of a low note.
-        if (syncPath_ != kSyncPathTable) [[unlikely]]
+        // sample. The table's way is the body of the test, so that MSVC
+        // places it straight after the comparison (as the rare ways behind
+        // it, it jumped to the table's way on every sample: 3 to 7 % of a
+        // synced note one sample at a time). The special way without sync
+        // (the linear triangle, see nextSpecialSample()) is told from the
+        // 2-point corrections by the sync flag itself, here: behind one more
+        // call it cost the linear triangle 6 % of a low note, and with this
+        // test as a single jump to nextLineSample(), which then told the two
+        // apart, the synced triangle lost 2 to 3 % one sample at a time on
+        // MSVC.
+        if (syncPath_ == kSyncPathTable) [[likely]]
         {
-            if (!syncOn_) return nextLineSample();
-            return nextPolySyncSample();
+            switch (syncWave())
+            {
+                case kSyncSaw:      return syncSample<kSyncSaw>();
+                case kSyncSquare:   return syncSample<kSyncSquare>();
+                case kSyncTriangle: return syncSample<kSyncTriangle>();
+                case kSyncLine:     return syncSample<kSyncLine>();
+                default:            return syncSample<kSyncSine>();
+            }
         }
-        switch (syncWave())
-        {
-            case kSyncSaw:      return syncSample<kSyncSaw>();
-            case kSyncSquare:   return syncSample<kSyncSquare>();
-            case kSyncTriangle: return syncSample<kSyncTriangle>();
-            case kSyncLine:     return syncSample<kSyncLine>();
-            default:            return syncSample<kSyncSine>();
-        }
+        if (!syncOn_) return nextLineSample();
+        return nextPolySyncSample();
     }
 
     /** @brief nextSyncSample() under setSyncAntiAliasing(PolyBLEP). */

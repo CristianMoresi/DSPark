@@ -4469,8 +4469,15 @@ private:
                 if (v.active) gather(v, lanes_[0], from, to, type, hiL, hiR);
             return;
         }
+        // The ladders under filter.ladderSelfOscillation take a loop of their
+        // own, out of line: the filters' loop and its kernels stay those of
+        // every other setting.
+        if (ip(Param::FilterLadderSelfOscillation) != 0 && isLadder(type)) [[unlikely]]
+        {
+            renderSelfOscillating(type, hiL, hiR, from, to);
+            return;
+        }
         const bool second = static_cast<Filter2Type>(ip(Param::Filter2Type)) != Filter2Type::Off;
-        const bool selfOsc = ip(Param::FilterLadderSelfOscillation) != 0;
         const int flight = flightOf(type);
         for (int c0 = from; c0 < to; c0 += kChunk)
         {
@@ -4482,11 +4489,40 @@ private:
                 gather(v, lanes_[static_cast<size_t>(pending)], c0, c1, type, hiL, hiR);
                 if (++pending == flight)
                 {
-                    mixLanes(type, hiL, hiR, pending, second, selfOsc);
+                    mixLanes(type, hiL, hiR, pending, second);
                     pending = 0;
                 }
             }
-            if (pending > 0) mixLanes(type, hiL, hiR, pending, second, selfOsc);
+            if (pending > 0) mixLanes(type, hiL, hiR, pending, second);
+        }
+    }
+
+    [[nodiscard]] static constexpr bool isLadder(FilterType type) noexcept
+    {
+        return type == FilterType::LadderLp24 || type == FilterType::LadderLp12
+            || type == FilterType::LadderBp12 || type == FilterType::LadderHp24;
+    }
+
+    /** renderVoices() for a ladder under filter.ladderSelfOscillation. */
+    DSPARK_NOINLINE void renderSelfOscillating(FilterType type, T* hiL, T* hiR, int from, int to) noexcept
+    {
+        const bool second = static_cast<Filter2Type>(ip(Param::Filter2Type)) != Filter2Type::Off;
+        const int flight = flightOf(type);
+        for (int c0 = from; c0 < to; c0 += kChunk)
+        {
+            const int c1 = std::min(to, c0 + kChunk);
+            int pending = 0;
+            for (auto& v : voices_)
+            {
+                if (!v.active) continue;
+                gather(v, lanes_[static_cast<size_t>(pending)], c0, c1, type, hiL, hiR);
+                if (++pending == flight)
+                {
+                    mixSelfOscillating(type, hiL, hiR, pending, second);
+                    pending = 0;
+                }
+            }
+            if (pending > 0) mixSelfOscillating(type, hiL, hiR, pending, second);
         }
     }
 
@@ -4651,23 +4687,30 @@ private:
         else mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
     }
 
-    template <detail::LadderTap Tap, FilterType Type>
-    void mixLadder(T* outL, T* outR, int lanes, bool second, bool selfOsc) noexcept
-    {
-        if (selfOsc) [[unlikely]] mixBoth<LadderKernel<Tap, true>, Type>(outL, outR, lanes, second);
-        else mixBoth<LadderKernel<Tap>, Type>(outL, outR, lanes, second);
-    }
-
-    void mixLanes(FilterType type, T* outL, T* outR, int lanes, bool second, bool selfOsc) noexcept
+    /** mixLanes() for a ladder under filter.ladderSelfOscillation. */
+    void mixSelfOscillating(FilterType type, T* outL, T* outR, int lanes, bool second) noexcept
     {
         using detail::LadderTap;
         using F = FilterType;
         switch (type)
         {
-            case FilterType::LadderLp24: mixLadder<LadderTap::LP24, F::LadderLp24>(outL, outR, lanes, second, selfOsc); break;
-            case FilterType::LadderLp12: mixLadder<LadderTap::LP12, F::LadderLp12>(outL, outR, lanes, second, selfOsc); break;
-            case FilterType::LadderBp12: mixLadder<LadderTap::BP12, F::LadderBp12>(outL, outR, lanes, second, selfOsc); break;
-            case FilterType::LadderHp24: mixLadder<LadderTap::HP24, F::LadderHp24>(outL, outR, lanes, second, selfOsc); break;
+            case FilterType::LadderLp12: mixBoth<LadderKernel<LadderTap::LP12, true>, F::LadderLp12>(outL, outR, lanes, second); break;
+            case FilterType::LadderBp12: mixBoth<LadderKernel<LadderTap::BP12, true>, F::LadderBp12>(outL, outR, lanes, second); break;
+            case FilterType::LadderHp24: mixBoth<LadderKernel<LadderTap::HP24, true>, F::LadderHp24>(outL, outR, lanes, second); break;
+            default:                     mixBoth<LadderKernel<LadderTap::LP24, true>, F::LadderLp24>(outL, outR, lanes, second); break;
+        }
+    }
+
+    void mixLanes(FilterType type, T* outL, T* outR, int lanes, bool second) noexcept
+    {
+        using detail::LadderTap;
+        using F = FilterType;
+        switch (type)
+        {
+            case FilterType::LadderLp24: mixBoth<LadderKernel<LadderTap::LP24>, F::LadderLp24>(outL, outR, lanes, second); break;
+            case FilterType::LadderLp12: mixBoth<LadderKernel<LadderTap::LP12>, F::LadderLp12>(outL, outR, lanes, second); break;
+            case FilterType::LadderBp12: mixBoth<LadderKernel<LadderTap::BP12>, F::LadderBp12>(outL, outR, lanes, second); break;
+            case FilterType::LadderHp24: mixBoth<LadderKernel<LadderTap::HP24>, F::LadderHp24>(outL, outR, lanes, second); break;
             case FilterType::SvfHp:      mixBoth<SvfKernel<FilterType::SvfHp>, F::SvfHp>(outL, outR, lanes, second); break;
             case FilterType::SvfBp:      mixBoth<SvfKernel<FilterType::SvfBp>, F::SvfBp>(outL, outR, lanes, second); break;
             case FilterType::SvfNotch:   mixBoth<SvfKernel<FilterType::SvfNotch>, F::SvfNotch>(outL, outR, lanes, second); break;

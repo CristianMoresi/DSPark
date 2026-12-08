@@ -6329,13 +6329,18 @@ private:
     int factor_ = 1;
     int engineFactor_ = 1;            ///< The FM engines', the string's and the comb's rate over internalRate_.
     double engineRate_ = 48000.0;     ///< internalRate_ * engineFactor_.
+    // No padding between these scalars: the 8 bytes it saves keep every
+    // member from voices_ on where it was before filter.ladderSelfOscillation
+    // was added (the parameter arrays grew by 4 bytes each), so the filter
+    // settings cost what they did wherever the object is placed (MSVC lost
+    // 1 to 2 % of the filtered voice at half the offsets without it).
     int periodHi_ = kControlPeriod;
-    double invPeriod_ = 1.0 / kControlPeriod;
     int shift_ = 0;
+    double invPeriod_ = 1.0 / kControlPeriod;
     int stealFade_ = 144;
+    bool prepared_ = false;
     double noiseScale_ = 1.0;
     double smoothAlpha_ = 0.03;
-    bool prepared_ = false;
 
     std::vector<Voice> voices_;
     std::vector<T> weights_;

@@ -697,6 +697,7 @@ public:
     {
         if (mode == syncAntiAliasing_) return;
         syncAntiAliasing_ = mode;
+        refreshSyncPath();
         if (!syncOn_) return;
         // Each correction keeps its own pending part (the store, or the
         // sample after a PolyBLEP step): the other's is dropped, and a
@@ -4207,6 +4208,19 @@ private:
     static constexpr std::uint8_t kSampleTable = 0;
     static constexpr std::uint8_t kSamplePlain = 4;
     static constexpr std::uint8_t kSampleSpecial = 8;
+    /// Which way nextSyncSample() takes (syncPath_): no hard sync (the
+    /// linear triangle), hard sync with the table, or with the 2-point
+    /// kernels (see setSyncAntiAliasing()).
+    static constexpr std::uint8_t kSyncPathNone = 0;
+    static constexpr std::uint8_t kSyncPathTable = 1;
+    static constexpr std::uint8_t kSyncPathPoly = 2;
+
+    /** @brief syncPath_ for the settings as they are. */
+    void refreshSyncPath() noexcept
+    {
+        if (!syncOn_) syncPath_ = kSyncPathNone;
+        else syncPath_ = (syncAntiAliasing_ == AntiAliasing::MinBLEP) ? kSyncPathTable : kSyncPathPoly;
+    }
 
     /** @brief blockPath_, samplePath_, polyLimit_ and polySpan_ for the
      *         settings as they are (and the kernel set in use): after every
@@ -4233,6 +4247,7 @@ private:
         polySpan_ = bounds.ownSpan;
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
+        refreshSyncPath();
         const auto w = static_cast<std::uint8_t>(waveform_);
         if (special_) samplePath_ = kSampleSpecial;
         else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
@@ -6659,14 +6674,16 @@ private:
      *         function. */
     [[nodiscard]] DSPARK_NOINLINE T nextSyncSample() noexcept
     {
-        // The special way without sync: the linear triangle (see
-        // nextSpecialSample()).
-        if (!syncOn_) [[unlikely]] return nextLineSample();
-        // The 2-point corrections by a test of their own: the table's switch
-        // keeps its five cases, which compilers test in a chain, where ten
-        // made GCC jump through a table on every sample (4 to 10 % of a low
-        // note one sample at a time on x64).
-        if (syncAntiAliasing_ == AntiAliasing::PolyBLEP) [[unlikely]] return nextPolySyncSample();
+        // Hard sync with the table by one test of a byte kept with the
+        // settings (syncPath_), as the sync flag alone was tested before
+        // setSyncAntiAliasing(): a second test here cost 4 to 8 % of a low
+        // note one sample at a time on x64, and five more cases in the switch
+        // made GCC jump through a table on every sample. The special way
+        // without sync (the linear triangle, see nextSpecialSample()) and the
+        // 2-point corrections go on from the value already read.
+        const std::uint8_t path = syncPath_;
+        if (path != kSyncPathTable) [[unlikely]]
+            return (path == kSyncPathNone) ? nextLineSample() : nextPolySyncSample();
         switch (syncWave())
         {
             case kSyncSaw:      return syncSample<kSyncSaw>();
@@ -7788,6 +7805,7 @@ private:
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
+    std::uint8_t syncPath_ = kSyncPathNone;   ///< Which way nextSyncSample() goes (see refreshSyncPath()), in the padding before polySpan_.
     Phase    polySpan_   = 0.0;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop (in the padding before tri_).
     TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
 

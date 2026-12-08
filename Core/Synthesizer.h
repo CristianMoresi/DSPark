@@ -4409,12 +4409,12 @@ private:
             if (!lastPiece && offset >= start + len) break;
             const int local = std::clamp(offset - start, 0, len);
             const int atHi = (local >= len) ? lenHi : local * factor_ + shift_;
-            if (atHi > cursor) { renderVoices(hiL, hiR, cursor, atHi); cursor = atHi; }
+            if (atHi > cursor) { renderFilters(hiL, hiR, cursor, atHi); cursor = atHi; }
             offsetHi_ = cursor;
             apply(ev);
             ++e;
         }
-        if (cursor < lenHi) renderVoices(hiL, hiR, cursor, lenHi);
+        if (cursor < lenHi) renderFilters(hiL, hiR, cursor, lenHi);
         timeHi_ += lenHi;
         offsetHi_ = 0;
 
@@ -4460,6 +4460,21 @@ private:
     // Without a filter there is no recursion to interleave: each voice
     // renders its whole stretch and adds itself to the output as it goes.
 
+    /** renderVoices(), or renderSelfOscillating() for a ladder under
+     *  filter.ladderSelfOscillation: tested here, ahead of renderVoices(),
+     *  the setting leaves the filters' loop and its kernels as those of
+     *  every other setting. */
+    void renderFilters(T* hiL, T* hiR, int from, int to) noexcept
+    {
+        if (ip(Param::FilterLadderSelfOscillation) != 0
+            && isLadder(static_cast<FilterType>(ip(Param::FilterType)))) [[unlikely]]
+        {
+            renderSelfOscillating(static_cast<FilterType>(ip(Param::FilterType)), hiL, hiR, from, to);
+            return;
+        }
+        renderVoices(hiL, hiR, from, to);
+    }
+
     void renderVoices(T* hiL, T* hiR, int from, int to) noexcept
     {
         const auto type = static_cast<FilterType>(ip(Param::FilterType));
@@ -4467,14 +4482,6 @@ private:
         {
             for (auto& v : voices_)
                 if (v.active) gather(v, lanes_[0], from, to, type, hiL, hiR);
-            return;
-        }
-        // The ladders under filter.ladderSelfOscillation take a loop of their
-        // own, out of line: the filters' loop and its kernels stay those of
-        // every other setting.
-        if (ip(Param::FilterLadderSelfOscillation) != 0 && isLadder(type)) [[unlikely]]
-        {
-            renderSelfOscillating(type, hiL, hiR, from, to);
             return;
         }
         const bool second = static_cast<Filter2Type>(ip(Param::Filter2Type)) != Filter2Type::Off;

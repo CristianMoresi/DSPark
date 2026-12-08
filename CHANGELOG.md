@@ -112,7 +112,7 @@ All notable user-facing changes to DSPark are documented here.
   table, a recording of its own for the sample source and the grains,
   tunings, the root note's own bend, pressure and timbre, and a preset for
   each part named above. `build.bat` compiles with `/bigobj`.
-  - 64 presets: the sounds a synthesizer is judged by (basses, leads, pads,
+  - 65 presets: the sounds a synthesizer is judged by (basses, leads, pads,
     keys, drums, effects), ten settings that push it to its limits (every
     voice with eight copies in unison, the top and the bottom of the keyboard,
     full FM depth, resonance and drive at the top, modulation at 100 Hz, voice

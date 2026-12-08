@@ -273,6 +273,9 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("Ring", "Oscillator 1 times oscillator 2, an octave and a fifth apart: only their sum and difference tones are heard.",
         { { "Volume", -11.8f }, { "Osc 1 Wave", 0 }, { "Osc 1 Level", 0 }, { "Osc 2 Wave", 0 }, { "Osc 2 Octave", 1 }, { "Osc 2 Semitone", 7 },
           { "Ring Level", 1 }, { "Filter Type", 0 } });
+    s.addPreset("Triangle: curve or line", "A triangle over a triangle sub an octave down, low, through the saturated ladder. Triangle Shape Analog (the default) draws two exponential arcs a cycle, up to 12.5 percent off a straight line; Linear draws straight segments. Their harmonics agree within 0.1 dB, so what differs is the shape: listen to what the saturation makes of each.",
+        { { "Volume", -0.8f }, { "Osc 1 Wave", 1 }, { "Sub Level", 0.6f }, { "Sub Wave", 1 }, { "Cutoff", 2000 }, { "Resonance", 0.2f },
+          { "Filter Saturation", 0.6f }, { "Pattern", 2 }, { "Root Note", 36 }, { "Tempo", 70 }, { "Note Length", 0.95f } });
     s.addPreset("Warp: bend", "The wavetable's phase bent to one side, the amount moved by LFO 3. Try the other WT 1 Warp modes on the same note.",
         { { "Volume", -16.2f }, { "Engine", 2 }, { "WT 1 Warp", 1 }, { "WT 1 Warp Amount", 0.5f }, { "LFO 3 Rate", 0.3f }, { "Mod 1 Source", 15 },
           { "Mod 1 Destination", 32 }, { "Mod 1 Amount", 0.5f }, { "Filter Type", 0 } });

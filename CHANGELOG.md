@@ -75,10 +75,14 @@ All notable user-facing changes to DSPark are documented here.
   level 0.5 (Standard: 9.9 dB), 41.9 dB with them at full level (6.8 dB) and
   23.9 dB with the feedback at full as well (7.4 dB), and one operator fed
   back onto itself at full keeps it 113.5 dB under (26.3 dB); the stack's
-  figures are the same at 1x, 2x and 4x to 0.4 dB. Cost: 3 to 11 times what a voice costs at Standard
-  (eight notes of the six-operator brass at 48 kHz take 0.5 to 1.1 s of
-  processing per second of sound on x64 with GCC and MSVC, Neoverse N2 and
-  Apple M1). Memory: per voice three sixteen-times decimators and, for each
+  figures are the same at 1x, 2x and 4x to 0.4 dB. The operators' sine is
+  an odd polynomial in turns within 1.15e-9 of the sine, so a stack of four
+  operators at an index of 4 pi stays within 6e-7 of its definition (2e-6
+  with a sine within 3.7e-9). Cost: 4.7 to 12.5 times what a voice costs at
+  Standard (x64 with GCC and Clang, Neoverse N2 and Apple M1); eight notes
+  of the six-operator brass at 48 kHz take 0.35 to 0.84 s of processing per
+  second of sound on x64 and x86 with GCC, Clang and MSVC, on arm64 with GCC
+  (Neoverse N2) and MSVC, and on Apple M1. Memory: per voice three sixteen-times decimators and, for each
   unison copy, the feedback source's last 64 outputs at that rate, and one
   block of 2048 doubles. Standard, the default, gives the same samples as
   before, bit for bit.

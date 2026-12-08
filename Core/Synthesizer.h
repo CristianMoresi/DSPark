@@ -141,8 +141,8 @@
  * unit (the samples of one standard-rate sample never feed one another
  * back), and brings them down to it in two stages: a fourfold moving
  * average by two, its fall across the audio band made good, then
- * sixteen-times decimators of the same kind. It costs 3 to 11 times what a
- * voice costs at Standard. A stack of operators deep enough to pass half
+ * sixteen-times decimators of the same kind. It costs 4.7 to 12.5 times what
+ * a voice costs at Standard. A stack of operators deep enough to pass half
  * the standard rate folds that much less back: six operators in a stack of
  * four modulators at index 2 pi each (level 0.5) keep what lies between the
  * harmonics 120 dB under the note (10 dB at Standard), every operator at
@@ -231,7 +231,7 @@ struct FmStretch
     double phase[6] {};               ///< Each operator's phase at the first sample, in turns.
     double step[6] {};                ///< Its phase step per sample, in turns.
     double amp[6] {};                 ///< Its amplitude: level times envelope.
-    double index = 0.0;               ///< Radians of phase per unit of a modulator's output.
+    double index = 0.0;               ///< Turns of phase per unit of a modulator's output.
     double depth = 0.0;               ///< The feedback row's scale (see simd::fmFeedbackRow()).
     const double* before = nullptr;   ///< The feedback source's outputs over the stretch before last.
     const double* last = nullptr;     ///< And over the last stretch.
@@ -1976,6 +1976,7 @@ public:
     static constexpr double kEngineRate = 176400.0;
     /// fm.rate High: the FM engines' rate over their standard rate.
     static constexpr int kHighFactor = 32;
+    static_assert(kHighFactor % 8 == 0, "a stretch of fm.rate High is a multiple of eight samples (FmKernels.inl)");
     /// fm.rate High comes down in two stages: by kHighPre through a
     /// kHighOrder-fold moving average (its zeros lie on every multiple of the
     /// rate it brings down to) with its fall across the audio band made good
@@ -5427,7 +5428,8 @@ private:
             gain = 1.0 / static_cast<double>(std::max(voiced, 1));
             from = a.feedbackFrom - 1;
         }
-        s.index = kIndex;
+        // In turns: two.
+        s.index = kIndex / twoPi<double>;
         s.count = K;
         const int ops = s.ops;
         for (int k = 0; k < ops; ++k)

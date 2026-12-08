@@ -30,36 +30,143 @@ inline constexpr double kFmLaneIndex[4] = { 0.0, 1.0, 2.0, 3.0 };
 /// feedback.
 inline constexpr int kFmFeedbackRow = 6;
 
-/**
- * sin(x) lane by lane: fastSin()'s reduction and polynomial (DspMath.h)
- * without its branches. x / (2 pi) is rounded to the nearest integer by
- * adding and taking away 1.5 * 2^52 (an FM argument stays far below 2^51),
- * and the fold into [-pi/2, pi/2] is min(|r|, pi - |r|) with r's sign.
- */
+/// x rounded to the nearest whole number, ties to even, for |x| below 2^51:
+/// adding and taking away 1.5 * 2^52 leaves no fraction behind.
 template <int W>
-DSPARK_FM_INLINE typename Vec<double, W>::V fmSine(typename Vec<double, W>::V x) noexcept
+DSPARK_FM_INLINE typename Vec<double, W>::V fmNearest(typename Vec<double, W>::V x) noexcept
 {
     using L = Vec<double, W>;
-    using V = typename L::V;
-    constexpr auto c = ::dspark::detail::fastSinPolynomial<double>;
-    const V shift = L::set1(6755399441055744.0);
-    const V k = L::sub(L::madd(x, L::set1(::dspark::invTwoPi<double>), shift), shift);
-    V r = L::nmadd(k, L::set1(6.28125), x);
-    r = L::nmadd(k, L::set1(0.0019353071795864769253), r);
-    const V a = L::abs(r);
-    const V y = L::flipSignBy(L::minNum(a, L::sub(L::set1(::dspark::pi<double>), a)), r);
-    const V y2 = L::mul(y, y);
-    V p = L::madd(y2, L::set1(c[4]), L::set1(c[3]));
-    p = L::madd(y2, p, L::set1(c[2]));
-    p = L::madd(y2, p, L::set1(c[1]));
-    p = L::madd(y2, p, L::set1(c[0]));
-    return L::mul(y, p);
+    const typename L::V shift = L::set1(6755399441055744.0);
+    return L::sub(L::add(x, shift), shift);
+}
+
+// -- fm.rate High -------------------------------------------------------------------------
+
+/**
+ * The coefficients of sin(2 pi u) ~ u (c0 + c1 u^2 + ... + c6 u^12) on
+ * u in [-1/2, 1/2]: a minimax fit of the absolute error, 1.15e-9 at most
+ * (fastSin() leaves 3.73e-9). Through a stack of four operators at an index
+ * of 4 pi the stretch stays within 6e-7 of its definition with std::sin.
+ */
+inline constexpr double kFmHighSine[7] = { 6.283185272722449,  -41.34169706895764, 81.6050246226222,
+                                           -76.70155117682769, 42.01616582525241,  -14.868611005228466,
+                                           3.199693669912895 };
+
+/// The vectors fmOperatorRow() keeps in flight side by side, per instruction
+/// set (its loop waits on the latency of one vector's chain, not on the
+/// arithmetic units): four on arm64, two on 32-bit x86, one on x64 (SSE2 and
+/// AVX2), each chosen there by measurement among one, two and four. On arm64
+/// the sine's polynomial goes by Estrin's scheme, elsewhere by Horner's.
+#if defined(DSPARK_SIMD_NEON)
+inline constexpr int kFmRowVectors = 4;
+inline constexpr bool kFmRowEstrin = true;
+#elif defined(_M_IX86) || defined(__i386__)
+inline constexpr int kFmRowVectors = 2;
+inline constexpr bool kFmRowEstrin = false;
+#else
+inline constexpr int kFmRowVectors = 1;
+inline constexpr bool kFmRowEstrin = false;
+#endif
+
+/// kFmHighSine's coefficients times an operator's amplitude, one vector each.
+template <int W>
+struct FmScaledSine
+{
+    typename Vec<double, W>::V c0, c1, c2, c3, c4, c5, c6;
+};
+
+template <int W>
+DSPARK_FM_INLINE FmScaledSine<W> fmScaledSine(double amp) noexcept
+{
+    using L = Vec<double, W>;
+    return { L::set1(amp * kFmHighSine[0]), L::set1(amp * kFmHighSine[1]), L::set1(amp * kFmHighSine[2]),
+             L::set1(amp * kFmHighSine[3]), L::set1(amp * kFmHighSine[4]), L::set1(amp * kFmHighSine[5]),
+             L::set1(amp * kFmHighSine[6]) };
+}
+
+/// fmNearest(), or on arm64 the vector's own rounding to nearest, ties to
+/// even (the same result).
+template <int W>
+DSPARK_FM_INLINE typename Vec<double, W>::V fmRowNearest(typename Vec<double, W>::V x) noexcept
+{
+#if defined(DSPARK_SIMD_NEON)
+    if constexpr (W == 2)
+        return vrndnq_f64(x);
+    else
+        return fmNearest<W>(x);
+#else
+    return fmNearest<W>(x);
+#endif
 }
 
 /**
- * One operator over a stretch: the sum of its `Mods` modulator rows (any
- * number when negative: `modCount`) times `index`, then
- * amp * sin(2 pi (phase + i step) + pm) for each sample i.
+ * amp sin(2 pi x) lane by lane, x in turns: u, x less its nearest whole
+ * number, times the polynomial of kFmHighSine in u^2 with amp in its
+ * coefficients (`c`).
+ */
+template <int W>
+DSPARK_FM_INLINE typename Vec<double, W>::V fmScaledTurn(typename Vec<double, W>::V x, const FmScaledSine<W>& c) noexcept
+{
+    using L = Vec<double, W>;
+    using V = typename L::V;
+    const V u = L::sub(x, fmRowNearest<W>(x));
+    const V z = L::mul(u, u);
+    V p;
+    if constexpr (kFmRowEstrin)
+    {
+        const V z2 = L::mul(z, z);
+        const V z4 = L::mul(z2, z2);
+        const V p01 = L::madd(c.c1, z, c.c0);
+        const V p23 = L::madd(c.c3, z, c.c2);
+        const V p45 = L::madd(c.c5, z, c.c4);
+        const V q0 = L::madd(p23, z2, p01);
+        p = L::madd(L::madd(c.c6, z2, p45), z4, q0);
+    }
+    else
+    {
+        p = L::madd(c.c6, z, c.c5);
+        p = L::madd(p, z, c.c4);
+        p = L::madd(p, z, c.c3);
+        p = L::madd(p, z, c.c2);
+        p = L::madd(p, z, c.c1);
+        p = L::madd(p, z, c.c0);
+    }
+    return L::mul(u, p);
+}
+
+/// One vector of fmOperatorRow() at sample i: its phase in turns (`at`)
+/// plus `scale` times the sum of its modulators there.
+template <int W, int Mods>
+DSPARK_FM_INLINE typename Vec<double, W>::V fmRowVector(const double* const* mods, int modCount, int i,
+                                                        typename Vec<double, W>::V at,
+                                                        typename Vec<double, W>::V scale,
+                                                        const FmScaledSine<W>& c) noexcept
+{
+    using L = Vec<double, W>;
+    using V = typename L::V;
+    (void) mods;
+    (void) modCount;
+    (void) scale;
+    V x = at;
+    if constexpr (Mods == 1)
+        x = L::madd(L::load(mods[0] + i), scale, x);
+    else if constexpr (Mods == 2)
+        x = L::madd(L::add(L::load(mods[0] + i), L::load(mods[1] + i)), scale, x);
+    else if constexpr (Mods < 0)
+    {
+        V sum = L::load(mods[0] + i);
+        for (int t = 1; t < modCount; ++t) sum = L::add(sum, L::load(mods[t] + i));
+        x = L::madd(sum, scale, x);
+    }
+    return fmScaledTurn<W>(x, c);
+}
+
+/**
+ * One operator over a stretch: amp sin(2 pi (phase + i step + index pm))
+ * for each sample i, pm the sum of its `Mods` modulator rows (any number
+ * when negative: `modCount`), phase, step and index in turns.
+ * kFmRowVectors vectors at a time (`count` is a multiple of eight), each
+ * vector's phase advanced by kFmRowVectors W steps.
  */
 template <int W, int Mods>
 inline void fmOperatorRow(const double* const* mods, int modCount, double phase, double step, double amp,
@@ -67,30 +174,40 @@ inline void fmOperatorRow(const double* const* mods, int modCount, double phase,
 {
     using L = Vec<double, W>;
     using V = typename L::V;
-    (void) mods;
-    (void) modCount;
-    const V ph0 = L::set1(phase), st = L::set1(step), level = L::set1(amp), scale = L::set1(index);
-    const V turn = L::set1(::dspark::twoPi<double>), advance = L::set1(static_cast<double>(W));
-    V at = L::load(kFmLaneIndex);
-    for (int i = 0; i < count; i += W)
+    constexpr int U = kFmRowVectors;
+    static_assert(U == 1 || U == 2 || U == 4, "fmOperatorRow() keeps one, two or four vectors in flight");
+    const FmScaledSine<W> c = fmScaledSine<W>(amp);
+    const V ph0 = L::set1(phase), st = L::set1(step), scale = L::set1(index);
+    const V lanes = L::load(kFmLaneIndex);
+    V at0 = L::madd(lanes, st, ph0);
+    V at1 = L::madd(L::add(lanes, L::set1(static_cast<double>(W))), st, ph0);
+    V at2 = L::madd(L::add(lanes, L::set1(static_cast<double>(2 * W))), st, ph0);
+    V at3 = L::madd(L::add(lanes, L::set1(static_cast<double>(3 * W))), st, ph0);
+    const V advance = L::set1(static_cast<double>(U * W) * step);
+    for (int i = 0; i < count; i += U * W)
     {
-        V pm;
-        if constexpr (Mods == 0)
-            pm = L::set1(0.0);
-        else if constexpr (Mods == 1)
-            pm = L::mul(L::load(mods[0] + i), scale);
-        else if constexpr (Mods == 2)
-            pm = L::mul(L::add(L::load(mods[0] + i), L::load(mods[1] + i)), scale);
-        else
+        const V y0 = fmRowVector<W, Mods>(mods, modCount, i, at0, scale, c);
+        if constexpr (U >= 2)
         {
-            V sum = L::load(mods[0] + i);
-            for (int t = 1; t < modCount; ++t) sum = L::add(sum, L::load(mods[t] + i));
-            pm = L::mul(sum, scale);
+            const V y1 = fmRowVector<W, Mods>(mods, modCount, i + W, at1, scale, c);
+            if constexpr (U >= 4)
+            {
+                const V y2 = fmRowVector<W, Mods>(mods, modCount, i + 2 * W, at2, scale, c);
+                const V y3 = fmRowVector<W, Mods>(mods, modCount, i + 3 * W, at3, scale, c);
+                L::store(out + i + 2 * W, y2);
+                L::store(out + i + 3 * W, y3);
+                at2 = L::add(at2, advance);
+                at3 = L::add(at3, advance);
+            }
+            L::store(out + i + W, y1);
+            at1 = L::add(at1, advance);
         }
-        const V x = L::madd(L::madd(at, st, ph0), turn, pm);
-        L::store(out + i, L::mul(level, fmSine<W>(x)));
-        at = L::add(at, advance);
+        L::store(out + i, y0);
+        at0 = L::add(at0, advance);
     }
+    (void) at1;
+    (void) at2;
+    (void) at3;
     if constexpr (W == 4) DSPARK_SIMD_AVX2_LEAVE();
 }
 
@@ -151,7 +268,7 @@ inline void fmFeedbackRow(const double* before, const double* last, double depth
 
 /**
  * @brief The operators of one FM voice over a stretch of `s.count` samples
- *        (a multiple of four), W lanes at a time.
+ *        (a multiple of eight), W lanes at a time.
  *
  * Row kFmFeedbackRow, at rows + kFmFeedbackRow * count, receives the
  * feedback first (fmFeedbackRow() of s.before, s.last and s.depth, in the
@@ -272,16 +389,6 @@ DSPARK_FM_INLINE typename Vec<double, W>::V fmTurnPoly(typename Vec<double, W>::
     const V q0 = L::madd(p23, z2, p01);
     const V q1 = L::madd(p67, z2, p45);
     return L::madd(q1, z4, q0);
-}
-
-/// x rounded to the nearest whole number, ties to even, for |x| below 2^51:
-/// adding and taking away 1.5 * 2^52 leaves no fraction behind.
-template <int W>
-DSPARK_FM_INLINE typename Vec<double, W>::V fmNearest(typename Vec<double, W>::V x) noexcept
-{
-    using L = Vec<double, W>;
-    const typename L::V shift = L::set1(6755399441055744.0);
-    return L::sub(L::add(x, shift), shift);
 }
 
 /// Lane 0 of a vector of the chain's width.

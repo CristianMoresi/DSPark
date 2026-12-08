@@ -909,7 +909,7 @@ Other engines and sources:
   130 dB under the note at 1x. Only sidebands past half that rate fold back.
   `fm.rate` High (FM Rate) runs both FM engines at 32 times that rate,
   6.14 MHz at 48 kHz, at every factor, 32 samples at a time on the vector
-  unit, for 3 to 11 times what a voice costs at Standard; the feedback keeps
+  unit, for 4.7 to 12.5 times what a voice costs at Standard; the feedback keeps
   its time, so a patch keeps its timbre. Against renders of the same engine
   at up to 98.3 MHz, six operators in a stack of four modulators (ratios 1,
   3, 2, 5, 7 and 11 on C5, operators 1 and 3 heard) keep what lies between

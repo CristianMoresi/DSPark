@@ -3321,7 +3321,7 @@ std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*
     detail::FmStretch s;
     s.ops = 6;
     s.count = kCount;
-    s.index = 4.0 * pi<double>;
+    s.index = 2.0;   // turns: 4 pi radians
     s.depth = kFmKernelDepth;
     s.before = fed.data();
     s.last = fed.data() + kCount;
@@ -3340,9 +3340,9 @@ std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*
     return rows;
 }
 
-/** The same stretch with the library's sine: operator k's sample i as the
- *  standard rate's loop computes it, from the last operator to the first,
- *  and the feedback as its definition reads, sample by sample. */
+/** The same stretch by its definition with std::sin: operator k's sample i
+ *  from the last operator to the first, and the feedback as its definition
+ *  reads, sample by sample. */
 std::vector<double> fmKernelReference()
 {
     constexpr int kCount = kFmKernelCount;
@@ -3364,7 +3364,7 @@ std::vector<double> fmKernelReference()
             for (int b = k + 1; b <= 6; ++b)
                 if (((modulators[k] >> b) & 1) != 0) pm += rows[static_cast<size_t>(b * kCount + i)];
             const double phase = 0.137 * k + 0.05 + i * (2.1e-4 * (k + 1));
-            const double out = (1.0 - 0.07 * k) * fastSin(twoPi<double> * phase + 4.0 * pi<double> * pm);
+            const double out = (1.0 - 0.07 * k) * std::sin(twoPi<double> * phase + 4.0 * pi<double> * pm);
             rows[static_cast<size_t>(k * kCount + i)] = out;
             if (k == 0 || k == 2) heard += out;
         }
@@ -3402,23 +3402,27 @@ std::vector<double> fmDecimateRun(void (*kernel)(const double*, const double*, i
 // fm.rate High's kernel takes its lanes along the time: on each kernel set
 // the build carries, its vector form gives its scalar form's samples to the
 // rounding of the arithmetic (the stack multiplies a sine's rounding by the
-// index at each operator), and both give what the standard rate's loop gives
-// sample by sample.
+// index at each operator), and both give the stretch's definition with
+// std::sin to 1e-6 through a stack of four operators at an index of 4 pi
+// (each operator's sine within 1.2e-9 leaves some 6e-7 there; a sine within
+// 3.7e-9 leaves 2e-6).
 DSPARK_TEST(Synth_fm_kernel_matches_its_scalar_form)
 {
     const auto reference = fmKernelReference();
     const auto wide = fmKernelRun(&simd::fmStretchKernel);
     const auto scalar = fmKernelRun(&simd::fmStretchLanes<1>);
     const double apart = largestDifference(wide, scalar);
-    const double fromLoop = largestDifference(scalar, reference);
+    const double fromDefinition = largestDifference(scalar, reference);
+    const double wideFromDefinition = largestDifference(wide, reference);
     const std::vector<double> none(16, 0.0);
     const double down = largestDifference(fmDecimateRun(&simd::fmDecimateKernel), none);
     const double downOne = largestDifference(fmDecimateRun(&simd::fmDecimateLanes<1>), none);
     std::cout << "  " << simd::kVecWidth<double> << " lanes against one: " << apart
-              << ", one lane against the loop: " << fromLoop << "; the filter down against its sum: " << down
-              << " and " << downOne << " on one lane\n";
+              << "; against the definition, one lane " << fromDefinition << " and " << wideFromDefinition
+              << "; the filter down against its sum: " << down << " and " << downOne << " on one lane\n";
     EXPECT_LT(apart, 1e-9);
-    EXPECT_LT(fromLoop, 1e-6);
+    EXPECT_LT(fromDefinition, 1e-6);
+    EXPECT_LT(wideFromDefinition, 1e-6);
     EXPECT_LT(down, 1e-12);
     EXPECT_LT(downOne, 1e-12);
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
@@ -3427,12 +3431,15 @@ DSPARK_TEST(Synth_fm_kernel_matches_its_scalar_form)
         const auto wide2 = fmKernelRun(&simd::avx2::fmStretchKernel);
         const auto scalar2 = fmKernelRun(&simd::avx2::fmStretchLanes<1>);
         const double apart2 = largestDifference(wide2, scalar2);
-        const double fromLoop2 = largestDifference(scalar2, reference);
+        const double fromDefinition2 = largestDifference(scalar2, reference);
+        const double wideFromDefinition2 = largestDifference(wide2, reference);
         const double down2 = largestDifference(fmDecimateRun(&simd::avx2::fmDecimateKernel), none);
-        std::cout << "  AVX2 set, four lanes against one: " << apart2 << ", one lane against the loop: " << fromLoop2
-                  << "; the filter down against its sum: " << down2 << "\n";
+        std::cout << "  AVX2 set, four lanes against one: " << apart2 << "; against the definition, one lane "
+                  << fromDefinition2 << " and " << wideFromDefinition2 << "; the filter down against its sum: "
+                  << down2 << "\n";
         EXPECT_LT(apart2, 1e-9);
-        EXPECT_LT(fromLoop2, 1e-6);
+        EXPECT_LT(fromDefinition2, 1e-6);
+        EXPECT_LT(wideFromDefinition2, 1e-6);
         EXPECT_LT(down2, 1e-12);
     }
 #endif

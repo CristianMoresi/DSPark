@@ -562,6 +562,7 @@ public:
         if (!(sampleRate > 0.0) || !std::isfinite(sampleRate)) return;
         if (harmonic_) leaveHarmonic(phaseInc_);
         invSampleRate_ = 1.0 / sampleRate;
+        gridRate_ = invSampleRate_ * kGridUnits;
         nyquist_ = static_cast<T>(sampleRate * 0.5);
         // Touch the shared minBLEP table here so its one-time FFT build runs
         // on the control thread, never inside the audio callback.
@@ -575,7 +576,7 @@ public:
         triAnchorInc_ = -1.0;
         triNormInc_ = -1.0;
         setFrequency(frequency_);
-        clearStep();
+        restartStep();
         if (!syncOn_) primeMinBlep();
         // Under hard sync the slave's late history takes the delay and the
         // increment as they now are.
@@ -598,21 +599,33 @@ public:
      * Under PolyBLEP the sample just past an edge takes its residual from
      * the step that crossed the edge, the quotient the sample before it
      * took, whatever increment it has itself: a change of the frequency
-     * between the two leaves the edge in one place.
+     * between the two leaves the edge in one place. The samples keep that
+     * step themselves (see stepUnits_): a change of the frequency works out
+     * the increment and nothing else, unless the waveform or a mode needs
+     * more (see pitchWork_).
      *
      * Always inlined into the caller, like getNextSample(): a pitch moved
      * every sample runs both in the caller's loop.
      *
-     * @param freq Frequency in Hz. Will be clamped between 0 and Nyquist.
+     * @param freq Frequency in Hz. Will be clamped between 0 and Nyquist; NaN
+     *             is ignored.
      */
     DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE void setFrequency(T freq) noexcept
     {
-        // Reject NaN before clamp: std::clamp(NaN, ...) returns NaN (all
-        // comparisons false), which would poison phaseInc_ and the phase
-        // accumulator forever. Matches Phasor/WavetableOscillator guards.
+        // Reject NaN before the clamp, which would return it (every
+        // comparison false) and poison the increment and the phase for good.
+#if defined(_MSC_VER) && !defined(__clang__)
         if (freq != freq) return;
-        // Clamp frequency to valid bounds [0, Nyquist] to prevent aliasing breakdown
         frequency_ = std::clamp(freq, T(0), nyquist_);
+#else
+        // One test for NaN and below zero, both rare.
+        if (!(freq >= T(0))) [[unlikely]]
+        {
+            if (freq != freq) return;
+            freq = T(0);
+        }
+        frequency_ = std::min(freq, nyquist_);
+#endif
         updatePhaseInc();
     }
 
@@ -626,7 +639,7 @@ public:
         if (harmonic_) leaveHarmonic(phaseInc_);
         const bool wasLate = lateOnSync();
         waveform_ = w;
-        stepPending_ = false;
+        restartStep();
         refreshBlockPath();
         // The triangle's normalization is only kept current while it plays,
         // and its integrator goes on from its last value.
@@ -664,7 +677,7 @@ public:
         antiAliasing_ = mode;
         // Kept under PolyBLEP alone (see updateTriNormAt()).
         if (mode == AntiAliasing::PolyBLEP) refreshTriDecay();
-        stepPending_ = false;
+        restartStep();
         refreshBlockPath();
         crossTriangleSingle(phaseInc_, heldMode);
         if (!syncOn_) primeMinBlep();
@@ -753,7 +766,7 @@ public:
         // The curve's decay is not kept while the segments play (see
         // updateTriNormAt()).
         if (!line && antiAliasing_ == AntiAliasing::PolyBLEP) refreshTriEll();
-        stepPending_ = false;
+        restartStep();
         refreshBlockPath();
         if (waveform_ != Waveform::Triangle) return;
         // The analog curve picks up on its steady cycle at the phase (its
@@ -803,6 +816,7 @@ public:
         // it off (a synthesizer sets it every control period) does not.
         if (harmonic_ && held > T(1.001)) leaveHarmonic(phaseInc_);
         syncRatio_ = held;
+        refreshPitchWork();
         updatePhaseInc();
     }
 
@@ -836,13 +850,18 @@ public:
         pulseWidth_ = w;
         pulseDc_ = T(2) * w - T(1);
         if (waveform_ != Waveform::Square) return;
+        // The step kept for an edge (see stepUnits_) stays only for a sample
+        // within reach of the edges as they were: anywhere else the edge
+        // placed by the width takes the increment's step, as at a pitch that
+        // holds.
+        if (!syncOn_ && !stepNear()) stepUnits_ = incUnits_;
         refreshEdgeUnits();
 
         // The falling edge moved across the current phase: the naive value
         // flips at this very sample. Queue that flip as a minBLEP edge whose
         // event time is the sample about to be emitted (age 0), so it is
         // band-limited instead of an instantaneous step.
-        const Phase ph = syncOn_ ? slavePhase_ : phase_;
+        const Phase ph = syncOn_ ? slavePhase_ : phaseOf(phaseUnits_);
         const bool wasHigh = ph < old;
         const bool isHigh = ph < w;
         if (wasHigh != isHigh && (syncOn_ ? !syncPoly() : antiAliasing_ == AntiAliasing::MinBLEP))
@@ -872,9 +891,10 @@ public:
         // Wrap (not clamp): a phase of exactly 1.0 must land on 0.0 so the
         // first sample is not a one-off discontinuity. The phase is kept on
         // the phase grid (see toGrid()).
-        phase_ = toGrid(static_cast<Phase>(phase) - std::floor(static_cast<Phase>(phase)));
-        if (phase_ >= 1.0) phase_ -= 1.0;
-        clearStep();
+        std::uint64_t u = gridUnits(static_cast<Phase>(phase) - std::floor(static_cast<Phase>(phase)));
+        if (u >= kCycleUnits) u -= kCycleUnits;
+        phaseUnits_ = u;
+        restartStep();
 
         if (syncOn_)
         {
@@ -900,11 +920,11 @@ public:
     void reset() noexcept
     {
         if (harmonic_) leaveHarmonic(phaseInc_);
-        phase_ = 0.0;
+        phaseUnits_ = 0;
         slavePhase_ = 0.0;
-        clearStep();
+        restartStep();
         clearCorrections();
-        polyCarry_ = 0.0;
+        if (syncOn_) polyCarry_ = 0.0;
         if (syncOn_) seedSyncPast();
         else primeMinBlep();
         seedTriangle();
@@ -938,58 +958,125 @@ public:
     }
 
 private:
-    /** @brief getNextSample() for the PolyBLEP waveform (or the sine) @p W. */
+    /**
+     * @brief getNextSample() for the PolyBLEP saw or pulse, or the sine (W);
+     *        the triangle's is plainTriangle().
+     *
+     * The phase is advanced and stored first, by an integer sum, and the
+     * waveform is worked out from the value it had: the next sample's read
+     * of the phase waits for that sum alone. A sample takes the residual of
+     * an edge its own step crosses from its own increment, and that of an
+     * edge the step into it crossed from that step's (stepUnits_), which
+     * every step that crosses an edge and every sample past one set to the
+     * increment of the step out of them: one place of the edge for both
+     * samples, however the pitch moves, with no work when it does.
+     */
     template <Waveform W>
     [[nodiscard]] DSPARK_OSC_INLINE T plainSample() noexcept
     {
-        // The phase is advanced and stored first, and the waveform is worked
-        // out from the value it had: the next sample's read of the phase then
-        // never waits behind this sample's waveform. (Fast wrap: positive
-        // frequencies only, enforced in setFrequency().)
-        const Phase ph = phase_;
-        const Phase inc = phaseInc_;
-        Phase next = ph + inc;
-        if (next >= 1.0) [[unlikely]] next -= 1.0;
-        phase_ = next;
-        // The triangle's formula takes its integrator, its decay and its
-        // kernel besides (see triangleValue()): the other waveforms' stays
-        // clear of them, in what it is handed too.
-        if constexpr (W == Waveform::Triangle)
-            return triangleValueHeld(ph, inc);
+        static_assert(W != Waveform::Triangle, "the triangle's sample is plainTriangle()");
+        const std::uint64_t u = phaseUnits_;
+        const std::uint64_t d = incUnits_;
+        if constexpr (W == Waveform::Sine)
+        {
+            phaseUnits_ = (u + d) & (kCycleUnits - 1);
+            return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
+        }
+        else if constexpr (W == Waveform::Saw)
+        {
+            // The residual before the wrap with the wrap itself; the one
+            // after it from the step kept.
+            const std::uint64_t s = stepUnits_;
+            std::uint64_t next = u + d;
+            Phase residual = 0.0;
+            if (next >= kCycleUnits) [[unlikely]]
+            {
+                next -= kCycleUnits;
+                stepUnits_ = d;
+                if (d >= kLeastWhole) residual = blepBeforeOwn(phaseOf(u), next, phaseInc_);
+            }
+            phaseUnits_ = next;
+            if (u < s) [[unlikely]]
+            {
+                residual = (s >= kLeastWhole) ? blepAfter(phaseOf(u) / phaseOf(s)) : 0.0;
+                stepUnits_ = d;
+            }
+            return static_cast<T>(2.0 * phaseOf(u) - 1.0 - residual);
+        }
         else
-            return plainValue<W>(ph, inc, pulseWidth_, pulseDc_);
+        {
+            // Within a step of an edge, before it or past it, the sample
+            // takes movingPolyValue() with the step kept; the test takes in
+            // every such sample (a falling edge off the grid lies past its
+            // units by less than one: ahead of the test, never behind).
+            const std::uint64_t s = stepUnits_;
+            const std::uint64_t e = edgeUnits_;
+            const std::uint64_t next = (u + d) & (kCycleUnits - 1);
+            phaseUnits_ = next;
+            const std::uint64_t h = (u - e) & (kCycleUnits - 1);
+            const std::uint64_t hNext = (next - e) & (kCycleUnits - 1);
+            if ((u < s) | (next < d) | (h < s) | (hNext < d)) [[unlikely]]
+            {
+                stepUnits_ = d;
+                return movingPolyValue<W>(u, next, movingReach(d), movingReach(s), movingPulse());
+            }
+            return static_cast<T>(((u < e) ? 1.0 : -1.0) - static_cast<Phase>(pulseDc_));
+        }
     }
 
-    /** @brief getNextSample() for the PolyBLEP triangle: plainSample(), the
-     *         sample next to an edge in a function of its own where the
-     *         build asks for it (see DSPARK_OSC_EDGE_APART). */
+    /** @brief getNextSample() for the PolyBLEP triangle: plainTriangleOf()
+     *         with the sample next to a corner in a function of its own where
+     *         the build asks for it (see DSPARK_OSC_EDGE_APART). */
     [[nodiscard]] DSPARK_OSC_INLINE T plainTriangle() noexcept
     {
-#if DSPARK_OSC_EDGE_APART
-        const Phase ph = phase_;
-        const Phase inc = phaseInc_;
-        Phase next = ph + inc;
-        if (next >= 1.0) [[unlikely]] next -= 1.0;
-        phase_ = next;
-        // triangleValue()'s own test and, clear of every edge, its own
-        // statement: the same sample bit for bit.
-        const bool high = ph < 0.5;
-        const Phase r = high ? ph : ph - 0.5;
-        if ((r < inc) | (r > 0.5 - inc)) [[unlikely]] return triangleEdgeSample(ph, inc);
-        return triangleOutOf(high ? 1.0 : -1.0, 0.0, inc, triNorm_, tri_);
-#else
-        return plainSample<Waveform::Triangle>();
-#endif
+        return plainTriangleOf<DSPARK_OSC_EDGE_APART != 0>();
     }
 
-#if DSPARK_OSC_EDGE_APART
-    /** @brief plainTriangle()'s sample next to an edge, at the phase @p ph
-     *         it had and the increment @p inc. */
-    [[nodiscard]] DSPARK_NOINLINE T triangleEdgeSample(Phase ph, Phase inc) noexcept
+    /** @brief The PolyBLEP triangle's sample: within a step of a corner,
+     *         before it or past it by less than the step into it (see
+     *         plainSample()), triangleEdgeValue() (out of line where
+     *         @p Apart); elsewhere the integrator over the level. */
+    template <bool Apart>
+    [[nodiscard]] DSPARK_OSC_INLINE T plainTriangleOf() noexcept
     {
+        const std::uint64_t u = phaseUnits_;
+        const std::uint64_t d = incUnits_;
+        phaseUnits_ = (u + d) & (kCycleUnits - 1);
+        // The phase within its half (exact).
+        const std::uint64_t r = u & (kHalfCycleUnits - 1);
+        if ((r < stepUnits_) | (r >= kHalfCycleUnits - d)) [[unlikely]]
+        {
+            if constexpr (Apart) return triangleEdgeSample(u);
+            else return triangleEdgeValue(u);
+        }
+        return triangleOutOf((u < kHalfCycleUnits) ? 1.0 : -1.0, 0.0, phaseInc_, triNorm_, tri_);
+    }
+
+    /** @brief triangleEdgeValue() out of line (see DSPARK_OSC_EDGE_APART). */
+    [[nodiscard]] DSPARK_NOINLINE T triangleEdgeSample(std::uint64_t u) noexcept { return triangleEdgeValue(u); }
+
+    /** @brief The PolyBLEP triangle's sample next to a corner, at the grid
+     *         units @p u its phase had: triangleValue() with the step kept,
+     *         or at a held pitch its own kernel (the same sample bit for
+     *         bit). The step out of it is the next sample's step into it. */
+    [[nodiscard]] DSPARK_OSC_INLINE T triangleEdgeValue(std::uint64_t u) noexcept
+    {
+        const std::uint64_t s = stepUnits_;
+        const std::uint64_t d = incUnits_;
+        stepUnits_ = d;
+        const Phase ph = phaseOf(u);
+        const Phase inc = phaseInc_;
+        if (s != d) [[unlikely]] return triangleStepSample(ph, inc, phaseOf(s));
         return triangleValueHeld(ph, inc);
     }
-#endif
+
+    /** @brief triangleValue() of the sample at the phase @p ph and the
+     *         increment @p inc after a step of @p in, another increment:
+     *         out of line, a change of pitch next to a corner. */
+    [[nodiscard]] DSPARK_NOINLINE T triangleStepSample(Phase ph, Phase inc, Phase in) noexcept
+    {
+        return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
+    }
 
     /**
      * @brief plainSample()'s sine, saw or pulse (W) at the phase @p ph and
@@ -2180,13 +2267,10 @@ private:
     template <Waveform W>
     DSPARK_NOINLINE void renderPolyUnits(T* out, size_t n) noexcept
     {
-        std::uint64_t u = blockUnits_;
-        if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
+        std::uint64_t u = phaseUnits_;
         TriangleRun tri(tri_);
-        polyLoopUnits<W>(out, static_cast<int>(n), u, blockIncUnits(), phaseInc_, tri);
-        blockUnits_ = u;
-        blockPhase_ = phaseOf(u);
-        phase_ = blockPhase_;
+        polyLoopUnits<W>(out, static_cast<int>(n), u, incUnits_, phaseInc_, tri);
+        phaseUnits_ = u;
         if constexpr (W == Waveform::Triangle) tri_.take(tri);
     }
 
@@ -2215,7 +2299,7 @@ private:
         [[maybe_unused]] const Phase perCycle = samplesPerCycle();   // and laneSteps_ for this increment
         const std::uint64_t du = laneSteps_[1];
 #endif
-        const std::uint64_t u = unitsOf(phase_);
+        const std::uint64_t u = phaseUnits_;
         [[maybe_unused]] const double width = (W == Waveform::Square) ? static_cast<double>(pulseWidth_) : 0.5;
         [[maybe_unused]] const bool apart = (W != Waveform::Saw) && polyApart(width, inc);
         TriangleRun tri(tri_);
@@ -2247,7 +2331,7 @@ private:
                 else detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
             }
         }
-        phase_ = phaseOf((u + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1));
+        phaseUnits_ = (u + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1);
         if constexpr (W == Waveform::Triangle) tri_.take(tri);
     }
 
@@ -2299,15 +2383,10 @@ private:
             }
             else
             {
-                // The phase in units as the last block left it, unless a
-                // sample or a setter has moved it since (see blockUnits_).
-                std::uint64_t u = blockUnits_;
-                if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
+                std::uint64_t u = phaseUnits_;
                 TriangleRun tri(tri_);
-                polyLoopUnits<W>(out, static_cast<int>(n), u, blockIncUnits(), phaseInc_, tri);
-                blockUnits_ = u;
-                blockPhase_ = phaseOf(u);
-                phase_ = blockPhase_;
+                polyLoopUnits<W>(out, static_cast<int>(n), u, incUnits_, phaseInc_, tri);
+                phaseUnits_ = u;
                 if constexpr (W == Waveform::Triangle) tri_.take(tri);
             }
         }
@@ -2320,6 +2399,12 @@ private:
      *         and the triangle's loop in line ran slower for it. */
     DSPARK_NOINLINE void renderPoly(T* out, size_t n) noexcept
     {
+        // Every step of the block takes the increment (see renderPolySettled()).
+        if (stepUnits_ != incUnits_) [[unlikely]]
+        {
+            renderPolySettled(out, n);
+            return;
+        }
         switch (waveform_)
         {
             case Waveform::Saw:      renderPolyOf<Waveform::Saw>(out, n); break;
@@ -2331,6 +2416,25 @@ private:
 #endif
             case Waveform::Sine:     renderSine(out, n); break;
         }
+    }
+
+    /** @brief A PolyBLEP block whose step kept (stepUnits_) is not the
+     *         increment: the first sample by the per-sample formula where it
+     *         lies past an edge by less than either (see stepNear()), then
+     *         the rest with the step at the increment, which every later
+     *         step of the block takes (and which holds for a sample past
+     *         none). Reached by a tail call from where a block starts. */
+    DSPARK_NOINLINE void renderPolySettled(T* out, size_t n) noexcept
+    {
+        if (n != 0 && stepNear())
+        {
+            out[0] = lineOn() ? linePlainSample() : nextPlainEdge();
+            ++out;
+            --n;
+        }
+        stepUnits_ = incUnits_;
+        if (lineOn()) renderLinePoly(out, n);
+        else renderPoly(out, n);
     }
 
 #if DSPARK_OSC_QUIET_APART
@@ -2375,7 +2479,7 @@ private:
             case Waveform::Sine:     return plainSample<Waveform::Sine>();
             case Waveform::Saw:      return plainSample<Waveform::Saw>();
             case Waveform::Square:   return plainSample<Waveform::Square>();
-            case Waveform::Triangle: return plainSample<Waveform::Triangle>();
+            case Waveform::Triangle: return plainTriangleOf<false>();
         }
         return T(0);
     }
@@ -2416,8 +2520,17 @@ private:
     [[nodiscard]] DSPARK_NOINLINE size_t renderQuiet(T* out, size_t n) noexcept
     {
         if (n == 0) return 0;
+        // The closed forms take every step at the increment: a step kept at
+        // another (see stepUnits_) leaves a sample past an edge by less than
+        // either to the per-sample formula, and holds for the others.
+        if (stepUnits_ != incUnits_) [[unlikely]]
+        {
+            if (stepNear()) return 0;
+            stepUnits_ = incUnits_;
+        }
         n = std::min(n, kQuietCap);
-        const Phase ph = phase_;
+        const std::uint64_t u = phaseUnits_;
+        const Phase ph = phaseOf(u);
         const Phase inc = phaseInc_;
         size_t q = 0;
 
@@ -2467,7 +2580,8 @@ private:
                 break;
             }
         }
-        phase_ = ph + static_cast<Phase>(q) * inc;
+        // No step of these crosses an edge: the sum stays below a cycle.
+        phaseUnits_ = u + static_cast<std::uint64_t>(q) * incUnits_;
         return q;
     }
 
@@ -2572,8 +2686,9 @@ public:
      * (see renderMovingSync()). While the sum of harmonics holds a steady
      * note the samples go through setFrequency() and getNextSample() as
      * they are. Under PolyBLEP a sample just past an
-     * edge takes its residual from the step into it, as setFrequency()
-     * leaves it (one quotient for both samples of an edge).
+     * edge takes its residual from the step into it, the first sample from
+     * the step kept (see stepUnits_): one quotient for both samples of an
+     * edge.
      *
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
@@ -2608,16 +2723,6 @@ private:
      *         of its waveform (see renderMovingSync()). */
     DSPARK_NOINLINE void renderMovingSamples(T* out, size_t n, const T* frequencies) noexcept
     {
-        // A step held for the first sample (see holdStep()): that sample,
-        // then the rest of the block its own way.
-        if (stepPending_) [[unlikely]]
-        {
-            if (n == 0) return;
-            setFrequency(frequencies[0]);
-            out[0] = getNextSample();
-            processBlock(out + 1, n - 1, frequencies + 1);
-            return;
-        }
         if (lineOn() && !harmonic_ && !(syncRatio_ > T(1.001)))
         {
             renderMovingLine(out, n, frequencies);
@@ -2649,7 +2754,7 @@ private:
     {
         if (freq != freq) return;
         frequency_ = std::clamp(freq, T(0), nyquist_);
-        phaseInc_ = toGrid(std::min(static_cast<Phase>(frequency_) * invSampleRate_, 0.5));
+        setIncrement(toGrid(std::min(static_cast<Phase>(frequency_) * invSampleRate_, 0.5)));
         sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
         if constexpr (W == Waveform::Triangle) updateTriNormAt(phaseInc_, false);
     }
@@ -2764,6 +2869,7 @@ private:
     {
         frequency_ = freq;
         phaseInc_ = phaseOf(units);
+        incUnits_ = units;
         sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
     }
 
@@ -2794,13 +2900,13 @@ private:
                 }
                 continue;
             }
-            std::uint64_t u = unitsOf(phase_);
+            std::uint64_t u = phaseUnits_;
             for (int k = 0; k < count; ++k)
             {
                 out[i + k] = static_cast<T>(fastSin(phaseOf(u) * twoPi<Phase>));
                 u = (u + du[k]) & kMask;
             }
-            phase_ = phaseOf(u);
+            phaseUnits_ = u;
             takeMovingLast(f[m - 1], du[m - 1]);
         }
     }
@@ -2859,7 +2965,7 @@ private:
      * level of 1 or -1 itself; next to one, where the sample's own step or
      * the step into it (@p lag the units of the first's) takes the phase
      * over the edge, they are triangleCorners(), the sample after an edge
-     * placed by the step into it (see stepValue()). The normalization and
+     * placed by the step into it (see stepUnits_). The normalization and
      * the decay move with each increment as updateTriNormAt() moves them:
      * the offset from the anchor in units is its offset in the per-sample
      * formula (exact on the grid), and an increment outside the anchor's
@@ -3024,7 +3130,7 @@ private:
     DSPARK_OSC_INLINE int movingTablePiece(T* out, int count, const T* f, const std::uint64_t* du) noexcept
     {
         constexpr int kGroup = detail::kBlepGroup<T>;
-        std::uint64_t u = unitsOf(phase_);
+        std::uint64_t u = phaseUnits_;
         TriangleRun tri(tri_);
         MovingNorm nr = movingNorm();
         T norm = triNorm_;
@@ -3064,12 +3170,12 @@ private:
                 if (e > 0) keepTriNorm(phaseOf(du[e - 1]), norm);
                 tri_.take(tri);
             }
-            phase_ = phaseOf(u);
+            phaseUnits_ = u;
             out[e] = movingTableEdge<W>(f[e], du[e]);
             k = e + 1;
             if (special_) [[unlikely]] return k;
             written = true;
-            u = unitsOf(phase_);
+            u = phaseUnits_;
             if constexpr (W == Waveform::Triangle)
             {
                 tri = TriangleRun(tri_);
@@ -3077,7 +3183,7 @@ private:
                 norm = triNorm_;
             }
         }
-        phase_ = phaseOf(u);
+        phaseUnits_ = u;
         takeMovingLast(f[count - 1], du[count - 1]);
         if constexpr (W == Waveform::Triangle)
         {
@@ -3134,13 +3240,15 @@ private:
             TriangleRun tri(tri_);
             MovingCurve nr = movingCurve();
             T norm = triNorm_;
-            std::uint64_t u = unitsOf(phase_);
-            const std::uint64_t lag = unitsOnGrid(phaseInc_);
+            std::uint64_t u = phaseUnits_;
+            // The step into the first sample (see stepUnits_).
+            const std::uint64_t lag = stepUnits_;
             u = single ? movingTriangleRun<true>(out + i, count, u, lag, du, tri, nr, norm)
                        : movingTriangleRun<false>(out + i, count, u, lag, du, tri, nr, norm);
             tri_.take(tri);
-            phase_ = phaseOf(u);
+            phaseUnits_ = u;
             takeMovingLast(f[m - 1], du[m - 1]);
+            stepUnits_ = du[m - 1];
             keepTriNorm(phaseInc_, norm);
             refreshTriEll();
         }
@@ -3152,20 +3260,21 @@ private:
      *        increment, its normalization, the integrator aligned where it
      *        leaves the one-sample recursion) and getNextSample()'s (the
      *        residual past an edge from the step into the sample, see
-     *        stepValue()), with the phase, the increment and the
+     *        stepUnits_), with the phase, the increment and the
      *        integrator's state in registers.
      */
     DSPARK_NOINLINE void movingTriangleSamples(T* out, size_t n, const T* frequencies) noexcept
     {
         TriangleRun tri(tri_);
-        Phase ph = phase_, inc = phaseInc_, ell = triEll_, blend = triBlend_;
+        Phase ph = phaseNow(), inc = phaseInc_, ell = triEll_, blend = triBlend_;
+        Phase into = phaseOf(stepUnits_);
         T freq = frequency_, norm = triNorm_;
         const T top = nyquist_;
         const double perSample = invSampleRate_;
         for (size_t i = 0; i < n; ++i)
         {
             const T f = frequencies[i];
-            const Phase in = inc;
+            const Phase in = into;
             if (f == f)
             {
                 freq = std::clamp(f, T(0), top);
@@ -3185,9 +3294,11 @@ private:
             if (next >= 1.0) [[unlikely]] next -= 1.0;
             out[i] = triangleValue(ph, inc, in, ell, blend, norm, tri);
             ph = next;
+            into = inc;
         }
-        phase_ = ph;
-        phaseInc_ = inc;
+        phaseUnits_ = unitsOf(ph);
+        setIncrement(inc);
+        stepUnits_ = unitsOnGrid(into);
         frequency_ = freq;
         sawDelay_ = static_cast<T>(2.0 * inc * blepDelay_);
         tri_.take(tri);
@@ -3249,7 +3360,7 @@ private:
     }
 
     /**
-     * @brief stepValue()'s saw (W Saw) or pulse (W Square, @p p) for the
+     * @brief The PolyBLEP saw (W Saw) or pulse (W Square, @p p) for the
      *        sample at the grid units @p u, @p next the units of the sample
      *        after it: @p lead the units of its own step and @p lag those of
      *        the step into it, each zero below polyBlep()'s least increment.
@@ -3315,16 +3426,17 @@ private:
     /** @brief movingPolyValue() for @p n samples, each at the increment
      *         setFrequency() makes of its frequency (NaN keeps the one before):
      *         @p u, @p freq and @p inc carry the phase in units, the
-     *         frequency and its increment from one sample to the next (on the
-     *         way in the increment of the step into the first sample). */
+     *         frequency and its increment from one sample to the next, and
+     *         @p into the units of the step into the next sample (see
+     *         stepUnits_). */
     template <Waveform W>
     DSPARK_OSC_INLINE void movingPolySamples(T* out, size_t n, const T* frequencies, std::uint64_t& u, T& freq,
-                                             Phase& inc, const MovingPulse& p) const noexcept
+                                             Phase& inc, std::uint64_t& into, const MovingPulse& p) const noexcept
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         const T top = nyquist_;
         const double perSample = invSampleRate_;
-        std::uint64_t lag = movingReach(unitsOnGrid(inc));
+        std::uint64_t lag = movingReach(into);
         for (size_t i = 0; i < n; ++i)
         {
             const T f = frequencies[i];
@@ -3340,6 +3452,7 @@ private:
             u = next;
             lag = lead;
         }
+        if (n != 0) into = unitsOnGrid(inc);
     }
 
     /** @brief The saw's ramp 2 ph - 1 at the grid units @p u, rounded once
@@ -3738,30 +3851,32 @@ private:
         const MovingPulse p = movingPulse();
         T freq = frequency_;
         Phase inc = phaseInc_;
-        std::uint64_t u = unitsOf(phase_);
+        std::uint64_t u = phaseUnits_;
+        std::uint64_t into = stepUnits_;
         const detail::MovingBlepSetup s = movingBlepSetup<W>(p);
         size_t i = 0;
         while (i < n)
         {
             const size_t span = std::min(n - i, kMovingSpan);
             // On the way in the lag of the first sample (see movingReach()).
-            std::uint64_t last = movingReach(unitsOnGrid(inc));
+            std::uint64_t last = movingReach(into);
             const auto done = static_cast<size_t>(detail::movingBlepRun<(W == Waveform::Saw) ? 0 : 1>(
                 out + i, static_cast<int>(span), frequencies + i, s, u, last));
             if (done != 0)
             {
                 inc = phaseOf(last);
+                into = last;
                 freq = frequencies[i + done - 1];
                 i += done;
             }
             if (done < span)
             {
                 const size_t m = std::min(kMovingRun, n - i);
-                movingPolySamples<W>(out + i, m, frequencies + i, u, freq, inc, p);
+                movingPolySamples<W>(out + i, m, frequencies + i, u, freq, inc, into, p);
                 i += m;
             }
         }
-        leaveMovingPoly(freq, inc, u);
+        leaveMovingPoly(freq, inc, u, into);
     }
 
     /** @brief renderMovingPoly() by the per-sample formula on the units of
@@ -3779,7 +3894,8 @@ private:
         const MovingPulse p = movingPulse();
         T freq = frequency_;
         Phase inc = phaseInc_;
-        std::uint64_t u = unitsOf(phase_);
+        std::uint64_t u = phaseUnits_;
+        std::uint64_t into = stepUnits_;
         const double scale = invSampleRate_ * kGridUnits;
         // du[-1]: the lag of a piece's first sample, the units of the step
         // into it (see movingReach()); the units stay aligned.
@@ -3791,10 +3907,10 @@ private:
             const int count = static_cast<int>(m);
             const T* f = frequencies + i;
             MovingRange range;
-            du[-1] = movingReach(unitsOnGrid(inc));
+            du[-1] = movingReach(into);
             if (!movingPieceTest(f, count, scale, range, du) || range.low < kLeastWhole) [[unlikely]]
             {
-                movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
+                movingPolySamples<W>(out + i, m, f, u, freq, inc, into, p);
                 continue;
             }
             if ((W == Waveform::Saw || p.fallOnGrid) && movingCarries<W>(range.high))
@@ -3803,20 +3919,23 @@ private:
                 u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
                                                      : movingPolyRun<W>(out + i, count, u, du, p);
             inc = phaseOf(du[m - 1]);
+            into = du[m - 1];
             freq = f[m - 1];
         }
-        leaveMovingPoly(freq, inc, u);
+        leaveMovingPoly(freq, inc, u, into);
     }
 
     /** @brief What renderMovingPoly() leaves after a block: the last
-     *         sample's frequency @p freq and increment @p inc, and the phase
-     *         at the grid units @p u. */
-    DSPARK_OSC_INLINE void leaveMovingPoly(T freq, Phase inc, std::uint64_t u) noexcept
+     *         sample's frequency @p freq and increment @p inc, the phase at
+     *         the grid units @p u and the step into the next sample of
+     *         @p into units. */
+    DSPARK_OSC_INLINE void leaveMovingPoly(T freq, Phase inc, std::uint64_t u, std::uint64_t into) noexcept
     {
         frequency_ = freq;
-        phaseInc_ = inc;
+        setIncrement(inc);
         sawDelay_ = static_cast<T>(2.0 * inc * blepDelay_);
-        phase_ = phaseOf(u);
+        phaseUnits_ = u;
+        stepUnits_ = into;
     }
 
 public:
@@ -3844,7 +3963,7 @@ public:
             std::copy_n(ch0, static_cast<size_t>(nS), buffer.getChannel(ch));
     }
 
-    [[nodiscard]] T getPhase() const noexcept { return static_cast<T>(phase_); }
+    [[nodiscard]] T getPhase() const noexcept { return static_cast<T>(phaseNow()); }
     [[nodiscard]] T getFrequency() const noexcept { return frequency_; }
     [[nodiscard]] Waveform getWaveform() const noexcept { return waveform_; }
     [[nodiscard]] T getSyncRatio() const noexcept { return syncRatio_; }
@@ -3865,15 +3984,6 @@ private:
      *         sync goes on to the loop of its waveform (see renderSync()). */
     DSPARK_NOINLINE void renderSamples(T* out, size_t n) noexcept
     {
-        // A step held for the first sample (see holdStep()): that sample,
-        // then the rest of the block its own way.
-        if (stepPending_) [[unlikely]]
-        {
-            if (n == 0) return;
-            out[0] = nextStepSample();
-            processBlock(out + 1, n - 1);
-            return;
-        }
         if (syncOn_ && !harmonic_)
         {
             renderSyncBlock(out, n);
@@ -4081,7 +4191,7 @@ private:
      *         return, the phase kept in a register from one to the next. */
     DSPARK_NOINLINE void renderSine(T* out, size_t n) noexcept
     {
-        Phase ph = phase_;
+        Phase ph = phaseNow();
         const Phase inc = phaseInc_;
         for (size_t i = 0; i < n; ++i)
         {
@@ -4091,7 +4201,7 @@ private:
             ph = next;
             out[i] = static_cast<T>(fastSin(now * twoPi<Phase>));
         }
-        phase_ = ph;
+        phaseUnits_ = unitsOf(ph);
     }
 
     /**
@@ -4111,9 +4221,18 @@ private:
         return static_cast<Phase>(static_cast<std::int64_t>(x * kGridUnits + 0.5)) * (1.0 / kGridUnits);
     }
 
+    /** @brief toGrid() of @p x (at least zero) in units of the grid. */
+    [[nodiscard]] static std::uint64_t gridUnits(Phase x) noexcept
+    {
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(x * kGridUnits + 0.5));
+    }
+
     /// The phase grid: units to the cycle, and one unit (see toGrid()).
     static constexpr Phase kGridUnits = 4503599627370496.0;   // 2^52
     static constexpr std::uint64_t kCycleUnits = std::uint64_t(1) << 52;
+    /// Half a cycle: the PolyBLEP triangle's corners lie at the start of
+    /// each half.
+    static constexpr std::uint64_t kHalfCycleUnits = kCycleUnits / 2;
     /// polyBlep()'s least increment in units of the grid: an increment below
     /// it has no residual (see polyLoopUnits()).
     static constexpr double kLeastUnits = 1e-10 * kGridUnits;
@@ -4235,13 +4354,7 @@ private:
      *         change of the waveform, the correction or special_. */
     void refreshBlockPath() noexcept
     {
-        // A step held for the next sample (see holdStep()) only stands for a
-        // PolyBLEP waveform played by itself; while it does, the samples and
-        // the blocks go the special way, which takes that sample first.
-        const bool poly = antiAliasing_ == AntiAliasing::PolyBLEP && waveform_ != Waveform::Sine;
-        if (!poly || syncOn_ || harmonic_) stepPending_ = false;
-        const bool plain = !(syncOn_ || harmonic_ || stepPending_);
-        stepWatch_ = poly && plain;
+        const bool plain = !(syncOn_ || harmonic_);
         // The linear triangle's samples and blocks have paths of their own,
         // which the special way reaches (see nextSpecialSample()).
         special_ = !plain || lineOn();
@@ -4260,6 +4373,7 @@ private:
         else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
             samplePath_ = static_cast<std::uint8_t>(kSampleTable + w);
         else samplePath_ = static_cast<std::uint8_t>(kSamplePlain + w);
+        refreshPitchWork();
     }
 
     /// Samples to a run between a pulse's discontinuities from which it is
@@ -4288,10 +4402,8 @@ private:
      * the object in between.
      *
      * The phase is carried through the block as an integer, in units of the
-     * phase grid: the same values as the doubles of the per-sample path,
-     * which the grid makes exact, with sums that wrap by a mask. It stays in
-     * units from one block to the next too (blockUnits_), so that a run of
-     * short blocks does not chain two conversions per block.
+     * phase grid, as the object keeps it (phaseUnits_), with sums that wrap
+     * by a mask.
      */
     /**
      * @brief processBlock() on the table for a block whose samples all end
@@ -4312,11 +4424,11 @@ private:
      */
     DSPARK_OSC_INLINE bool quietTableBlock(T* out, size_t n) noexcept
     {
-        // The phase as the last block left it, the increment the lanes were
-        // made for, and a block short enough for its sums.
-        if (phase_ != blockPhase_ || perCycleInc_ != phaseInc_ || n > kQuietCap) [[unlikely]]
+        // The increment the lanes were made for, and a block short enough
+        // for its sums.
+        if (perCycleInc_ != phaseInc_ || n > kQuietCap) [[unlikely]]
             return false;
-        const std::uint64_t u = blockUnits_, du = laneSteps_[1];
+        const std::uint64_t u = phaseUnits_, du = laneSteps_[1];
         const std::uint64_t span = static_cast<std::uint64_t>(n) * du;
         if (span >= quietReach_) return false;
         const std::uint64_t end = u + span;
@@ -4324,7 +4436,7 @@ private:
         if (!(end < (high ? edgeUnits_ : kCycleUnits))) return false;
         if (corrEnd_ == 0)
         {
-            writeSettled(out, n, phase_, phaseInc_);
+            writeSettled(out, n, phaseOf(u), phaseInc_);
         }
         else
         {
@@ -4334,9 +4446,7 @@ private:
             writeOverStore(out, corrBase() + head, m, u, du, high, 0);
             advanceCorrections(m);
         }
-        blockUnits_ = end;
-        blockPhase_ = phaseOf(end);
-        phase_ = blockPhase_;
+        phaseUnits_ = end;
         return true;
     }
 
@@ -4354,8 +4464,7 @@ private:
         const Phase inc = phaseInc_;
         const std::uint64_t du = unitsOf(inc);
         const std::uint64_t edgeUnits = edgeUnits_;
-        std::uint64_t u = blockUnits_;
-        if (phase_ != blockPhase_) [[unlikely]] u = unitsAfterSamples();
+        std::uint64_t u = phaseUnits_;
         // Whether this block has written to the store: what it then reads
         // from it, it reads in the store's own groups.
         bool written = false;
@@ -4396,9 +4505,9 @@ private:
                         i += before;
                         advanceCorrections(static_cast<int>(before));
                     }
-                    phase_ = phaseOf(u);
+                    phaseUnits_ = u;
                     out[i++] = nextMinBlepSample();
-                    u = unitsOf(phase_);
+                    u = phaseUnits_;
                     if (harmonic_) [[unlikely]]
                     {
                         renderHarmonic(out + i, n - i);
@@ -4441,9 +4550,7 @@ private:
                 }
             }
         }
-        blockUnits_ = u;
-        blockPhase_ = phaseOf(u);
-        phase_ = blockPhase_;
+        phaseUnits_ = u;
     }
 
     /**
@@ -4715,7 +4822,7 @@ private:
      *         steady: as a sum of harmonics. */
     DSPARK_NOINLINE void goHarmonic(T* out, size_t n, std::uint64_t phaseUnits) noexcept
     {
-        phase_ = phaseOf(phaseUnits);
+        phaseUnits_ = phaseUnits;
         enterHarmonic();
         renderHarmonic(out, n);
     }
@@ -4751,17 +4858,11 @@ private:
         return std::bit_cast<std::uint64_t>(1.0 + x) - std::bit_cast<std::uint64_t>(1.0);
     }
 
-    /** @brief The increment in units for a block: as the last block took
-     *         it, unless a setter has changed it since (a setter that sets
-     *         the pitch it had leaves the block nothing to wait for). */
-    [[nodiscard]] DSPARK_OSC_INLINE std::uint64_t blockIncUnits() noexcept
+    /** @brief Sets the increment @p inc, on the grid, and its units. */
+    DSPARK_OSC_INLINE void setIncrement(Phase inc) noexcept
     {
-        if (phaseInc_ != blockInc_) [[unlikely]]
-        {
-            blockInc_ = phaseInc_;
-            blockIncUnits_ = unitsOnGrid(phaseInc_);
-        }
-        return blockIncUnits_;
+        phaseInc_ = inc;
+        incUnits_ = unitsOnGrid(inc);
     }
 
     /** @brief A phase or an increment on the grid, in units of it. */
@@ -4776,10 +4877,32 @@ private:
         return static_cast<Phase>(static_cast<std::int64_t>(units)) * (1.0 / kGridUnits);
     }
 
-    /** @brief The phase in units when getNextSample() or a setter has moved
-     *         it since the last block (out of line: a branch, never a
-     *         conversion on the way from one block to the next). */
-    [[nodiscard]] DSPARK_NOINLINE std::uint64_t unitsAfterSamples() const noexcept { return unitsOf(phase_); }
+    /** @brief The phase as a double on the grid (exact). */
+    [[nodiscard]] Phase phaseNow() const noexcept { return phaseOf(phaseUnits_); }
+
+    /** @brief The step into the next sample after a new stream or a change
+     *         of the waveform or the correction: the increment as it is
+     *         (under hard sync the slot holds polyCarry_, and the end of the
+     *         sync sets the step; see endSpecial()). */
+    void restartStep() noexcept
+    {
+        if (!syncOn_) stepUnits_ = incUnits_;
+    }
+
+    /** @brief Whether the next sample lies past an edge of the PolyBLEP
+     *         waveform as set by less than the step kept or the increment:
+     *         then a block that is about to take every step at the increment
+     *         writes that sample by the per-sample formula first (see
+     *         renderPoly() and renderQuiet()). */
+    [[nodiscard]] bool stepNear() const noexcept
+    {
+        const std::uint64_t u = phaseUnits_;
+        const std::uint64_t reach = std::max(stepUnits_, incUnits_);
+        std::uint64_t past = u;
+        if (waveform_ == Waveform::Square) past = std::min(past, (u - edgeUnits_) & (kCycleUnits - 1));
+        else if (waveform_ == Waveform::Triangle) past = u & (kHalfCycleUnits - 1);
+        return past < reach;
+    }
 
     /**
      * @brief The @p q samples from phase @p ph on with no correction pending
@@ -4858,7 +4981,7 @@ private:
     void seedTriangle() noexcept
     {
         updateTriNorm();   // the seed needs the peak of the current increment
-        Phase ph = syncOn_ ? slavePhase_ : phase_;
+        Phase ph = syncOn_ ? slavePhase_ : phaseNow();
         const Phase peak = triExpectedPeak();
         if (!syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP && phaseInc_ > 0.0 && phaseInc_ < 1.0)
         {
@@ -4913,6 +5036,7 @@ private:
             return;
 
         const Phase period = 1.0 / phaseInc_;
+        const Phase now = phaseNow();
         if (lineOn())
         {
             // The linear triangle's corners, with their ramp corrections:
@@ -4920,7 +5044,7 @@ private:
             // by as much at half the cycle.
             const auto& table = MinBlepTable<T>::instance();
             const auto primeCorner = [&](Phase cornerPhase, T slopeJump) noexcept {
-                Phase age = (phase_ - cornerPhase) * period;
+                Phase age = (now - cornerPhase) * period;
                 if (age < 0.0) age += period;
                 for (; age < static_cast<Phase>(kCorrLen); age += period)
                     table.addDelayedRampAt(corrBase(), corrHead_, slopeJump, age);
@@ -4933,7 +5057,7 @@ private:
         const auto primeEdge = [&](Phase edgePhase, T jump) noexcept {
             // Samples elapsed since the most recent edge at edgePhase, taken
             // relative to the sample about to be emitted.
-            Phase age = (phase_ - edgePhase) * period;
+            Phase age = (now - edgePhase) * period;
             if (age < 0.0) age += period;
             for (; age < static_cast<Phase>(kCorrLen); age += period)
                 scheduleMinBlep(jump, age);
@@ -4987,11 +5111,12 @@ private:
         // the phase does not move). The pulse and the triangle look for one
         // with a single comparison: against their falling edge while the
         // phase is below it (which takes in the wrap too), against the wrap
-        // after it.
+        // after it. The phase one step on is stored before its wrap, which
+        // crossEdges() makes.
         const T pending = takeCorrection();
-        const Phase old = phase_;
-        const Phase next = old + phaseInc_;
-        phase_ = next;
+        const std::uint64_t u = phaseUnits_;
+        const std::uint64_t next = u + incUnits_;
+        phaseUnits_ = next;
         if constexpr (W == Waveform::Saw)
         {
             // The ramp is delayed by the minBLEP's own low-frequency delay so
@@ -4999,30 +5124,30 @@ private:
             // MinBlepTable::dcDelay): without this the saw carries a DC offset
             // of 2 * dcDelay * f0 / fs. The term is kept ready (sawDelay_),
             // one value for this path and for processBlock().
-            const T out = (static_cast<T>(2.0 * old - 1.0) + pending) - sawDelay_;
-            if (next >= 1.0) [[unlikely]] crossEdges(old);
+            const T out = (rampOf(u) + pending) - sawDelay_;
+            if (next >= kCycleUnits) [[unlikely]] crossEdges(u);
             return out;
         }
         else if constexpr (W == Waveform::Square)
         {
-            const Phase edge = static_cast<Phase>(pulseWidth_);
-            const bool high = old < edge;
-            const Phase reach = high ? edge : 1.0;
+            const std::uint64_t edge = edgeUnits_;
+            const bool high = u < edge;
+            const std::uint64_t reach = high ? edge : kCycleUnits;
             // AC-coupled pulse (pulseDc_ is zero at the 0.5 default).
             const T out = ((high ? T(1) : T(-1)) + pending) - pulseDc_;
-            if (next >= reach) [[unlikely]] crossEdges(old);
+            if (next >= reach) [[unlikely]] crossEdges(u);
             return out;
         }
         else
         {
             // Leaky integration of the band-limited square (double state:
             // framework rule for recursive state).
-            const bool high = old < 0.5;
-            const Phase reach = high ? 0.5 : 1.0;
+            const bool high = u < kHalfCycleUnits;
+            const std::uint64_t reach = high ? kHalfCycleUnits : kCycleUnits;
             const T raw = (high ? T(1) : T(-1)) + pending;
             const double inc = phaseInc_;
             const T out = static_cast<T>(tri_.step(inc, 1.0 - inc, static_cast<double>(raw))) * triNorm_;
-            if (next >= reach) [[unlikely]] crossEdges(old);
+            if (next >= reach) [[unlikely]] crossEdges(u);
             return out;
         }
     }
@@ -5109,11 +5234,12 @@ private:
     DSPARK_NOINLINE void queueCrossings(Phase old, Phase next) noexcept { scheduleCrossings(old, next); }
 
     /** @brief The discontinuities of the interval just advanced over (from
-     *         @p old to the phase): their corrections, and the phase's wrap. */
-    DSPARK_NOINLINE void crossEdges(Phase old) noexcept
+     *         the grid units @p old to the phase, below two cycles): their
+     *         corrections, and the phase's wrap. */
+    DSPARK_NOINLINE void crossEdges(std::uint64_t old) noexcept
     {
-        scheduleCrossings(old, phase_);
-        if (phase_ >= 1.0) phase_ -= 1.0;
+        scheduleCrossings(phaseOf(old), phaseNow());
+        if (phaseUnits_ >= kCycleUnits) phaseUnits_ -= kCycleUnits;
         if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
     }
 
@@ -5568,9 +5694,9 @@ private:
             tri_.align(phaseInc_);
         }
         const Phase now = phaseInc_;
-        phaseInc_ = heldInc;
+        setIncrement(heldInc);
         primeMinBlep();
-        phaseInc_ = now;
+        setIncrement(now);
         steadyInc_ = -1.0;   // counts again from the next discontinuity
     }
 
@@ -5599,13 +5725,11 @@ private:
         if (harmPos_ == kHarmonicGroup)
         {
             harmLast_ = harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)];
-            renderHarmonicGroup(harm_->buf.data(), phase_);
+            renderHarmonicGroup(harm_->buf.data(), phaseNow());
             harmPos_ = 0;
         }
         const T out = harm_->buf[static_cast<size_t>(harmPos_++)];
-        Phase next = phase_ + phaseInc_;
-        if (next >= 1.0) next -= 1.0;
-        phase_ = next;
+        phaseUnits_ = (phaseUnits_ + incUnits_) & (kCycleUnits - 1);
         return out;
     }
 
@@ -5621,22 +5745,17 @@ private:
             return;
         }
         // The commonest call in short blocks, what is left of the group in
-        // hand: copied, and the phase moved on in units of the grid (kept
-        // from the call before, as the table's blocks keep it).
+        // hand: copied, and the phase moved on in units of the grid.
         if (n <= static_cast<size_t>(kHarmonicGroup - harmPos_)) [[likely]]
         {
             detail::copyBlep(out, harm_->buf.data() + harmPos_, static_cast<int>(n));
             harmPos_ += static_cast<int>(n);
-            const std::uint64_t from = (phase_ == blockPhase_) ? blockUnits_ : unitsOf(phase_);
-            const std::uint64_t to = (from + static_cast<std::uint64_t>(n) * unitsOf(phaseInc_)) & (kCycleUnits - 1);
-            blockUnits_ = to;
-            blockPhase_ = phaseOf(to);
-            phase_ = blockPhase_;
+            phaseUnits_ = (phaseUnits_ + static_cast<std::uint64_t>(n) * incUnits_) & (kCycleUnits - 1);
             return;
         }
         // The phase of the sample i of this call, exact on the phase grid:
         // the same value getNextSample() has there.
-        const std::uint64_t u0 = unitsOf(phase_), du = unitsOf(phaseInc_);
+        const std::uint64_t u0 = phaseUnits_, du = incUnits_;
         const auto phaseAt = [u0, du](size_t i) noexcept {
             return phaseOf((u0 + static_cast<std::uint64_t>(i) * du) & (kCycleUnits - 1));
         };
@@ -5667,14 +5786,13 @@ private:
                 harmPos_ = 0;
             }
         }
-        phase_ = phaseAt(n);
+        phaseUnits_ = (u0 + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1);
     }
 
-    /** @brief getNextSample() under hard sync, as a sum of harmonics, for the
-     *         sample past a held step and for the linear triangle. */
+    /** @brief getNextSample() under hard sync, as a sum of harmonics and for
+     *         the linear triangle. */
     [[nodiscard]] T nextSpecialSample() noexcept
     {
-        if (stepPending_) [[unlikely]] return nextStepSample();
         // The linear triangle without hard sync goes through nextSyncSample()
         // too: getNextSample(), which takes this function in, then keeps the
         // calls it had in its loop.
@@ -5691,112 +5809,6 @@ private:
     /** @brief Whether the waveform as set is the linear triangle (see
      *         setTriangleShape()). */
     [[nodiscard]] bool lineOn() const noexcept { return lineShape_ && waveform_ == Waveform::Triangle; }
-
-    /**
-     * @brief After a change of the increment, whether the next sample lies
-     *        past an edge (the wrap or the falling edge) by less than the
-     *        increment before the change or the one after it: then the step
-     *        into it crossed that edge, or the new increment would take it
-     *        for one, and holdStep() keeps the last step's increment for it.
-     *        A margin far above any rounding: a sample held without need
-     *        only takes the same formula one sample at a time.
-     */
-    DSPARK_OSC_INLINE void watchStep(Phase held) noexcept
-    {
-        const Phase reach = std::max(held, phaseInc_) + kStepMargin;
-        Phase past = phase_ - phaseOf(edgeUnits_);
-        if (past < 0.0) past += 1.0;
-        if (phase_ < reach || past < reach) [[unlikely]] holdStep(held);
-    }
-
-    /// watchStep()'s margin.
-    static constexpr Phase kStepMargin = 0x1p-40;
-
-    /**
-     * @brief Keeps @p held, the increment of the step that led to the phase
-     *        as it is, for the next sample: the residual of a sample past an
-     *        edge takes the quotient of the step that crossed the edge, as
-     *        the sample before the edge took it (one place of the edge for
-     *        both). Until that sample, getNextSample() and processBlock() go
-     *        the special way (nextStepSample()).
-     */
-    DSPARK_NOINLINE void holdStep(Phase held) noexcept
-    {
-        // Only while stepWatch_ stands (a PolyBLEP waveform played by
-        // itself), so with the step pending refreshBlockPath() would come to
-        // this and leave the rest as it is; nextStepSample() refreshes all
-        // of it. A pitch moved every sample reaches here at every edge.
-        stepInc_ = held;
-        stepPending_ = true;
-        stepWatch_ = false;
-        special_ = true;
-        blockPath_ = kPathOther;
-        samplePath_ = kSampleSpecial;
-    }
-
-    /// A step held by holdStep() given up (a new stream: reset(), setPhase(),
-    /// prepare(), another waveform or correction).
-    void clearStep() noexcept
-    {
-        if (!stepPending_) return;
-        stepPending_ = false;
-        refreshBlockPath();
-    }
-
-    /**
-     * @brief getNextSample() for the sample after holdStep(): plainSample()
-     *        with the residual past an edge from the held increment.
-     */
-    DSPARK_NOINLINE T nextStepSample() noexcept
-    {
-        stepPending_ = false;
-        refreshBlockPath();
-        const Phase in = stepInc_;
-        const Phase ph = phase_;
-        const Phase inc = phaseInc_;
-        Phase next = ph + inc;
-        if (next >= 1.0) next -= 1.0;
-        phase_ = next;
-        switch (waveform_)
-        {
-            case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_);
-            case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
-            case Waveform::Triangle:
-                if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
-                // Placed by the step into it, with the decay and the kernel
-                // of its own increment (see triangleValue()).
-                return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
-            case Waveform::Sine:   break;
-        }
-        return plainValue<Waveform::Sine>(ph, inc, pulseWidth_, pulseDc_);
-    }
-
-    /**
-     * @brief plainValue() of the saw or the pulse at the phase @p ph and the
-     *        increment @p inc, the residual of a sample past an edge from
-     *        @p in, the increment of the step into it (see polyBlepStep()):
-     *        the per-sample formula of a pitch that moves. The triangle's is
-     *        triangleValue() with that increment.
-     */
-    template <Waveform W>
-    [[nodiscard]] static DSPARK_OSC_INLINE T stepValue(Phase ph, Phase inc, Phase in, [[maybe_unused]] T width,
-                                                       [[maybe_unused]] T dc) noexcept
-    {
-        static_assert(W == Waveform::Saw || W == Waveform::Square, "the saw's and the pulse's alone");
-        if constexpr (W == Waveform::Saw)
-        {
-            return static_cast<T>(2.0 * ph - 1.0 - polyBlepStep(ph, inc, in));
-        }
-        else
-        {
-            Phase raw = (ph < width) ? 1.0 : -1.0;
-            raw += polyBlepStep(ph, inc, in);
-            Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
-            if (halfPhase >= 1.0) halfPhase -= 1.0;
-            raw -= polyBlepStep(halfPhase, inc, in);
-            return static_cast<T>(raw - static_cast<Phase>(dc));
-        }
-    }
 
     // ---- The linear triangle (see setTriangleShape()) ----------------------
 
@@ -5877,13 +5889,6 @@ private:
         Phase r = poly * (0.5 * inc);
         DSPARK_OSC_ROUNDED(r);
         return r;
-    }
-
-    /** @brief lineValueStep() as a sample, out of line: nextStepSample(),
-     *         which every waveform's held step goes through, keeps its size. */
-    [[nodiscard]] DSPARK_NOINLINE static T lineStepValue(Phase ph, Phase inc, Phase in) noexcept
-    {
-        return static_cast<T>(lineValueStep(ph, inc, in));
     }
 
     /** @brief The linear triangle's segments at the phase of @p u units:
@@ -5986,15 +5991,17 @@ private:
         return u;
     }
 
-    /** @brief getNextSample() for the linear triangle under PolyBLEP. */
+    /** @brief getNextSample() for the linear triangle under PolyBLEP: the
+     *         residual past a corner from the step into the sample (see
+     *         stepUnits_), which this path keeps on every sample. */
     [[nodiscard]] DSPARK_OSC_INLINE T linePlainSample() noexcept
     {
-        const Phase ph = phase_;
-        const Phase inc = phaseInc_;
-        Phase next = ph + inc;
-        if (next >= 1.0) [[unlikely]] next -= 1.0;
-        phase_ = next;
-        return static_cast<T>(lineValueStep(ph, inc, inc));
+        const std::uint64_t u = phaseUnits_;
+        const std::uint64_t d = incUnits_;
+        const std::uint64_t s = stepUnits_;
+        phaseUnits_ = (u + d) & (kCycleUnits - 1);
+        stepUnits_ = d;
+        return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseOf(s)));
     }
 
     /// The whole samples of MinBlepTable::dcDelay() (3.10 samples), which
@@ -6036,7 +6043,7 @@ private:
     {
         for (std::size_t k = 0; k < past_.size(); ++k)
         {
-            Phase ph = phase_ - static_cast<Phase>(k + 1) * inc;   // exact on the phase grid
+            Phase ph = phaseNow() - static_cast<Phase>(k + 1) * inc;   // exact on the phase grid
             ph -= std::floor(ph);
             past_[k] = ph;
         }
@@ -6057,12 +6064,14 @@ private:
     [[nodiscard]] DSPARK_OSC_INLINE T lineTableSample() noexcept
     {
         const T pending = takeCorrection();
-        const Phase old = phase_;
-        const Phase inc = phaseInc_;
-        const Phase next = old + inc;
-        phase_ = next;
+        // The phase one step on is kept before its wrap, which
+        // lineCrossCorner() makes.
+        const std::uint64_t u = phaseUnits_;
+        const std::uint64_t next = u + incUnits_;
+        phaseUnits_ = next;
+        const Phase old = phaseOf(u);
         const T out = static_cast<T>(lineNaive(lineLatePhase(old))) + pending;
-        if (next >= ((old < 0.5) ? 0.5 : 1.0)) [[unlikely]] lineCrossCorner(old);
+        if (next >= ((u < kHalfCycleUnits) ? kHalfCycleUnits : kCycleUnits)) [[unlikely]] lineCrossCorner(old);
         return out;
     }
 
@@ -6075,7 +6084,7 @@ private:
     DSPARK_NOINLINE void lineCrossCorner(Phase old) noexcept
     {
         const auto& table = MinBlepTable<T>::instance();
-        const Phase next = phase_;
+        const Phase next = phaseNow();   // below two cycles: exact
         const Phase inc = phaseInc_;
         const Phase perCycle = samplesPerCycle();
         if (old < 0.5)
@@ -6085,7 +6094,7 @@ private:
         else
         {
             table.addDelayedRampAt(corrBase(), corrHead_, static_cast<T>(8.0 * inc), (next - 1.0) * perCycle);
-            phase_ = next - 1.0;
+            phaseUnits_ -= kCycleUnits;
         }
         corrEnd_ = corrHead_ + kCorrLen;
         if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
@@ -6138,7 +6147,7 @@ private:
         const T* const slots = corrBase() + corrHead_;
         const Phase rests = blepDelay_ - static_cast<Phase>(kLineLateWhole);
         Phase p0 = past_[0], p1 = past_[1], p2 = past_[2], p3 = past_[3];
-        Phase ph = phase_;
+        Phase ph = phaseNow();
         Phase inc = phaseInc_;
         for (size_t k = 0; k < m; ++k)
         {
@@ -6162,7 +6171,7 @@ private:
             if (next >= ((old < 0.5) ? 0.5 : 1.0)) [[unlikely]]
             {
                 past_ = { p0, p1, p2, p3 };
-                phase_ = next;
+                phaseUnits_ = unitsOf(next);   // below two cycles: exact
                 if constexpr (Moving) takeFrequency<Waveform::Square>(f[k]);
                 if (pending) advanceCorrections(static_cast<int>(k + 1));
                 lineCrossCorner(old);
@@ -6170,7 +6179,7 @@ private:
             }
         }
         past_ = { p0, p1, p2, p3 };
-        phase_ = ph;
+        phaseUnits_ = unitsOf(ph);
         if constexpr (Moving)
         {
             if (m != 0) takeMovingLast(f[m - 1], du[m - 1]);
@@ -6197,12 +6206,18 @@ private:
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         constexpr std::uint64_t kHalf = kCycleUnits / 2;
+        // Every step of the block takes the increment (see renderPolySettled()).
+        if (stepUnits_ != incUnits_) [[unlikely]]
+        {
+            renderPolySettled(out, n);
+            return;
+        }
         const Phase inc = phaseInc_;
-        const std::uint64_t du = unitsOf(inc);
-        std::uint64_t u = unitsOf(phase_);
+        const std::uint64_t du = incUnits_;
+        std::uint64_t u = phaseUnits_;
         if (du >= kLineCarryUnits)
         {
-            phase_ = phaseOf(lineCarry<true>(out, n, u, &du, du));
+            phaseUnits_ = lineCarry<true>(out, n, u, &du, du);
             return;
         }
         // The windows' reach in units (none where polyBlep() corrects none).
@@ -6246,7 +6261,7 @@ private:
             i += static_cast<size_t>(m);
             u = (u + m * du) & kMask;
         }
-        phase_ = phaseOf(u);
+        phaseUnits_ = u;
     }
 
     /**
@@ -6255,10 +6270,8 @@ private:
      *        getNextSample() return sample by sample.
      *
      * Under PolyBLEP a sample past a corner takes its residual from the step
-     * into it, which setFrequency() holds for it (see watchStep()). Where it
-     * holds none, the sample lies more than both increments from every
-     * corner and lineValueStep() gives the same with either, so every sample
-     * takes it from the increment before its own.
+     * into it: the first from the step kept (see stepUnits_), every other
+     * from the increment of the sample before it.
      */
     DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept
     {
@@ -6277,23 +6290,22 @@ private:
                 if (units && range.low >= kLeastWhole) [[likely]]
                 {
                     // The step into the first sample carries its residual.
-                    const std::uint64_t lag = movingReach(unitsOnGrid(phaseInc_));
-                    phase_ = phaseOf(lineCarry<false>(o, m, unitsOf(phase_), du, lag));
+                    const std::uint64_t lag = movingReach(stepUnits_);
+                    phaseUnits_ = lineCarry<false>(o, m, phaseUnits_, du, lag);
                     takeMovingLast(f[m - 1], du[m - 1]);
+                    stepUnits_ = du[m - 1];
                     continue;
                 }
-                Phase ph = phase_;
+                std::uint64_t u = phaseUnits_;
                 for (size_t k = 0; k < m; ++k)
                 {
-                    const Phase in = phaseInc_;
+                    const Phase in = phaseOf(stepUnits_);
                     takeFrequency<Waveform::Square>(f[k]);   // the line keeps no normalization
-                    const Phase inc = phaseInc_;
-                    Phase next = ph + inc;
-                    if (next >= 1.0) next -= 1.0;
-                    o[k] = static_cast<T>(lineValueStep(ph, inc, in));
-                    ph = next;
+                    o[k] = static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, in));
+                    u = (u + incUnits_) & (kCycleUnits - 1);
+                    stepUnits_ = incUnits_;
                 }
-                phase_ = ph;
+                phaseUnits_ = u;
                 continue;
             }
             size_t k = 0;
@@ -6367,8 +6379,9 @@ private:
     /// back once; getNextSample() does for its one sample.
     struct SyncRun
     {
-        Phase phase;      ///< The master's phase.
-        Phase slave;      ///< The slave's.
+        std::uint64_t phase;      ///< The master's phase, in units of the grid (see phaseUnits_).
+        std::uint64_t incUnits;   ///< The master's increment, in units of the grid.
+        Phase slave;      ///< The slave's phase.
         Phase inc;        ///< The master's increment.
         Phase slaveInc;   ///< The slave's.
         double last;      ///< The analog triangle's integrator (tri_.last).
@@ -6382,7 +6395,8 @@ private:
     [[nodiscard]] DSPARK_OSC_INLINE SyncRun beginSyncRun() const noexcept
     {
         SyncRun s;
-        s.phase = phase_;
+        s.phase = phaseUnits_;
+        s.incUnits = incUnits_;
         s.slave = slavePhase_;
         s.inc = phaseInc_;
         s.slaveInc = slaveInc_;
@@ -6399,7 +6413,7 @@ private:
     template <int Kind>
     DSPARK_OSC_INLINE void endSyncRun(const SyncRun& s) noexcept
     {
-        phase_ = s.phase;
+        phaseUnits_ = s.phase;
         slavePhase_ = s.slave;
         if constexpr (Kind == kSyncTriangle) tri_.last = s.last;
         corrHead_ = s.head;
@@ -6599,13 +6613,14 @@ private:
         }
 
         // --- advance both phases; schedule corrections in time order --------
-        const Phase masterOld = s.phase;
+        // The master's phase by an integer sum (exact, as on the grid).
+        const std::uint64_t masterOld = s.phase;
         const Phase slaveOld = s.slave;
-        s.phase += s.inc;
+        s.phase += s.incUnits;
         s.slave += s.slaveInc;
 
-        const bool masterWrap = s.phase >= 1.0;
-        const Phase alphaSync = masterWrap ? (1.0 - masterOld) / s.inc : 2.0;
+        const bool masterWrap = s.phase >= kCycleUnits;
+        const Phase alphaSync = masterWrap ? (1.0 - phaseOf(masterOld)) / s.inc : 2.0;
 
         if constexpr (late)
         {
@@ -6657,8 +6672,8 @@ private:
         if (masterWrap)
         {
             s.end = syncReset(s.head, s.end, slaveOld, s.slaveInc, alphaSync);
-            s.phase -= 1.0;
-            s.slave = (s.phase / std::max(s.inc, 1e-12)) * s.slaveInc;
+            s.phase -= kCycleUnits;
+            s.slave = (phaseOf(s.phase) / std::max(s.inc, 1e-12)) * s.slaveInc;
             s.slave -= std::floor(s.slave);
         }
         return out;
@@ -6782,11 +6797,15 @@ private:
             if (asked == asked)
             {
                 const T clamped = std::clamp(asked, T(0), nyquist_);
-                const Phase inc = toGrid(std::min(static_cast<Phase>(clamped) * invSampleRate_, 0.5));
+                // updatePhaseInc()'s increment, in units and on the grid.
+                const double units = std::min(static_cast<Phase>(clamped) * gridRate_, 0.5 * kGridUnits);
+                const auto du = static_cast<std::uint64_t>(static_cast<std::int64_t>(units + 0.5));
+                const Phase inc = phaseOf(du);
                 if (!(inc > 0.0)) [[unlikely]] break;
                 [[maybe_unused]] const Phase held = s.inc;
                 frequency = clamped;
                 s.inc = inc;
+                s.incUnits = du;
                 s.slaveInc = std::min(inc * ratio, 0.5);
                 if constexpr (Kind == kSyncTriangle || Kind == kSyncLine)
                 {
@@ -6811,6 +6830,7 @@ private:
         // current without reading it).
         frequency_ = frequency;
         phaseInc_ = s.inc;
+        incUnits_ = s.incUnits;
         slaveInc_ = s.slaveInc;
         sawDelay_ = static_cast<T>(2.0 * s.inc * blepDelay_);
         if constexpr (Kind == kSyncLine) syncSquareDc_ = syncSquareDc(s.inc, s.slaveInc);
@@ -7027,13 +7047,14 @@ private:
             naive = (s.slave < 0.5) ? 1.0 : -1.0;
 
         // --- advance both phases; the corrections in time order ------------
-        const Phase masterOld = s.phase;
+        // The master's phase by an integer sum (exact, as on the grid).
+        const std::uint64_t masterOld = s.phase;
         const Phase slaveOld = s.slave;
-        s.phase += s.inc;
+        s.phase += s.incUnits;
         s.slave += s.slaveInc;
 
-        const bool masterWrap = s.phase >= 1.0;
-        const Phase alphaSync = masterWrap ? (1.0 - masterOld) / s.inc : 2.0;
+        const bool masterWrap = s.phase >= kCycleUnits;
+        const Phase alphaSync = masterWrap ? (1.0 - phaseOf(masterOld)) / s.inc : 2.0;
 
         // The corrections of the step: no lambda that takes them by
         // reference, which a compiler may leave out of line and so keep them
@@ -7067,8 +7088,8 @@ private:
         if (masterWrap)
         {
             c = polySum(c, polySyncReset<Kind>(slaveOld, s.slaveInc, alphaSync));
-            s.phase -= 1.0;
-            s.slave = (s.phase / std::max(s.inc, 1e-12)) * s.slaveInc;
+            s.phase -= kCycleUnits;
+            s.slave = (phaseOf(s.phase) / std::max(s.inc, 1e-12)) * s.slaveInc;
             s.slave -= std::floor(s.slave);
         }
 
@@ -7139,11 +7160,15 @@ private:
             if (asked == asked)
             {
                 const T clamped = std::clamp(asked, T(0), nyquist_);
-                const Phase inc = toGrid(std::min(static_cast<Phase>(clamped) * invSampleRate_, 0.5));
+                // updatePhaseInc()'s increment, in units and on the grid.
+                const double units = std::min(static_cast<Phase>(clamped) * gridRate_, 0.5 * kGridUnits);
+                const auto du = static_cast<std::uint64_t>(static_cast<std::int64_t>(units + 0.5));
+                const Phase inc = phaseOf(du);
                 if (!(inc > 0.0)) [[unlikely]] break;
                 [[maybe_unused]] const Phase held = s.inc;
                 frequency = clamped;
                 s.inc = inc;
+                s.incUnits = du;
                 s.slaveInc = std::min(inc * ratio, 0.5);
                 if constexpr (Kind == kSyncTriangle || Kind == kSyncLine)
                 {
@@ -7165,6 +7190,7 @@ private:
         // What setFrequency() leaves besides (see renderMovingSync()).
         frequency_ = frequency;
         phaseInc_ = s.inc;
+        incUnits_ = s.incUnits;
         slaveInc_ = s.slaveInc;
         sawDelay_ = static_cast<T>(2.0 * s.inc * blepDelay_);
         if constexpr (Kind == kSyncLine) syncSquareDc_ = syncSquareDc(s.inc, s.slaveInc);
@@ -7311,7 +7337,7 @@ private:
     void reseedSlave() noexcept
     {
         const Phase r = slaveInc_ / std::max(phaseInc_, 1e-12);
-        slavePhase_ = phase_ * r;
+        slavePhase_ = phaseNow() * r;
         slavePhase_ -= std::floor(slavePhase_);
         clearCorrections();
         polyCarry_ = 0.0;
@@ -7451,23 +7477,41 @@ private:
         // can lower the sample rate afterwards (it re-clamps too), and the
         // T-cast Nyquist bound may round up by an ulp; polyBlep() and the
         // sync event logic both assume inc <= 0.5. The increment is kept on
-        // the phase grid (see toGrid()), which makes the accumulator exact.
+        // the phase grid (see toGrid()), which makes the accumulator exact:
+        // toGrid() of min(f / rate, 0.5) worked out in units, the scale
+        // gridRate_ the reciprocal of the rate times 2^52 exactly (the
+        // product is the double's times 2^52, the same bits), half a unit
+        // added exactly below 2^51 and the sum truncated.
         const Phase held = phaseInc_;
-        phaseInc_ = toGrid(std::min(static_cast<Phase>(frequency_) * invSampleRate_, 0.5));
+        const double units = std::min(static_cast<Phase>(frequency_) * gridRate_, 0.5 * kGridUnits);
+        const auto d = static_cast<std::uint64_t>(static_cast<std::int64_t>(units + 0.5));
+        incUnits_ = d;
+        phaseInc_ = phaseOf(d);
+        // Everything else a change of pitch does depends on the waveform or
+        // a mode, which the setters keep in one byte: a pitch that moves
+        // every sample on the PolyBLEP saw or pulse, or the sine, tests it
+        // and does nothing more.
+        if (pitchWork_ != 0) [[unlikely]] pitchWork(held);
+    }
+
+    /// pitchWork_'s bits: what updatePhaseInc() does besides the increment
+    /// (see refreshPitchWork()).
+    static constexpr std::uint8_t kWorkTriangle = 1;   ///< moveTriangle(), in line.
+    static constexpr std::uint8_t kWorkSawDelay = 2;   ///< sawDelay_, which the table saw reads.
+    static constexpr std::uint8_t kWorkRare = 4;       ///< Sync asked for, or sync or the sum of harmonics that may end (see rarePitchWork()).
+
+    /** @brief updatePhaseInc() past the increment, @p held the one before. */
+    DSPARK_OSC_INLINE void pitchWork(Phase held) noexcept
+    {
+        const std::uint8_t work = pitchWork_;
         // The saw's ramp delay (see nextMinBlepSample()), ready for both
         // render paths.
-        sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
+        if ((work & kWorkSawDelay) != 0) sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
         // The slave's values are only read under sync and are worked out,
-        // out of line, when it is asked for: without it (the usual case) a
-        // pitch that changes every sample pays for none of that. Likewise
-        // what ends with the pitch (sync that is no longer asked for, the
-        // sum of harmonics of the pitch held so far).
-        if (syncRatio_ > T(1.001)) updateSync();
-        else if (special_) [[unlikely]] endSpecial(held);
-        // The next sample may lie past an edge the last step crossed: its
-        // residual then takes that step's increment (see holdStep()).
-        if (stepWatch_ && phaseInc_ != held) watchStep(held);
-
+        // out of line, when it is asked for; likewise what ends with the
+        // pitch (sync that is no longer asked for, the sum of harmonics of
+        // the pitch held so far).
+        if ((work & kWorkRare) != 0) [[unlikely]] rarePitchWork(held);
         // Only the Triangle reads the normalization, and its solution would
         // otherwise run on every frequency change of every waveform: a voice
         // modulating its pitch per sample calls setFrequency() per sample.
@@ -7480,7 +7524,29 @@ private:
         // normalization. This function is inside setFrequency(), and that
         // inside its caller: what a change of pitch runs stays in line, the
         // rare parts behind calls.
-        if (waveform_ == Waveform::Triangle) moveTriangle(held);
+        if ((work & kWorkTriangle) != 0) moveTriangle(held);
+    }
+
+    /** @brief pitchWork() for sync asked for (updateSync()), or ending
+     *         (endSpecial()), out of line. */
+    DSPARK_NOINLINE void rarePitchWork(Phase held) noexcept
+    {
+        if (syncRatio_ > T(1.001)) updateSync(held);
+        else if (special_) endSpecial(held);
+    }
+
+    /** @brief pitchWork_ for the settings as they are: after every change of
+     *         the waveform, the correction, the sync ratio or special_ (see
+     *         refreshBlockPath() and setSyncRatio()). The ramp delay is
+     *         brought up to date with it. */
+    void refreshPitchWork() noexcept
+    {
+        std::uint8_t work = 0;
+        if (waveform_ == Waveform::Triangle) work |= kWorkTriangle;
+        if (waveform_ == Waveform::Saw && antiAliasing_ == AntiAliasing::MinBLEP) work |= kWorkSawDelay;
+        if (syncRatio_ > T(1.001) || syncOn_ || harmonic_) work |= kWorkRare;
+        pitchWork_ = work;
+        sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
     }
 
     /** @brief updatePhaseInc() for the Triangle: the normalization at the
@@ -7508,6 +7574,9 @@ private:
         {
             syncOn_ = false;
             special_ = false;
+            // The step into the next sample was the master's last (see
+            // stepUnits_).
+            stepUnits_ = unitsOnGrid(held);
             refreshBlockPath();
             refreshSyncPath();
             // The synced triangle steps its integrator one sample at a time.
@@ -7538,8 +7607,9 @@ private:
     }
 
     /** @brief The slave's increment, the synced square's DC and the sync state
-     *         for the current increment and ratio (see setSyncRatio()). */
-    DSPARK_NOINLINE void updateSync() noexcept
+     *         for the current increment and ratio (see setSyncRatio()), @p held
+     *         the increment before. */
+    DSPARK_NOINLINE void updateSync(Phase held) noexcept
     {
         // Sync that goes on, its pitch or its ratio moved: the slave's
         // increment alone changes, and the square's DC, which only the
@@ -7556,6 +7626,9 @@ private:
         const bool wasOn = syncOn_;
         syncOn_ = phaseInc_ > 0.0;
         special_ = syncOn_;
+        // Sync that ends at a pitch of zero: the step into the next sample
+        // was the master's last (see stepUnits_).
+        if (wasOn && !syncOn_) stepUnits_ = unitsOnGrid(held);
         refreshBlockPath();
         refreshSyncPath();
         // Clamp the slave below Nyquist like any oscillator frequency.
@@ -7807,7 +7880,30 @@ private:
     // Read or written on every sample: together at the front of the object,
     // in its first 64 bytes; the triangle's state (64 bytes of its own, see
     // TriangleStateOf) right after them.
-    Phase    phase_      = 0.0;
+    /// The phase in units of the grid (see toGrid()), below kCycleUnits
+    /// between samples (tableSample() stores it before its wrap, which
+    /// crossEdges() makes): an integer, so that the step from one sample to
+    /// the next is an integer sum, the chain a sample waits for.
+    std::uint64_t phaseUnits_ = 0;
+    std::uint64_t incUnits_ = 0;     ///< phaseInc_ in units of the grid: every writer of one writes both.
+    /// Two values never needed at once, in one place: without hard sync, in
+    /// units of the grid, the increment of the step into the next sample
+    /// wherever that sample lies past an edge by less than it, and wherever
+    /// not a value no greater than its distance past every edge. The
+    /// PolyBLEP residual of a sample past an edge takes it as the step that
+    /// crossed the edge, so a pitch that moves needs no test when it is set:
+    /// the samples that cross an edge and the sample after one write it,
+    /// and the increment itself is always a valid value for the sample one
+    /// step on (see restartStep()). Under hard sync and its PolyBLEP the
+    /// correction the next sample takes from the step before it (see
+    /// polySyncStep()), which the start of the sync (reseedSlave()),
+    /// reset() and setSyncAntiAliasing() set to zero, and whose end sets
+    /// the step again (see endSpecial()).
+    union
+    {
+        std::uint64_t stepUnits_ = 0;
+        Phase polyCarry_;
+    };
     Phase    phaseInc_   = 0.0;
     T        triNorm_    = T(4);
     T        sawDelay_   = T(0);     ///< 2 * increment * blepDelay_: the saw's ramp delay term.
@@ -7817,16 +7913,19 @@ private:
     int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
     bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
     bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).
-    std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).
-    std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit), in the last byte of that padding.
-    Waveform waveform_   = Waveform::Sine;
-    AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
-    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().
+    std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes.
+    std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit).
+    bool     special_    = false;    ///< Sync, the sum of harmonics or the linear triangle: getNextSample() takes nextSpecialSample().
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
-    bool     syncOn_     = false;
-    Phase    polySpan_   = 0.0;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop (in the padding before tri_).
+    std::uint8_t pitchWork_ = 0;     ///< What a change of pitch does besides the increment (see kWorkTriangle), kept by the setters.
     TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
+    Waveform waveform_   = Waveform::Sine;
+    AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
+    bool     syncOn_     = false;
+    Phase    polySpan_   = 0.0;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop.
+    std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
+    double   gridRate_ = kGridUnits / 48000.0;   ///< invSampleRate_ times kGridUnits (exact): a frequency to units of the grid.
 
     // Set up by prepare() and the setters.
     Phase    triEll_ = 1.0;          ///< -ln(1 - inc) / inc at triNormInc_: the PolyBLEP curve's decay (see updateTriNormAt()).
@@ -7845,33 +7944,13 @@ private:
     Phase    blepDelay_  = 0.0;      ///< MinBlepTable::dcDelay(), cached by prepare().
     Phase    perCycleInc_ = -1.0;    ///< Increment perCycle_ was computed for (cache key).
     Phase    perCycle_   = 0.0;      ///< 1 / increment (see samplesPerCycle()).
-    std::uint64_t blockUnits_ = 0;   ///< The phase in grid units as the last block left it.
-    Phase    blockPhase_ = 0.0;      ///< The phase blockUnits_ stands for (its key).
-    std::uint64_t blockIncUnits_ = 0;   ///< The increment in grid units as the last block took it.
-    Phase    blockInc_ = 0.0;        ///< The increment blockIncUnits_ stands for (its key).
-    std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
     std::uint64_t quietReach_ = kCycleUnits / 2;   ///< Half a stretch between discontinuities (see quietTableBlock()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
-    /// Two values never needed at once, in one place (the object stays
-    /// within its size): the increment of the last step while stepPending_
-    /// (see holdStep()), which only stands without hard sync and is written
-    /// before it is read; and under hard sync and its PolyBLEP the correction
-    /// the next sample takes from the step before it (see polySyncStep()),
-    /// which the start of the sync (reseedSlave()), reset() and
-    /// setSyncAntiAliasing() set to zero.
-    union
-    {
-        Phase stepInc_ = 0.0;
-        Phase polyCarry_;
-    };
     Phase    triBlend_   = 0.0;      ///< triangleBlendAt() at triAnchorInc_: the PolyBLEP triangle's kernel.
 
-    // A held step (see holdStep()) and a steady waveform as the sum of its
-    // harmonics (see enterHarmonic()): the flags together, the two counts
-    // of at most kMaxHarmonics in the bytes after them, then the others,
-    // with no padding between them.
-    bool     stepWatch_  = false;    ///< A PolyBLEP waveform played by itself: setFrequency() watches the step (see watchStep()).
-    bool     stepPending_ = false;   ///< The next sample is past an edge its last step crossed at stepInc_.
+    // A steady waveform as the sum of its harmonics (see enterHarmonic()):
+    // the flags together, the two counts of at most kMaxHarmonics in the
+    // bytes after them, then the others, with no padding between them.
     bool     harmonic_   = false;
     bool     harmOdd_    = false;    ///< The harmonics summed are the odd ones (see harmonicOdd()).
     bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.

@@ -3340,6 +3340,86 @@ namespace {
     return worst;
 }
 
+// The PolyBLEP pulse of a pitch that jumps between some samples and a width
+// that jumps between others (never both between the same two samples), so
+// that the falling edge often lands just behind the phase: the largest
+// difference from the waveform with edgeStepResidual() at the phases and
+// widths it takes, played sample by sample (`blocks` false) or by
+// processBlock() in blocks of 1 to 16 samples between the changes. An edge
+// the width places takes the step into the sample as its quotient, as one
+// a step crosses. `placed` counts the samples whose falling edge the width
+// has just placed behind the phase by less than that step.
+[[nodiscard]] double widthStepError(bool blocks, long& placed)
+{
+    using Osc = Oscillator<double>;
+    Osc played, traced;
+    Osc* const both[] = { &played, &traced };
+    for (Osc* o : both)
+    {
+        o->prepare(48000.0);
+        o->setWaveform(Osc::Waveform::Square);
+        o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+        o->setPulseWidth(0.5);
+        o->setFrequency(440.0);
+        o->reset();
+    }
+    constexpr size_t kN = 30000;
+    std::vector<double> out(kN), width(kN), ph(kN + 1);
+    std::vector<char> moved(kN, 0);
+    std::uint64_t seed = 0xD1B54A32D192ED03ull;
+    const auto draw = [&seed] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<double>(seed >> 11) * 0x1p-53;
+    };
+    double w = 0.5;
+    size_t i = 0;
+    while (i < kN)
+    {
+        // A pitch from 50 Hz to 12 kHz, or a width from 0.05 to 0.95.
+        if (draw() < 0.4)
+        {
+            const double f = 50.0 * std::exp2(7.9 * draw());
+            played.setFrequency(f);
+            traced.setFrequency(f);
+        }
+        else
+        {
+            w = 0.05 + 0.9 * draw();
+            played.setPulseWidth(w);
+            traced.setPulseWidth(w);
+            moved[i] = 1;
+        }
+        const size_t m = std::min(kN - i, static_cast<size_t>(1.0 + 16.0 * draw()));
+        for (size_t k = i; k < i + m; ++k)
+        {
+            ph[k] = traced.getPhase();
+            width[k] = w;
+            out[k] = traced.getNextSample();
+        }
+        // The phases are the per-sample path's; in blocks the samples are
+        // processBlock()'s.
+        if (blocks) played.processBlock(out.data() + i, m);
+        i += m;
+    }
+    ph[kN] = traced.getPhase();
+    const auto wrap = [](double x) { return (x < 0.0) ? x + 1.0 : x; };
+    double worst = 0.0;
+    for (size_t k = 1; k < kN; ++k)
+    {
+        const double x = ph[k];
+        const double own = wrap(ph[k + 1] - x);
+        const double in = wrap(x - ph[k - 1]);
+        const double wk = width[k];
+        double half = x + (1.0 - wk);
+        if (half >= 1.0) half -= 1.0;
+        if (moved[k] != 0 && half < in) ++placed;
+        const double want = ((x < wk) ? 1.0 : -1.0) + edgeStepResidual(x, own, in) - edgeStepResidual(half, own, in)
+                            - (2.0 * wk - 1.0);
+        worst = std::max(worst, std::abs(out[k] - want));
+    }
+    return worst;
+}
+
 } // namespace
 
 // Under a pitch that moves, the sample just past an edge takes its PolyBLEP
@@ -3370,6 +3450,33 @@ DSPARK_TEST(Oscillator_moving_pitch_takes_the_edge_from_the_step_that_crossed_it
     std::cout << "  moving pitch at the edges, worst against the direct residual: " << worst << " (" << crossed
               << " samples past an edge after a jump)\n";
     EXPECT_GT(crossed, 100L);
+    EXPECT_LT(worst, 1e-12);
+}
+
+// A width that moves the falling edge to just behind the phase places it
+// for the next sample as a step would have crossed it: the residual takes
+// the quotient of the step into that sample, the increment kept since the
+// last change of pitch, however many samples back that change was. Per
+// sample and in blocks, on both kernel sets, against the residual worked out
+// directly.
+DSPARK_TEST(Oscillator_pulse_width_places_the_edge_with_the_step_into_the_sample)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    static constexpr bool kWide[] = { true, false };
+    static constexpr bool kBlocks[] = { false, true };
+    double worst = 0.0;
+    long placed = 0;
+    for (const bool vectorWide : kWide)
+    {
+        simd::setRuntimeDispatch(vectorWide && dispatch);
+        for (const bool blocks : kBlocks)
+            worst = std::max(worst, widthStepError(blocks, placed));
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  widths that place the edge, worst against the direct residual: " << worst << " (" << placed
+              << " samples with the edge just placed behind the phase)
+";
+    EXPECT_GT(placed, 40L);
     EXPECT_LT(worst, 1e-12);
 }
 

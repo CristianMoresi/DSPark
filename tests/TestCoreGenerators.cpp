@@ -3474,8 +3474,7 @@ DSPARK_TEST(Oscillator_pulse_width_places_the_edge_with_the_step_into_the_sample
     }
     simd::setRuntimeDispatch(dispatch);
     std::cout << "  widths that place the edge, worst against the direct residual: " << worst << " (" << placed
-              << " samples with the edge just placed behind the phase)
-";
+              << " samples with the edge just placed behind the phase)\n";
     EXPECT_GT(placed, 40L);
     EXPECT_LT(worst, 1e-12);
 }

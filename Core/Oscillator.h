@@ -980,28 +980,33 @@ private:
         if constexpr (W == Waveform::Sine)
         {
             phaseUnits_ = (u + d) & (kCycleUnits - 1);
-            return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
+            return static_cast<T>(fastSin(sineArg(u)));
         }
         else if constexpr (W == Waveform::Saw)
         {
             // The residual before the wrap with the wrap itself; the one
-            // after it from the step kept.
+            // after it from the step kept. The two never meet: a step that
+            // wraps starts at half a cycle or more, past every step kept.
             const std::uint64_t s = stepUnits_;
-            std::uint64_t next = u + d;
-            Phase residual = 0.0;
+            const std::uint64_t next = u + d;
             if (next >= kCycleUnits) [[unlikely]]
             {
-                next -= kCycleUnits;
+                const std::uint64_t wrapped = next - kCycleUnits;
+                phaseUnits_ = wrapped;
                 stepUnits_ = d;
-                if (d >= kLeastWhole) residual = blepBeforeOwn(phaseOf(u), next, phaseInc_);
+                const Phase residual = (d >= kLeastWhole) ? blepBeforeOwn(phaseOf(u), wrapped, phaseInc_) : 0.0;
+                return static_cast<T>(2.0 * phaseOf(u) - 1.0 - residual);
             }
             phaseUnits_ = next;
             if (u < s) [[unlikely]]
             {
-                residual = (s >= kLeastWhole) ? blepAfter(phaseOf(u) / phaseOf(s)) : 0.0;
+                const Phase residual = (s >= kLeastWhole) ? blepAfter(phaseOf(u) / phaseOf(s)) : 0.0;
                 stepUnits_ = d;
+                return static_cast<T>(2.0 * phaseOf(u) - 1.0 - residual);
             }
-            return static_cast<T>(2.0 * phaseOf(u) - 1.0 - residual);
+            // Clear of both: the ramp from the integer, rounded once (the
+            // same sample as 2 ph - 1 rounded to T).
+            return rampOf(u);
         }
         else
         {
@@ -1017,6 +1022,12 @@ private:
             const std::uint64_t hNext = (next - e) & (kCycleUnits - 1);
             if ((u < s) | (next < d) | (h < s) | (hNext < d)) [[unlikely]]
             {
+                // With the step kept at the increment (a held pitch) the
+                // formula of a held pitch, which takes the increment for
+                // both: the step into the sample where it lies past an edge
+                // by less than that, and where not none applies (see
+                // stepUnits_). The step stays as it is.
+                if (s == d) return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
                 stepUnits_ = d;
                 return movingPolyValue<W>(u, next, movingReach(d), movingReach(s), movingPulse());
             }
@@ -1063,10 +1074,15 @@ private:
     {
         const std::uint64_t s = stepUnits_;
         const std::uint64_t d = incUnits_;
-        stepUnits_ = d;
         const Phase ph = phaseOf(u);
         const Phase inc = phaseInc_;
-        if (s != d) [[unlikely]] return triangleStepSample(ph, inc, phaseOf(s));
+        if (s != d) [[unlikely]]
+        {
+            stepUnits_ = d;
+            return triangleStepSample(ph, inc, phaseOf(s));
+        }
+        // A held pitch leaves the step as it is: no store for the next
+        // sample's test to wait for.
         return triangleValueHeld(ph, inc);
     }
 
@@ -2472,8 +2488,30 @@ private:
      *         MSVC. */
     [[nodiscard]] DSPARK_OSC_OUTLINE T nextPlainEdge() noexcept
     {
+        // A step kept at another increment than the block's: the sample
+        // that settles it (see renderQuiet() and renderPolySettled()).
+        if (stepUnits_ != incUnits_) [[unlikely]] return nextSteppedEdge();
+        // Every other step of a block takes the increment: the formula of a
+        // held pitch, which leaves the step as it is.
+        const std::uint64_t u = phaseUnits_;
+        phaseUnits_ = (u + incUnits_) & (kCycleUnits - 1);
+        const Phase ph = phaseOf(u);
         // The cases in this order: Clang lays out the blocks, and keeps the
         // triangle's in line, by it.
+        switch (waveform_)
+        {
+            case Waveform::Sine:     return static_cast<T>(fastSin(sineArg(u)));
+            case Waveform::Saw:      return plainValue<Waveform::Saw>(ph, phaseInc_, pulseWidth_, pulseDc_);
+            case Waveform::Square:   return plainValue<Waveform::Square>(ph, phaseInc_, pulseWidth_, pulseDc_);
+            case Waveform::Triangle: return triangleValueHeld(ph, phaseInc_);
+        }
+        return T(0);
+    }
+
+    /** @brief nextPlainEdge() for a sample whose step kept is not the
+     *         increment: getNextSample()'s formula, out of line. */
+    [[nodiscard]] DSPARK_NOINLINE T nextSteppedEdge() noexcept
+    {
         switch (waveform_)
         {
             case Waveform::Sine:     return plainSample<Waveform::Sine>();
@@ -2529,21 +2567,14 @@ private:
             stepUnits_ = incUnits_;
         }
         n = std::min(n, kQuietCap);
+        // How many samples the stretch takes is decided on the phase in
+        // units where that can be (exact): the next block's start then waits
+        // for an integer sum alone, and the phase in double only feeds the
+        // samples written.
         const std::uint64_t u = phaseUnits_;
-        const Phase ph = phaseOf(u);
+        const std::uint64_t d = incUnits_;
         const Phase inc = phaseInc_;
         size_t q = 0;
-
-        // The stretch of a PolyBLEP square whose corrections are all zero:
-        // phases at least one increment (and the guard) from both edges.
-        const auto polyZone = [&](Phase edge, Phase& level) noexcept -> size_t {
-            const Phase margin = inc + kPolyGuard;
-            Phase limit;
-            if (ph >= margin && ph < edge - margin)            { limit = edge - margin; level = 1.0; }
-            else if (ph >= edge + margin && ph < 1.0 - margin) { limit = 1.0 - margin;  level = -1.0; }
-            else return 0;
-            return 1 + quietAdvances(ph, inc, limit, n - 1);
-        };
 
         switch (waveform_)
         {
@@ -2553,15 +2584,17 @@ private:
             case Waveform::Saw:
                 // Past the rising correction (phase < increment); the
                 // falling one begins where the advance would wrap.
-                if (!(inc < 1e-10) && ph < inc) return 0;
-                q = quietAdvances(ph, inc, 1.0, n);
-                detail::rampBlock(out, static_cast<int>(q), 2.0 * ph - 1.0, 2.0 * inc);
+                if (d >= kLeastWhole && u < d) return 0;
+                // The usual case of a short block: all of it fits (the test
+                // quietAdvances() makes first, here in units).
+                q = (u + n * d < kCycleUnits) ? n : quietAdvances(phaseOf(u), inc, 1.0, n);
+                detail::rampBlock(out, static_cast<int>(q), 2.0 * phaseOf(u) - 1.0, 2.0 * inc);
                 break;
 
             case Waveform::Square:
             {
                 Phase level = 0.0;
-                q = polyZone(fallingEdge(), level);
+                q = quietZone(u, d, n, fallingEdge(), level);
                 // Short runs at any pitch worth a block: written in place,
                 // with no kernel to call.
                 std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
@@ -2571,7 +2604,7 @@ private:
             case Waveform::Triangle:
             {
                 Phase level = 0.0;
-                q = polyZone(0.5, level);
+                q = quietZone(u, d, n, 0.5, level);
                 if (q == 0) break;
                 TriangleRun tri(tri_);
                 triangleRun(tri, out, 0, static_cast<int>(q), inc, triNorm_, inc > kTriangleSingleInc,
@@ -2581,8 +2614,59 @@ private:
             }
         }
         // No step of these crosses an edge: the sum stays below a cycle.
-        phaseUnits_ = u + static_cast<std::uint64_t>(q) * incUnits_;
+        phaseUnits_ = u + static_cast<std::uint64_t>(q) * d;
         return q;
+    }
+
+    /**
+     * @brief renderQuiet()'s stretch of a PolyBLEP pulse or triangle whose
+     *        corrections are all zero, from the grid units @p u at @p d a
+     *        step, at most @p n > 0 samples: phases at least one increment
+     *        (and the guard) from both edges, @p edge the falling one. Its
+     *        level goes to @p level.
+     *
+     * The n samples whole are tested first on the phase in units, against
+     * bounds rounded inward, so that a stretch they take in is taken in by
+     * the comparisons in double too: the usual case of a short block,
+     * decided with no conversion of the phase. Otherwise the comparisons in
+     * double decide (see quietAdvances()).
+     */
+    [[nodiscard]] DSPARK_OSC_INLINE size_t quietZone(std::uint64_t u, std::uint64_t d, size_t n, Phase edge,
+                                                     Phase& level) const noexcept
+    {
+        const Phase inc = phaseInc_;
+        const Phase margin = inc + kPolyGuard;
+        const Phase highTop = edge - margin;
+        const Phase lowBottom = edge + margin;
+        const Phase lowTop = 1.0 - margin;
+        // The units of the n-th sample's phase; each bound's units truncated
+        // (none is negative where it is converted): a phase above the units
+        // of a lower bound lies above the bound, one below those of an upper
+        // bound lies below it.
+        const std::uint64_t last = u + static_cast<std::uint64_t>(n - 1) * d;
+        if (u > unitsBelow(margin) && highTop > 0.0 && last < unitsBelow(highTop))
+        {
+            level = 1.0;
+            return n;
+        }
+        if (u > unitsBelow(lowBottom) && lowTop > 0.0 && last < unitsBelow(lowTop))
+        {
+            level = -1.0;
+            return n;
+        }
+        const Phase ph = phaseOf(u);
+        Phase limit;
+        if (ph >= margin && ph < highTop)         { limit = highTop; level = 1.0; }
+        else if (ph >= lowBottom && ph < lowTop)  { limit = lowTop;  level = -1.0; }
+        else return 0;
+        return 1 + quietAdvances(ph, inc, limit, n - 1);
+    }
+
+    /** @brief The units of the grid at or below a phase @p x at least zero
+     *         (and below two cycles): truncated. */
+    [[nodiscard]] static DSPARK_OSC_INLINE std::uint64_t unitsBelow(Phase x) noexcept
+    {
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(x * kGridUnits));
     }
 
 public:
@@ -2754,7 +2838,11 @@ private:
     {
         if (freq != freq) return;
         frequency_ = std::clamp(freq, T(0), nyquist_);
-        setIncrement(toGrid(std::min(static_cast<Phase>(frequency_) * invSampleRate_, 0.5)));
+        // updatePhaseInc()'s increment, in units and on the grid.
+        const double units = std::min(static_cast<Phase>(frequency_) * gridRate_, 0.5 * kGridUnits);
+        const auto du = static_cast<std::uint64_t>(static_cast<std::int64_t>(units + 0.5));
+        incUnits_ = du;
+        phaseInc_ = phaseOf(du);
         sawDelay_ = static_cast<T>(2.0 * phaseInc_ * blepDelay_);
         if constexpr (W == Waveform::Triangle) updateTriNormAt(phaseInc_, false);
     }
@@ -2903,7 +2991,7 @@ private:
             std::uint64_t u = phaseUnits_;
             for (int k = 0; k < count; ++k)
             {
-                out[i + k] = static_cast<T>(fastSin(phaseOf(u) * twoPi<Phase>));
+                out[i + k] = static_cast<T>(fastSin(sineArg(u)));
                 u = (u + du[k]) & kMask;
             }
             phaseUnits_ = u;
@@ -4191,17 +4279,17 @@ private:
      *         return, the phase kept in a register from one to the next. */
     DSPARK_NOINLINE void renderSine(T* out, size_t n) noexcept
     {
-        Phase ph = phaseNow();
-        const Phase inc = phaseInc_;
+        // The phase in units, an integer sum and a mask a sample: a block
+        // starts and ends on the phase as it is kept, with no conversion
+        // between blocks in the chain the next block waits for.
+        std::uint64_t u = phaseUnits_;
+        const std::uint64_t d = incUnits_;
         for (size_t i = 0; i < n; ++i)
         {
-            const Phase now = ph;
-            Phase next = ph + inc;
-            if (next >= 1.0) [[unlikely]] next -= 1.0;
-            ph = next;
-            out[i] = static_cast<T>(fastSin(now * twoPi<Phase>));
+            out[i] = static_cast<T>(fastSin(sineArg(u)));
+            u = (u + d) & (kCycleUnits - 1);
         }
-        phaseUnits_ = unitsOf(ph);
+        phaseUnits_ = u;
     }
 
     /**
@@ -4879,6 +4967,18 @@ private:
 
     /** @brief The phase as a double on the grid (exact). */
     [[nodiscard]] Phase phaseNow() const noexcept { return phaseOf(phaseUnits_); }
+
+    /// Two pi a unit of the grid: two pi times 2^-52, exact.
+    static constexpr Phase kTwoPiPerUnit = twoPi<Phase> / kGridUnits;
+
+    /** @brief The sine's argument at the grid units @p u, below a cycle:
+     *         the phase times two pi in one product, the same double as
+     *         phaseOf(u) * twoPi (the phase and the factor are exact, so both
+     *         round the same product once). */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase sineArg(std::uint64_t u) noexcept
+    {
+        return static_cast<Phase>(static_cast<std::int64_t>(u)) * kTwoPiPerUnit;
+    }
 
     /** @brief The step into the next sample after a new stream or a change
      *         of the waveform or the correction: the increment as it is
@@ -5991,17 +6091,28 @@ private:
         return u;
     }
 
-    /** @brief getNextSample() for the linear triangle under PolyBLEP: the
-     *         residual past a corner from the step into the sample (see
-     *         stepUnits_), which this path keeps on every sample. */
+    /** @brief getNextSample() for the linear triangle under PolyBLEP: within
+     *         a step of a corner, before it or past it by less than the step
+     *         into the sample (see plainTriangleOf()), lineValueStep() with
+     *         the step kept (see stepUnits_), which the sample then sets to
+     *         its own increment; elsewhere the segment alone, which is what
+     *         lineValueStep() gives there, bit for bit. */
     [[nodiscard]] DSPARK_OSC_INLINE T linePlainSample() noexcept
     {
         const std::uint64_t u = phaseUnits_;
         const std::uint64_t d = incUnits_;
-        const std::uint64_t s = stepUnits_;
         phaseUnits_ = (u + d) & (kCycleUnits - 1);
-        stepUnits_ = d;
-        return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseOf(s)));
+        // The phase within its half (exact): the distance past the corner
+        // behind it.
+        const std::uint64_t r = u & (kHalfCycleUnits - 1);
+        if ((r < stepUnits_) | (r >= kHalfCycleUnits - d)) [[unlikely]]
+        {
+            // A held pitch leaves the step as it is (see triangleEdgeValue()).
+            const std::uint64_t s = stepUnits_;
+            if (s != d) [[unlikely]] stepUnits_ = d;
+            return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseOf(s)));
+        }
+        return static_cast<T>(lineNaive(phaseOf(u)));
     }
 
     /// The whole samples of MinBlepTable::dcDelay() (3.10 samples), which
@@ -7885,7 +7996,6 @@ private:
     /// crossEdges() makes): an integer, so that the step from one sample to
     /// the next is an integer sum, the chain a sample waits for.
     std::uint64_t phaseUnits_ = 0;
-    std::uint64_t incUnits_ = 0;     ///< phaseInc_ in units of the grid: every writer of one writes both.
     /// Two values never needed at once, in one place: without hard sync, in
     /// units of the grid, the increment of the step into the next sample
     /// wherever that sample lies past an edge by less than it, and wherever
@@ -7905,6 +8015,12 @@ private:
         Phase polyCarry_;
     };
     Phase    phaseInc_   = 0.0;
+    /// phaseInc_ in units of the grid: every writer of one writes both. Not
+    /// next to phaseUnits_: a compiler may load two neighbours that are
+    /// added with one 16-byte load (GCC on x64 did), which the two 8-byte
+    /// stores of the sample before (the setter's and the phase's) cannot
+    /// forward to, a stall on every sample.
+    std::uint64_t incUnits_ = 0;
     T        triNorm_    = T(4);
     T        sawDelay_   = T(0);     ///< 2 * increment * blepDelay_: the saw's ramp delay term.
     T        pulseWidth_ = T(0.5);   ///< Square duty cycle (setPulseWidth()).

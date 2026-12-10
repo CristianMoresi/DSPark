@@ -979,7 +979,7 @@ private:
         const std::uint64_t d = incUnits_;
         if constexpr (W == Waveform::Sine)
         {
-            phaseUnits_ = (u + d) & (kCycleUnits - 1);
+            phaseUnits_ = wrapUnits(u + d);
             return static_cast<T>(fastSin(sineArg(u)));
         }
         else if constexpr (W == Waveform::Saw)
@@ -989,9 +989,9 @@ private:
             // wraps starts at half a cycle or more, past every step kept.
             const std::uint64_t s = stepUnits_;
             const std::uint64_t next = u + d;
-            if (next >= kCycleUnits) [[unlikely]]
+            if (pastCycle(next)) [[unlikely]]
             {
-                const std::uint64_t wrapped = next - kCycleUnits;
+                const std::uint64_t wrapped = wrapUnits(next);
                 phaseUnits_ = wrapped;
                 stepUnits_ = d;
                 const Phase residual = (d >= kLeastWhole) ? blepBeforeOwn(phaseOf(u), wrapped, phaseInc_) : 0.0;
@@ -1016,11 +1016,14 @@ private:
             // units by less than one: ahead of the test, never behind).
             const std::uint64_t s = stepUnits_;
             const std::uint64_t e = edgeUnits_;
-            const std::uint64_t next = (u + d) & (kCycleUnits - 1);
+            const std::uint64_t next = wrapUnits(u + d);
             phaseUnits_ = next;
             const std::uint64_t h = (u - e) & (kCycleUnits - 1);
             const std::uint64_t hNext = (next - e) & (kCycleUnits - 1);
-            if ((u < s) | (next < d) | (h < s) | (hNext < d)) [[unlikely]]
+            // At a held pitch from a sixteenth of a cycle up, the formula of
+            // a held pitch for every sample (see kDenseShift).
+            const bool dense = ((d >> kDenseShift) != 0) & (s == d);
+            if (dense | (u < s) | (next < d) | (h < s) | (hNext < d)) [[unlikely]]
             {
                 // With the step kept at the increment (a held pitch) the
                 // formula of a held pitch, which takes the increment for
@@ -1052,15 +1055,15 @@ private:
     {
         const std::uint64_t u = phaseUnits_;
         const std::uint64_t d = incUnits_;
-        phaseUnits_ = (u + d) & (kCycleUnits - 1);
+        phaseUnits_ = wrapUnits(u + d);
         // The phase within its half (exact).
-        const std::uint64_t r = u & (kHalfCycleUnits - 1);
-        if ((r < stepUnits_) | (r >= kHalfCycleUnits - d)) [[unlikely]]
+        const std::uint64_t r = withinHalf(u);
+        if ((r < stepUnits_) | nearHalfEnd(r, d)) [[unlikely]]
         {
             if constexpr (Apart) return triangleEdgeSample(u);
             else return triangleEdgeValue(u);
         }
-        return triangleOutOf((u < kHalfCycleUnits) ? 1.0 : -1.0, 0.0, phaseInc_, triNorm_, tri_);
+        return triangleOutOf(firstHalf(u) ? 1.0 : -1.0, 0.0, phaseInc_, triNorm_, tri_);
     }
 
     /** @brief triangleEdgeValue() out of line (see DSPARK_OSC_EDGE_APART). */
@@ -4279,18 +4282,51 @@ private:
      *         return, the phase kept in a register from one to the next. */
     DSPARK_NOINLINE void renderSine(T* out, size_t n) noexcept
     {
-        // The phase in units, an integer sum and a mask a sample: a block
-        // starts and ends on the phase as it is kept, with no conversion
-        // between blocks in the chain the next block waits for.
-        std::uint64_t u = phaseUnits_;
+        const std::uint64_t u0 = phaseUnits_;
         const std::uint64_t d = incUnits_;
-        for (size_t i = 0; i < n; ++i)
+        if constexpr (kSineUnitsLoop)
         {
-            out[i] = static_cast<T>(fastSin(sineArg(u)));
-            u = (u + d) & (kCycleUnits - 1);
+            // The phase in units, an integer sum and a mask a sample.
+            std::uint64_t u = u0;
+            for (size_t i = 0; i < n; ++i)
+            {
+                out[i] = static_cast<T>(fastSin(sineArg(u)));
+                u = (u + d) & (kCycleUnits - 1);
+            }
+            phaseUnits_ = u;
         }
-        phaseUnits_ = u;
+        else
+        {
+            // The phase the next block starts from by one product and sum
+            // (n d wraps modulo 2^64, a multiple of the cycle): the chain
+            // from one block to the next holds no conversion. The samples
+            // take the phase in double, as getNextSample() had it: on the
+            // grid, every sum and wrap exact, the same phases.
+            phaseUnits_ = (u0 + static_cast<std::uint64_t>(n) * d) & (kCycleUnits - 1);
+            Phase ph = phaseOf(u0);
+            const Phase inc = phaseInc_;
+            for (size_t i = 0; i < n; ++i)
+            {
+                const Phase now = ph;
+                Phase next = ph + inc;
+                if (next >= 1.0) [[unlikely]] next -= 1.0;
+                ph = next;
+                out[i] = static_cast<T>(fastSin(now * twoPi<Phase>));
+            }
+        }
     }
+
+    /// Whether renderSine() keeps the phase in units in its loop (an
+    /// integer sum and a conversion a sample) or in double (a sum, a
+    /// comparison and a product). Measured in blocks of 16 to 512: in
+    /// units 0.86 to 0.88 of the double loop's time with GCC on arm64,
+    /// 1.01 to 1.06 with GCC on x86-64 with and without AVX2 and 1.04 to
+    /// 1.05 with MSVC.
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr bool kSineUnitsLoop = true;
+#else
+    static constexpr bool kSineUnitsLoop = false;
+#endif
 
     /**
      * @brief Rounds a phase or an increment in [0, 1] to the phase grid.
@@ -4321,6 +4357,65 @@ private:
     /// Half a cycle: the PolyBLEP triangle's corners lie at the start of
     /// each half.
     static constexpr std::uint64_t kHalfCycleUnits = kCycleUnits / 2;
+    /// The shift that leaves a nonzero value from increments of a sixteenth
+    /// of a cycle up: there most samples of the pulse and the linear
+    /// triangle lie within a step of an edge (a quarter of them from a
+    /// sixteenth on, all of them from a quarter), and a sample at a held
+    /// pitch takes the formula of a held pitch with no test of the edges
+    /// first, as main's did. Below, the test spares that formula on most
+    /// samples. A shift rather than a comparison: no 64-bit constant.
+    static constexpr int kDenseShift = 48;
+    /// Whether the arithmetic of a sample on the grid units (the paths a
+    /// caller's loop inlines) takes forms with no 64-bit constant: one bit
+    /// cleared or tested where a mask or a comparison with a power of two
+    /// would load a constant of ten bytes. With MSVC the loop that calls
+    /// getNextSample() kept five such constants in registers the calls
+    /// clobber and loaded them again after every sample of every waveform;
+    /// GCC loaded them in each waveform's code, every sample. On arm64 each
+    /// is one instruction, a logical immediate or a move.
+#if defined(__x86_64__) || defined(_M_X64)
+    static constexpr bool kUnitBits = true;
+#else
+    static constexpr bool kUnitBits = false;
+#endif
+
+    /** @brief The sum @p x of a phase and an increment (below two cycles)
+     *         wrapped to the cycle. */
+    [[nodiscard]] static DSPARK_OSC_INLINE std::uint64_t wrapUnits(std::uint64_t x) noexcept
+    {
+        if constexpr (kUnitBits) return x & ~kCycleUnits;
+        else return x & (kCycleUnits - 1);
+    }
+
+    /** @brief Whether the sum @p x (below two cycles) reaches the cycle. */
+    [[nodiscard]] static DSPARK_OSC_INLINE bool pastCycle(std::uint64_t x) noexcept
+    {
+        if constexpr (kUnitBits) return (x & kCycleUnits) != 0;
+        else return x >= kCycleUnits;
+    }
+
+    /** @brief The phase @p u (below a cycle) within its half. */
+    [[nodiscard]] static DSPARK_OSC_INLINE std::uint64_t withinHalf(std::uint64_t u) noexcept
+    {
+        if constexpr (kUnitBits) return u & ~kHalfCycleUnits;
+        else return u & (kHalfCycleUnits - 1);
+    }
+
+    /** @brief Whether the phase @p u (below a cycle) lies in the first half. */
+    [[nodiscard]] static DSPARK_OSC_INLINE bool firstHalf(std::uint64_t u) noexcept
+    {
+        if constexpr (kUnitBits) return (u & kHalfCycleUnits) == 0;
+        else return u < kHalfCycleUnits;
+    }
+
+    /** @brief Whether @p r, within a half, lies the step @p d (at most half a
+     *         cycle) or less before the half's end: r + d stays below a cycle. */
+    [[nodiscard]] static DSPARK_OSC_INLINE bool nearHalfEnd(std::uint64_t r, std::uint64_t d) noexcept
+    {
+        if constexpr (kUnitBits) return ((r + d) & kHalfCycleUnits) != 0;
+        else return r >= kHalfCycleUnits - d;
+    }
+
     /// polyBlep()'s least increment in units of the grid: an increment below
     /// it has no residual (see polyLoopUnits()).
     static constexpr double kLeastUnits = 1e-10 * kGridUnits;
@@ -6101,18 +6196,30 @@ private:
     {
         const std::uint64_t u = phaseUnits_;
         const std::uint64_t d = incUnits_;
-        phaseUnits_ = (u + d) & (kCycleUnits - 1);
+        const std::uint64_t s = stepUnits_;
+        phaseUnits_ = wrapUnits(u + d);
         // The phase within its half (exact): the distance past the corner
-        // behind it.
-        const std::uint64_t r = u & (kHalfCycleUnits - 1);
-        if ((r < stepUnits_) | (r >= kHalfCycleUnits - d)) [[unlikely]]
+        // behind it. At a held pitch from a sixteenth of a cycle up, the
+        // formula of a held pitch for every sample (see kDenseShift).
+        const std::uint64_t r = withinHalf(u);
+        const bool dense = ((d >> kDenseShift) != 0) & (s == d);
+        if (dense | (r < s) | nearHalfEnd(r, d)) [[unlikely]]
         {
-            // A held pitch leaves the step as it is (see triangleEdgeValue()).
-            const std::uint64_t s = stepUnits_;
-            if (s != d) [[unlikely]] stepUnits_ = d;
-            return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseOf(s)));
+            // A held pitch leaves the step as it is (see triangleEdgeValue()),
+            // and takes the increment for it as it is.
+            if (s != d) [[unlikely]] return lineStepSample(u);
+            return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseInc_));
         }
         return static_cast<T>(lineNaive(phaseOf(u)));
+    }
+
+    /** @brief linePlainSample() next to a corner after a change of pitch, at
+     *         the grid units @p u the phase had: out of line. */
+    DSPARK_NOINLINE T lineStepSample(std::uint64_t u) noexcept
+    {
+        const std::uint64_t s = stepUnits_;
+        stepUnits_ = incUnits_;
+        return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseOf(s)));
     }
 
     /// The whole samples of MinBlepTable::dcDelay() (3.10 samples), which

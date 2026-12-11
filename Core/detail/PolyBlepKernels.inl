@@ -342,7 +342,7 @@ inline std::uint64_t movingUnitAny(F v, double scale) noexcept
 }
 
 #if !defined(DSPARK_SIMD_NEON)
-/// The least, the largest and the sum of a register's lanes.
+/// The least and the largest of a register's lanes.
 inline float movingLeastOf(__m128 v) noexcept
 {
     v = _mm_min_ps(v, _mm_movehl_ps(v, v));
@@ -353,14 +353,8 @@ inline float movingMostOf(__m128 v) noexcept
     v = _mm_max_ps(v, _mm_movehl_ps(v, v));
     return _mm_cvtss_f32(_mm_max_ss(v, _mm_shuffle_ps(v, v, 1)));
 }
-inline float movingSumOf(__m128 v) noexcept
-{
-    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
-    return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 1)));
-}
 inline double movingLeastOf(__m128d v) noexcept { return _mm_cvtsd_f64(_mm_min_sd(v, _mm_unpackhi_pd(v, v))); }
 inline double movingMostOf(__m128d v) noexcept { return _mm_cvtsd_f64(_mm_max_sd(v, _mm_unpackhi_pd(v, v))); }
-inline double movingSumOf(__m128d v) noexcept { return _mm_cvtsd_f64(_mm_add_sd(v, _mm_unpackhi_pd(v, v))); }
 
 /// movingUnitAny() of a register of two products y (already rounded) in
 /// SSE2, which has no truncation to 64-bit integers: the integer nearest to
@@ -378,19 +372,24 @@ inline __m128i movingUnitsOf(__m128d y, __m128d half, __m128d magic, __m128i mag
 /**
  * @brief movingUnitAny() of each frequency f[0 .. n) (n at least one) into
  *        du[0 .. n), several at a time, and the least (`lo`) and the largest
- *        (`hi`) of the frequencies. False where one of them may be NaN (`lo`
- *        and `hi` then mean nothing).
+ *        (`hi`) of the frequencies. False requests the scalar path for a
+ *        possible NaN or for a step below one grid unit on NEON.
  *
- * For a frequency in range the units are movingUnitOf()'s, bit for bit: the
- * sum of one half and the rounded product truncated by a rounding toward
- * zero (AVX2), by the conversion's own (NEON, which saturates), and in SSE2
- * as movingUnitsOf() does. On NEON the unsigned minimum of the input bits
+ * For accepted frequencies the units are movingUnitOf()'s, bit for bit.
+ * AVX2 rounds the sum of one half and the rounded product toward zero,
+ * SSE2 uses movingUnitsOf(). NEON rounds the product to the nearest
+ * integer with ties up. For a nonnegative product up to half a cycle
+ * this agrees except at the double just below 0.5, where adding 0.5
+ * rounds to 1 before truncation. Leave steps that small to the caller.
+ * On NEON the unsigned minimum of the input bits
  * with the bits of the positive limit @p top keeps the conversion in range
  * even on rejected lanes. The sign bit puts a negative value above the
  * limit in this comparison.
- * The least and largest use the original inputs and carry a NaN on; on x86
- * they pass one over, and the sum of the frequencies, NaN with any of them,
- * tells it (also, and harmlessly, with infinities of both signs). Narrow
+ * The least and largest use the original inputs. On x86 they may skip a
+ * NaN. An unordered comparison returns all ones (itself a quiet NaN) for a
+ * NaN in either operand. Comparing each new register with the last result
+ * keeps every lane that saw a NaN without summing pitches that can overflow.
+ * Doubles are bounded before scaling. Narrow
  * keeps the AVX2 copy to 128-bit registers, for code MSVC builds without
  * /arch:AVX (see DSPARK_SIMD_AVX2_NARROW); MSVC forces the function into its
  * callers, so that a kernel's own clears the upper halves after it.
@@ -403,7 +402,7 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
     bool clean = true;
     int i = 0;
 #if defined(DSPARK_SIMD_NEON)
-    const float64x2_t s = vdupq_n_f64(scale), half = vdupq_n_f64(0.5);
+    const float64x2_t s = vdupq_n_f64(scale);
     if constexpr (std::is_same_v<F, float>)
     {
         if (n >= 4)
@@ -420,8 +419,8 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 float64x2_t y1 = vmulq_f64(vcvt_high_f64_f32(t), s);
                 DSPARK_OSC_ROUNDED(y0);
                 DSPARK_OSC_ROUNDED(y1);
-                vst1q_u64(du + i, vcvtq_u64_f64(vaddq_f64(y0, half)));
-                vst1q_u64(du + i + 2, vcvtq_u64_f64(vaddq_f64(y1, half)));
+                vst1q_u64(du + i, vcvtaq_u64_f64(y0));
+                vst1q_u64(du + i + 2, vcvtaq_u64_f64(y1));
             }
             least = vminvq_f32(mn);
             most = vmaxvq_f32(mx);
@@ -444,13 +443,14 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 const float64x2_t t = vreinterpretq_f64_u32(vminq_u32(vreinterpretq_u32_f64(v), limit));
                 float64x2_t y = vmulq_f64(t, s);
                 DSPARK_OSC_ROUNDED(y);
-                vst1q_u64(du + i, vcvtq_u64_f64(vaddq_f64(y, half)));
+                vst1q_u64(du + i, vcvtaq_u64_f64(y));
             }
             least = vminvq_f64(mn);
             most = vmaxvq_f64(mx);
         }
     }
-    clean = least == least && most == most;
+    // top is half the sample rate. The scalar tail adds one half itself.
+    clean = static_cast<double>(least) >= static_cast<double>(top) * 0x1p-51 && most <= top;
 #else
     constexpr double kTwoTo52 = 4503599627370496.0;
     constexpr long long kTwoTo52Bits = 0x4330000000000000LL;
@@ -466,13 +466,13 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
         {
             if (n >= 4)
             {
-                __m128 mn = _mm_loadu_ps(f), mx = mn, sum = _mm_setzero_ps();
+                __m128 mn = _mm_loadu_ps(f), mx = mn, unordered = _mm_setzero_ps();
                 for (; i + 4 <= n; i += 4)
                 {
                     const __m128 v = _mm_loadu_ps(f + i);
                     mn = _mm_min_ps(mn, v);
                     mx = _mm_max_ps(mx, v);
-                    sum = _mm_add_ps(sum, v);
+                    unordered = _mm_cmpunord_ps(unordered, v);
                     __m128d y0 = _mm_mul_pd(_mm_cvtps_pd(v), s);
                     __m128d y1 = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(v, v)), s);
                     DSPARK_OSC_ROUNDED(y0);
@@ -486,22 +486,22 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 }
                 least = movingLeastOf(mn);
                 most = movingMostOf(mx);
-                const float total = movingSumOf(sum);
-                clean = total == total;
+                clean = _mm_movemask_ps(unordered) == 0;
             }
         }
         else
         {
             if (n >= 2)
             {
-                __m128d mn = _mm_loadu_pd(f), mx = mn, sum = _mm_setzero_pd();
+                __m128d mn = _mm_loadu_pd(f), mx = mn, unordered = _mm_setzero_pd();
                 for (; i + 2 <= n; i += 2)
                 {
                     const __m128d v = _mm_loadu_pd(f + i);
                     mn = _mm_min_pd(mn, v);
                     mx = _mm_max_pd(mx, v);
-                    sum = _mm_add_pd(sum, v);
-                    __m128d y = _mm_mul_pd(v, s);
+                    unordered = _mm_cmpunord_pd(unordered, v);
+                    const __m128d safe = _mm_min_pd(_mm_max_pd(v, _mm_setzero_pd()), _mm_set1_pd(top));
+                    __m128d y = _mm_mul_pd(safe, s);
                     DSPARK_OSC_ROUNDED(y);
                     const __m128d t = _mm_round_pd(_mm_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(du + i),
@@ -509,8 +509,7 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 }
                 least = movingLeastOf(mn);
                 most = movingMostOf(mx);
-                const double total = movingSumOf(sum);
-                clean = total == total;
+                clean = _mm_movemask_pd(unordered) == 0;
             }
         }
     }
@@ -527,13 +526,13 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
         {
             if (n >= 8)
             {
-                __m256 mn = _mm256_loadu_ps(f), mx = mn, sum = _mm256_setzero_ps();
+                __m256 mn = _mm256_loadu_ps(f), mx = mn, unordered = _mm256_setzero_ps();
                 for (; i + 8 <= n; i += 8)
                 {
                     const __m256 v = _mm256_loadu_ps(f + i);
                     mn = _mm256_min_ps(mn, v);
                     mx = _mm256_max_ps(mx, v);
-                    sum = _mm256_add_ps(sum, v);
+                    unordered = _mm256_cmp_ps(unordered, v, _CMP_UNORD_Q);
                     Wide y0 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)), s);
                     Wide y1 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)), s);
                     DSPARK_OSC_ROUNDED(y0);
@@ -547,22 +546,22 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 }
                 least = movingLeastOf(_mm_min_ps(_mm256_castps256_ps128(mn), _mm256_extractf128_ps(mn, 1)));
                 most = movingMostOf(_mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1)));
-                const float total = movingSumOf(_mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1)));
-                clean = total == total;
+                clean = _mm256_movemask_ps(unordered) == 0;
             }
         }
         else
         {
             if (n >= 4)
             {
-                __m256d mn = _mm256_loadu_pd(f), mx = mn, sum = _mm256_setzero_pd();
+                __m256d mn = _mm256_loadu_pd(f), mx = mn, unordered = _mm256_setzero_pd();
                 for (; i + 4 <= n; i += 4)
                 {
                     const __m256d v = _mm256_loadu_pd(f + i);
                     mn = _mm256_min_pd(mn, v);
                     mx = _mm256_max_pd(mx, v);
-                    sum = _mm256_add_pd(sum, v);
-                    Wide y = _mm256_mul_pd(v, s);
+                    unordered = _mm256_cmp_pd(unordered, v, _CMP_UNORD_Q);
+                    const Wide safe = _mm256_min_pd(_mm256_max_pd(v, _mm256_setzero_pd()), _mm256_set1_pd(top));
+                    Wide y = _mm256_mul_pd(safe, s);
                     DSPARK_OSC_ROUNDED(y);
                     const __m256d t = _mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i),
@@ -570,8 +569,7 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 }
                 least = movingLeastOf(_mm_min_pd(_mm256_castpd256_pd128(mn), _mm256_extractf128_pd(mn, 1)));
                 most = movingMostOf(_mm_max_pd(_mm256_castpd256_pd128(mx), _mm256_extractf128_pd(mx, 1)));
-                const double total = movingSumOf(_mm_add_pd(_mm256_castpd256_pd128(sum), _mm256_extractf128_pd(sum, 1)));
-                clean = total == total;
+                clean = _mm256_movemask_pd(unordered) == 0;
             }
         }
     }
@@ -584,13 +582,13 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
         {
             if (n >= 4)
             {
-                __m128 mn = _mm_loadu_ps(f), mx = mn, sum = _mm_setzero_ps();
+                __m128 mn = _mm_loadu_ps(f), mx = mn, unordered = _mm_setzero_ps();
                 for (; i + 4 <= n; i += 4)
                 {
                     const __m128 v = _mm_loadu_ps(f + i);
                     mn = _mm_min_ps(mn, v);
                     mx = _mm_max_ps(mx, v);
-                    sum = _mm_add_ps(sum, v);
+                    unordered = _mm_cmpunord_ps(unordered, v);
                     __m128d y0 = _mm_mul_pd(_mm_cvtps_pd(v), s);
                     __m128d y1 = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(v, v)), s);
                     DSPARK_OSC_ROUNDED(y0);
@@ -600,29 +598,28 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 }
                 least = movingLeastOf(mn);
                 most = movingMostOf(mx);
-                const float total = movingSumOf(sum);
-                clean = total == total;
+                clean = _mm_movemask_ps(unordered) == 0;
             }
         }
         else
         {
             if (n >= 2)
             {
-                __m128d mn = _mm_loadu_pd(f), mx = mn, sum = _mm_setzero_pd();
+                __m128d mn = _mm_loadu_pd(f), mx = mn, unordered = _mm_setzero_pd();
                 for (; i + 2 <= n; i += 2)
                 {
                     const __m128d v = _mm_loadu_pd(f + i);
                     mn = _mm_min_pd(mn, v);
                     mx = _mm_max_pd(mx, v);
-                    sum = _mm_add_pd(sum, v);
-                    __m128d y = _mm_mul_pd(v, s);
+                    unordered = _mm_cmpunord_pd(unordered, v);
+                    const __m128d safe = _mm_min_pd(_mm_max_pd(v, _mm_setzero_pd()), _mm_set1_pd(top));
+                    __m128d y = _mm_mul_pd(safe, s);
                     DSPARK_OSC_ROUNDED(y);
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(du + i), movingUnitsOf(y, half, magic, magicBits));
                 }
                 least = movingLeastOf(mn);
                 most = movingMostOf(mx);
-                const double total = movingSumOf(sum);
-                clean = total == total;
+                clean = _mm_movemask_pd(unordered) == 0;
             }
         }
     }
@@ -650,9 +647,9 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
  *        bit 1 where, besides, every product is at most the one up to which
  *        the pulse's edges lie apart (Kind 1; see MovingBlepSetup::apart).
  *
- * Each register adds its frequencies to their least, their largest and their
- * sum lane by lane, as movingPrepare() does (the sum is NaN with any of
- * them); the tests are made once, at the end, on every lane, with no
+ * Each register updates the least and largest frequency and the mask of
+ * lanes with a NaN as movingPrepare() does. The tests are made once at
+ * the end on every lane, with no
  * reduction across lanes. A product rounds a larger frequency to a product
  * that is not smaller, so the least and the largest product of the run are
  * those of its least and its largest frequency. Forced into
@@ -680,13 +677,13 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
         Wide least, most;
         if constexpr (kFloat)
         {
-            __m256 mn = _mm256_set1_ps(f[0]), mx = mn, sum = _mm256_setzero_ps();
+            __m256 mn = _mm256_set1_ps(f[0]), mx = mn, unordered = _mm256_setzero_ps();
             for (; i + 8 <= n; i += 8)
             {
                 const __m256 v = _mm256_loadu_ps(f + i);
                 mn = _mm256_min_ps(mn, v);
                 mx = _mm256_max_ps(mx, v);
-                sum = _mm256_add_ps(sum, v);
+                unordered = _mm256_cmp_ps(unordered, v, _CMP_UNORD_Q);
                 Wide y0 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)), sc);
                 Wide y1 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)), sc);
                 DSPARK_OSC_ROUNDED(y0);
@@ -703,33 +700,36 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
                 const __m256 both = _mm256_insertf128_ps(_mm256_castps128_ps256(v), v, 1);
                 mn = _mm256_min_ps(mn, both);
                 mx = _mm256_max_ps(mx, both);
-                sum = _mm256_add_ps(sum, both);
+                unordered = _mm256_cmp_ps(unordered, both, _CMP_UNORD_Q);
                 Wide y = _mm256_mul_pd(_mm256_cvtps_pd(v), sc);
                 DSPARK_OSC_ROUNDED(y);
                 const __m256i d = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(_mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), magic)), magicBits);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i), d);
             }
-            in = _mm256_movemask_ps(_mm256_and_ps(_mm256_cmp_ps(sum, sum, _CMP_ORD_Q),
-                                                  _mm256_cmp_ps(mx, _mm256_set1_ps(top), _CMP_LE_OQ))) == 0xFF;
+            const auto upper = _mm256_cmp_ps(mx, _mm256_set1_ps(top), _CMP_LE_OQ);
+            in = _mm256_movemask_ps(_mm256_andnot_ps(unordered, upper)) == 0xFF;
             least = _mm256_min_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mn)), _mm256_cvtps_pd(_mm256_extractf128_ps(mn, 1)));
             most = _mm256_max_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mx)), _mm256_cvtps_pd(_mm256_extractf128_ps(mx, 1)));
         }
         else
         {
-            __m256d mn = _mm256_set1_pd(f[0]), mx = mn, sum = _mm256_setzero_pd();
+            __m256d mn = _mm256_set1_pd(f[0]), mx = mn, unordered = _mm256_setzero_pd();
             for (; i < n; i += 4)
             {
                 const __m256d v = _mm256_loadu_pd(f + i);
                 mn = _mm256_min_pd(mn, v);
                 mx = _mm256_max_pd(mx, v);
-                sum = _mm256_add_pd(sum, v);
-                Wide y = _mm256_mul_pd(v, sc);
+                unordered = _mm256_cmp_pd(unordered, v, _CMP_UNORD_Q);
+                const Wide safe = _mm256_min_pd(_mm256_max_pd(v, _mm256_setzero_pd()), _mm256_set1_pd(top));
+                Wide y = _mm256_mul_pd(safe, sc);
                 DSPARK_OSC_ROUNDED(y);
                 const __m256i d = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(_mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), magic)), magicBits);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i), d);
             }
-            in = _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(sum, sum, _CMP_ORD_Q),
-                                                  _mm256_cmp_pd(mx, _mm256_set1_pd(top), _CMP_LE_OQ))) == 0xF;
+            const auto upper = _mm256_cmp_pd(mx, _mm256_set1_pd(top), _CMP_LE_OQ);
+            const auto lower = _mm256_cmp_pd(mn, _mm256_setzero_pd(), _CMP_GE_OQ);
+            if (_mm256_movemask_pd(_mm256_andnot_pd(unordered, _mm256_and_pd(upper, lower))) != 0xF)
+                return 0;
             least = mn;
             most = mx;
         }
@@ -1152,7 +1152,8 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             F lo, hi;
             // Each way out clears the upper halves (see DSPARK_SIMD_AVX2_LEAVE();
             // MSVC forces movingPrepare() in, which leaves no call in the loop).
-            if (!movingPrepare(f + c, m, s.scale, du, lo, hi, static_cast<F>(s.top)))
+            if (!movingPrepare(f + c, m, s.scale, du, lo, hi, static_cast<F>(s.top))
+                || !(lo >= F(0)) || !(static_cast<double>(hi) <= s.top))
             {
                 if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
                 return c;
@@ -1161,7 +1162,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             double most = static_cast<double>(hi) * s.scale;
             DSPARK_OSC_ROUNDED(least);
             DSPARK_OSC_ROUNDED(most);
-            if (!(least >= s.least) || !(static_cast<double>(hi) <= s.top) || !(most <= 2251799813685248.0))
+            if (!(least >= s.least) || !(most <= 2251799813685248.0))
             {
                 if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
                 return c;

@@ -4178,6 +4178,91 @@ DSPARK_TEST(Oscillator_controls_clamp_pitches_without_invalid_conversion)
     EXPECT_EQ(d, 0L);
 }
 
+namespace {
+
+template <typename T>
+long finitePitchFlags()
+{
+    using O = Oscillator<T>;
+    using W = typename O::Waveform;
+    constexpr W waves[] = { W::Sine, W::Saw, W::Square, W::Triangle };
+    constexpr T high = std::numeric_limits<T>::max();
+    // The double just below half a grid unit rounds up when 0.5 is
+    // added before truncation, but down if rounded directly.
+    const T edge = std::nextafter(T(65536.0 * 0x1p-53), T(0));
+    const T pitches[] = { T(0), -high, high, std::numeric_limits<T>::quiet_NaN(), edge };
+    constexpr size_t lengths[] = { 16, 31, 63, 64, 127 };
+    long bad = 0;
+    for (const W wave : waves)
+        for (const size_t n : lengths)
+            for (const T f : pitches)
+            {
+                const long before = bad;
+                O single, block;
+                O* const pair[] = { &single, &block };
+                for (auto* osc : pair)
+                {
+                    osc->prepare(f == edge ? 65536.0 : 48000.0);
+                    osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                    osc->setWaveform(wave);
+                    osc->setFrequency(T(33));
+                    osc->reset();
+                }
+                std::array<T, 127> hz{}, out{};
+                for (size_t i = 0; i < n; ++i) hz[i] = static_cast<T>(33 + i);
+                // Stop on a corner, or reject a pitch in the first
+                // register before a later register overwrites its lanes.
+                hz[0] = f;
+                hz[3] = f;
+                if (std::isfinite(f)) hz[n - 1] = f;
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+                std::fenv_t saved{};
+                if (std::feholdexcept(&saved) != 0) return 1;
+#endif
+                block.processBlock(out.data(), n, hz.data());
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+                const int flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+                if (std::fesetenv(&saved) != 0) return 1;
+                if (std::isfinite(f) && flags != 0)
+                {
+                    if (bad < 12)
+                        std::cout << "flags " << flags << ", wave " << static_cast<int>(wave)
+                                  << ", n " << n << ", f " << f << "\n";
+                    ++bad;
+                }
+#endif
+                for (size_t i = 0; i < n; ++i)
+                {
+                    single.setFrequency(hz[i]);
+                    if (sampleBits(single.getNextSample()) != sampleBits(out[i])) ++bad;
+                }
+                if (single.getPhase() != block.getPhase() || single.getFrequency() != block.getFrequency()) ++bad;
+                if (sampleBits(single.getNextSample()) != sampleBits(block.getNextSample())) ++bad;
+                if (bad != before && before < 12)
+                    std::cout << "changed " << bad - before << ", wave " << static_cast<int>(wave)
+                              << ", n " << n << ", f " << f << "\n";
+            }
+    return bad;
+}
+
+} // namespace
+
+DSPARK_TEST(Oscillator_finite_pitch_blocks_avoid_invalid_division_and_overflow)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        const long f = finitePitchFlags<float>();
+        const long d = finitePitchFlags<double>();
+        std::cout << "  finite pitch errors or flags, wide " << wide << ", float " << f << ", double " << d << "\n";
+        bad += f + d;
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
+
 // A waveform that has held its pitch is written as the sum of its harmonics
 // (Oscillator::enterHarmonic()), each the ideal waveform's times the
 // correction kernel's response: the same samples as the correction table

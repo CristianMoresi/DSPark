@@ -626,9 +626,11 @@ All notable user-facing changes to DSPark are documented here.
   could move the next sample by 0.25 at a pitch change. Changing the shape
   or pulse width while another waveform plays also leaves its sum of
   harmonics running.
-- `Oscillator` on arm64 no longer raises the invalid floating-point flag
-  while clamping a pitch sweep from minus Nyquist to Nyquist in a block.
-  The output samples are unchanged.
+- `Oscillator` avoids invalid conversions, overflow and division by zero
+  when a block of pitches stops at a pulse or triangle edge or includes
+  finite values outside the supported range. The phase and samples still
+  match setting the frequency before each sample, including steps close
+  to half a unit of the phase grid.
 - `WavetableBank`, `ResonanceSuppressor`, `Saturation` (exciter) and
   `PitchFollower`: the six loops over constant braced lists now run over
   named arrays or an index. One compiler (GCC 13 on arm64, GNU mode) was

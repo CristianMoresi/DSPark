@@ -3890,7 +3890,66 @@ long finitePitchFlags()
     return bad;
 }
 
+// The first stopped block of a saw still consumes pending corrections.
+// Updating its lane offsets must not divide by the new, zero, increment.
+template <typename T>
+long stoppedSawErrors()
+{
+    using O = Oscillator<T>;
+    O single, block;
+    O* const pair[] = { &single, &block };
+    for (auto* osc : pair)
+    {
+        osc->prepare(48000.0);
+        osc->setAntiAliasing(O::AntiAliasing::MinBLEP);
+        osc->setWaveform(O::Waveform::Saw);
+        osc->setFrequency(T(33));
+        osc->setPhase(T(0.9375));
+        osc->setFrequency(T(6000));
+        (void) osc->getNextSample();
+        osc->setFrequency(T(0));
+    }
+    const auto phase = single.getPhase();
+    std::array<T, 257> out{};
+    long bad = 0;
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+    std::fenv_t saved{};
+    if (std::feholdexcept(&saved) != 0) return 1;
+#endif
+    block.processBlock(out.data(), out.size());
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+    const int flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+    if (std::fesetenv(&saved) != 0) return 1;
+    if (flags != 0)
+    {
+        std::cout << "  stopped saw flags " << flags << ", sample bytes " << sizeof(T) << "\n";
+        ++bad;
+    }
+#endif
+    for (const T v : out)
+        if (!std::isfinite(v) || sampleBits(single.getNextSample()) != sampleBits(v)) ++bad;
+    if (block.getPhase() != phase || out.front() == out.back()) ++bad;
+    for (auto* osc : pair) osc->setFrequency(T(750));
+    for (size_t i = 0; i < 64; ++i)
+        if (sampleBits(single.getNextSample()) != sampleBits(block.getNextSample())) ++bad;
+    return bad;
+}
+
 } // namespace
+
+DSPARK_TEST(Oscillator_stopped_table_saw_finishes_the_edge_without_a_division_by_zero)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        bad += stoppedSawErrors<float>();
+        bad += stoppedSawErrors<double>();
+    }
+    simd::setRuntimeDispatch(dispatch);
+    EXPECT_EQ(bad, 0L);
+}
 
 DSPARK_TEST(Oscillator_finite_pitch_blocks_avoid_invalid_division_and_overflow)
 {

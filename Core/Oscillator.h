@@ -7345,7 +7345,15 @@ private:
     DSPARK_NOINLINE void refreshPerCycle() noexcept
     {
         perCycleInc_ = phaseInc_;
-        perCycle_ = (phaseInc_ > 0.0) ? 1.0 / phaseInc_ : 0.0;
+        // A stopped saw can still empty the correction store. Keep the
+        // reciprocal behind its test even if the compiler uses a select.
+        if (phaseInc_ > 0.0)
+        {
+            Phase divisor = phaseInc_;
+            DSPARK_OSC_ROUNDED(divisor);
+            perCycle_ = 1.0 / divisor;
+        }
+        else perCycle_ = 0.0;
         const std::uint64_t du = unitsOf(phaseInc_);
         for (size_t k = 0; k < laneSteps_.size(); ++k)
             laneSteps_[k] = static_cast<std::uint64_t>(k) * du;

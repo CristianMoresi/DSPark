@@ -630,7 +630,8 @@ All notable user-facing changes to DSPark are documented here.
   when a block of pitches stops at a pulse or triangle edge or includes
   finite values outside the supported range. The phase and samples still
   match setting the frequency before each sample, including steps close
-  to half a unit of the phase grid.
+  to half a unit of the phase grid. A MinBLEP saw can finish a pending
+  correction at zero frequency without dividing by the phase increment.
 - `WavetableBank`, `ResonanceSuppressor`, `Saturation` (exciter) and
   `PitchFollower`: the six loops over constant braced lists now run over
   named arrays or an index. One compiler (GCC 13 on arm64, GNU mode) was

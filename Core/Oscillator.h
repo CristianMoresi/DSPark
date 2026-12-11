@@ -2497,7 +2497,7 @@ private:
         // Every other step of a block takes the increment: the formula of a
         // held pitch, which leaves the step as it is.
         const std::uint64_t u = phaseUnits_;
-        phaseUnits_ = (u + incUnits_) & (kCycleUnits - 1);
+        phaseUnits_ = wrapUnits(u + incUnits_);
         const Phase ph = phaseOf(u);
         // The cases in this order: Clang lays out the blocks, and keeps the
         // triangle's in line, by it.
@@ -6520,7 +6520,7 @@ private:
                     const Phase in = phaseOf(stepUnits_);
                     takeFrequency<Waveform::Square>(f[k]);   // the line keeps no normalization
                     o[k] = static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, in));
-                    u = (u + incUnits_) & (kCycleUnits - 1);
+                    u = wrapUnits(u + incUnits_);
                     stepUnits_ = incUnits_;
                 }
                 phaseUnits_ = u;

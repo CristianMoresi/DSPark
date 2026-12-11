@@ -283,6 +283,48 @@ DSPARK_TEST(Oscillator_Sine_amplitude)
     EXPECT_NEAR(peak, 1.0f, 0.01f);
 }
 
+// The sine of every plain way (one sample at a time, a block at a held
+// pitch, a block with frequencies) is fastSin() of its phase times two pi,
+// bit for bit: over the one cycle the phase covers, the oscillator takes
+// fastSin()'s range reduction by a comparison instead of std::floor().
+DSPARK_TEST(Oscillator_sine_is_fastSin_of_its_phase)
+{
+    using Osc = Oscillator<double>;
+    constexpr double rate = 65536.0;
+    constexpr std::uint64_t kUnits = std::uint64_t(1) << 52;   // a cycle on the phase grid
+    long differing = 0, compared = 0;
+    const std::array<double, 5> pitches = { 1.0, 440.3, 5000.7, 16384.0, 32767.9 };
+    for (const double hz : pitches)
+        for (int way = 0; way < 3; ++way)
+        {
+            Osc osc;
+            osc.prepare(rate);
+            osc.setWaveform(Osc::Waveform::Sine);
+            osc.setFrequency(hz);
+            osc.reset();
+            std::vector<double> out(8192);
+            const std::vector<double> f(out.size(), hz);
+            if (way == 0)
+                for (double& s : out) s = osc.getNextSample();
+            else if (way == 1)
+                osc.processBlock(out.data(), out.size());
+            else
+                osc.processBlock(out.data(), out.size(), f.data());
+            // The increment on the phase grid, as the oscillator works it out.
+            const auto d = static_cast<std::uint64_t>(static_cast<std::int64_t>(hz * (0x1p52 / rate) + 0.5));
+            for (size_t n = 0; n < out.size(); ++n)
+            {
+                const std::uint64_t u = (static_cast<std::uint64_t>(n) * d) & (kUnits - 1);
+                const double expected = fastSin(static_cast<double>(u) * (twoPi<double> / 0x1p52));
+                ++compared;
+                if (out[n] != expected) ++differing;
+            }
+        }
+    std::cout << "  sine against fastSin() of its phase, samples that differ: " << differing << " of " << compared
+              << "\n";
+    EXPECT_EQ(differing, 0L);
+}
+
 DSPARK_TEST(Oscillator_Saw_fundamental)
 {
     Oscillator<float> osc;
@@ -3004,8 +3046,8 @@ namespace {
 // Mismatches of processBlock() with frequencies against setFrequency() and
 // getNextSample() for a waveform whose pitch moves and stays in range, so
 // that whole pieces of the block take their increments several at a time: a
-// deep vibrato (the triangle's normalization leaves its anchor's window), a
-// shallow one (it stays within it), a glide over two octaves either way (the
+// deep vibrato (the triangle's normalization crosses many cells of its
+// lattice), a shallow one (it crosses few), a glide over two octaves either way (the
 // PolyBLEP triangle's integrator crosses between its one- and two-sample
 // recursions both ways) and a held note that turns into a vibrato (the
 // minBLEP waveforms reach the sum of harmonics inside a block and leave it);
@@ -3480,54 +3522,166 @@ DSPARK_TEST(Oscillator_pulse_width_places_the_edge_with_the_step_into_the_sample
 }
 
 // The PolyBLEP triangle is normalized by the inverse of its integrator's
-// steady peak; a pitch that moves takes it from a first-order expansion
-// around the increment it was last solved at, within 0.1 % of it. Expanded
-// as the peak and then inverted, it came to 2.0e-7 of the exact value at
-// 23 kHz / 48 kHz; the expansion of the normalization itself stays below
-// 6e-8 there. The curve's decay -ln(1 - inc) / inc moves the same way, from
-// its second-order expansion (the first order alone came to 3.6e-6 of the
-// samples there). Two oscillators with the same integrator state, one
-// solved at the increment and one expanded to it from 0.0999 % above, give
-// samples in the ratio of their normalizations.
-DSPARK_TEST(Oscillator_triangle_normalization_follows_a_moving_pitch_closely)
+// steady peak, (1 + q) / (1 - q) with q = (1 - inc)^(1 / (2 inc)); a pitch
+// takes it from a first-order expansion around the middle of the cell of a
+// fixed lattice (512 cells an octave) its increment lies in, whose error
+// grows with the square of the distance from the middle and with the
+// increment (6.6e-8 at the edge of a cell at a quarter of the rate). Clear
+// of the corrections next to a corner, two samples in a row of one half
+// hold it exactly, y1 = (1 - inc) y0 + inc level norm, and up to a sixth of
+// the rate such pairs follow each other: at 65536 Hz every increment below
+// is exact, and at both edges of cells from 20 Hz to 10.9 kHz the value read
+// from them stays within 5e-9 of the exact one (1.6e-9 by the formula).
+DSPARK_TEST(Oscillator_triangle_normalization_stays_close_to_its_exact_value)
 {
     using Osc = Oscillator<double>;
+    constexpr double rate = 65536.0;
+    constexpr std::uint64_t kUnits = std::uint64_t(1) << 52;   // a cycle on the phase grid
+    constexpr std::uint64_t kHalf = kUnits / 2;
     double worst = 0.0;
-    for (const double anchor : { 20000.0, 23000.0 })
+    long pairs = 0;
+    for (double edge = 20.0 / rate; edge < 10900.0 / rate; edge *= 1.0137)
     {
-        const double played = anchor * (1.0 - 0.999e-3);
-        Osc expanded, solved;
-        for (Osc* o : { &expanded, &solved })
+        // The first and the last increment of the cell edge lies in.
+        const std::uint64_t key = std::bit_cast<std::uint64_t>(edge) >> 43;
+        const double first = std::bit_cast<double>(key << 43);
+        const double last = std::bit_cast<double>((key + 1) << 43) - 0x1p-52;
+        const std::array<double, 2> ends = { first, last };
+        for (const double inc : ends)
         {
-            o->prepare(48000.0);
-            o->setWaveform(Osc::Waveform::Triangle);
-            o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
-            o->setFrequency(played);
-            o->reset();
-        }
-        // Away and back by way of the anchor: the integrator stays in its
-        // one-sample recursion, its state untouched.
-        expanded.setFrequency(10000.0);
-        expanded.setFrequency(anchor);
-        expanded.setFrequency(played);
-        for (int i = 0; i < 2000; ++i)
-        {
-            const double e = expanded.getNextSample();
-            const double s = solved.getNextSample();
-            if (std::abs(s) > 0.1) worst = std::max(worst, std::abs(e / s - 1.0));
+            Osc osc;
+            osc.prepare(rate);
+            osc.setWaveform(Osc::Waveform::Triangle);
+            osc.setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+            osc.setFrequency(inc * rate);
+            osc.reset();
+            const double q = std::exp(0.5 * std::log1p(-inc) / inc);
+            const double exact = (1.0 + q) / (1.0 - q);
+            const auto d = static_cast<std::uint64_t>(inc * 0x1p52);
+            const auto samples = static_cast<std::uint64_t>(1.5 / inc) + 2;
+            double before = osc.getNextSample();
+            for (std::uint64_t n = 1; n < samples; ++n)
+            {
+                const double now = osc.getNextSample();
+                // The phases of samples n - 1 and n in units of the grid,
+                // and each within its half.
+                const std::uint64_t was = ((n - 1) * d) & (kUnits - 1);
+                const std::uint64_t at = (n * d) & (kUnits - 1);
+                const std::uint64_t rWas = was & (kHalf - 1), r = at & (kHalf - 1);
+                if ((was < kHalf) == (at < kHalf) && rWas >= d && r + d <= kHalf)
+                {
+                    const double level = (at < kHalf) ? 1.0 : -1.0;
+                    const double norm = (now - (1.0 - inc) * before) / (inc * level);
+                    worst = std::max(worst, std::abs(norm / exact - 1.0));
+                    ++pairs;
+                }
+                before = now;
+            }
         }
     }
-    std::cout << "  triangle normalization, expanded against solved: " << worst << "\n";
-    EXPECT_LT(worst, 1e-7);
+    std::cout << "  triangle normalization against its exact value, worst: " << worst << " (" << pairs
+              << " pairs of samples)\n";
+    EXPECT_GT(pairs, 100000L);
+    EXPECT_LT(worst, 5e-9);
+}
+
+// The PolyBLEP triangle's normalization, its decay and its kernel's weight
+// at an increment are worked out from the middle of the cell its increment
+// lies in (see the test above), whatever pitches came before: an oscillator
+// brought to a pitch by way of a pitch near it (set, glided to in a block
+// with frequencies, or left while it played the linear triangle or the
+// correction table) and one set to it at once give the same samples, bit
+// for bit, one at a time and in blocks. They took them from the increment
+// the peak had last been solved at, up to 0.1 % away, so the level of a
+// note depended on the pitches before it (by up to 7e-8), and so did the
+// kernel's weight, which raised the loudest line between the harmonics by
+// up to 14 dB.
+DSPARK_TEST(Oscillator_triangle_level_and_kernel_follow_the_pitch_alone)
+{
+    using Osc = Oscillator<double>;
+    long differing = 0, compared = 0;
+    const std::array<double, 5> pitches = { 220.0, 1500.0, 3000.0, 9000.0, 15000.0 };
+    const std::array<int, 4> ways = { 0, 1, 2, 3 };
+    const std::array<bool, 2> kinds = { false, true };
+    for (const double hz : pitches)
+        for (const int way : ways)
+            for (const bool blocks : kinds)
+            {
+                Osc direct, around;
+                for (Osc* o : { &direct, &around })
+                {
+                    o->prepare(48000.0);
+                    o->setWaveform(Osc::Waveform::Triangle);
+                    o->setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                }
+                // 0.09 % above: within the reach of an anchor solved there
+                // (0.1 %), in the same cell of the lattice or the next.
+                const double nearby = hz * 1.0009;
+                around.setFrequency(nearby);
+                switch (way)
+                {
+                    case 0:   // set
+                        around.setFrequency(hz);
+                        break;
+                    case 1:   // glided to in a block with frequencies
+                    {
+                        std::vector<double> glide(64), sink(64);
+                        for (size_t n = 0; n < glide.size(); ++n)
+                            glide[n] = nearby + (hz - nearby) * (static_cast<double>(n + 1) / 64.0);
+                        glide.back() = hz;
+                        around.processBlock(sink.data(), sink.size(), glide.data());
+                        break;
+                    }
+                    case 2:   // while drawn as straight segments
+                        around.setTriangleShape(Osc::TriangleShape::Linear);
+                        around.setFrequency(hz);
+                        around.setTriangleShape(Osc::TriangleShape::Analog);
+                        break;
+                    default:   // while on the correction table
+                        around.setAntiAliasing(Osc::AntiAliasing::MinBLEP);
+                        around.setFrequency(hz);
+                        around.setAntiAliasing(Osc::AntiAliasing::PolyBLEP);
+                        break;
+                }
+                direct.setFrequency(hz);
+                direct.reset();
+                around.reset();
+                std::vector<double> a(2048), b(2048);
+                if (blocks)
+                {
+                    for (size_t at = 0; at < a.size(); at += 64)
+                    {
+                        direct.processBlock(a.data() + at, 64);
+                        around.processBlock(b.data() + at, 64);
+                    }
+                }
+                else
+                {
+                    for (size_t n = 0; n < a.size(); ++n)
+                    {
+                        a[n] = direct.getNextSample();
+                        b[n] = around.getNextSample();
+                    }
+                }
+                for (size_t n = 0; n < a.size(); ++n)
+                {
+                    ++compared;
+                    if (a[n] != b[n]) ++differing;
+                }
+            }
+    std::cout << "  triangle at a pitch reached by way of another, samples that differ: " << differing << " of "
+              << compared << "\n";
+    EXPECT_GT(compared, 0L);
+    EXPECT_EQ(differing, 0L);
 }
 
 // The curve's decay is worked out only where the curve plays under PolyBLEP:
-// on the correction table and for the linear triangle a change of pitch
-// keeps the normalization alone (on the table each change cost 2 ns more on
-// Neoverse N2 while it kept both). An oscillator whose pitch found a new
-// anchor and then moved within its window while it played another way gives,
-// once it plays the curve under PolyBLEP again, the samples of one that
-// never left it, bit for bit, one at a time and in blocks.
+// on the correction table a change of pitch keeps the normalization alone
+// (on the table each change cost 2 ns more on Neoverse N2 while it kept
+// both), and the linear triangle keeps neither. An oscillator whose pitch
+// found a new anchor and then moved on from it while it played another way
+// gives, once it plays the curve under PolyBLEP again, the samples of one
+// that never left it, bit for bit, one at a time and in blocks.
 DSPARK_TEST(Oscillator_triangle_decay_is_current_after_another_mode)
 {
     using Osc = Oscillator<double>;
@@ -3538,8 +3692,8 @@ DSPARK_TEST(Oscillator_triangle_decay_is_current_after_another_mode)
         for (const double hz : { 220.0, 3000.0, 9000.0, 15000.0 })
             for (const bool blocks : { false, true })
             {
-                // Away from the first anchor by 1 %, then on within the
-                // window of the new one.
+                // Away from the first anchor by 1 %, then on by 0.04 %
+                // (within the new anchor's cell or into the next).
                 std::vector<double> moved(64);
                 for (size_t i = 0; i < moved.size(); ++i)
                     moved[i] = hz * (1.01 + 0.0004 * static_cast<double>(i) / static_cast<double>(moved.size() - 1));
@@ -3606,7 +3760,7 @@ DSPARK_TEST(Oscillator_triangle_decay_is_current_after_another_mode)
 // by sample, in blocks of 32 and of 512 samples, and in runs that alternate
 // samples and blocks of several lengths (what one keeps the next takes),
 // after each kind of change that moves any of the three (the pitch within
-// the normalization's anchor and beyond it, and the pitch moved while the
+// the normalization's anchor's cell and beyond it, and the pitch moved while the
 // oscillator played on the table, the linear shape, another waveform or
 // under hard sync, the sample rate, and the pitch moved by a block with
 // frequencies) the two give the same samples, bit for bit: factors kept past
@@ -3672,7 +3826,7 @@ DSPARK_TEST(Oscillator_polyblep_triangle_keeps_its_kernel_only_while_it_holds)
                 {
                     switch (change)
                     {
-                        case 0:   // within the anchor's window
+                        case 0:   // by 0.03 %, within the anchor's cell or into the next
                         case 1:   // beyond it
                             o->setFrequency(next);
                             break;
@@ -3700,7 +3854,7 @@ DSPARK_TEST(Oscillator_polyblep_triangle_keeps_its_kernel_only_while_it_holds)
                             o->prepare(44100.0);
                             o->setFrequency(next);
                             break;
-                        default:   // by a block with frequencies, within the anchor's window (7) and beyond it (8)
+                        default:   // by a block with frequencies, by 0.04 % (7) and beyond (8)
                             o->processBlock(sink.data(), sink.size(), glide.data());
                             break;
                     }

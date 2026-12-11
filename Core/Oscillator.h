@@ -861,11 +861,8 @@ public:
             steadyWidth_ = w;
             return;
         }
-        // The step kept for an edge (see stepUnits_) stays only for a sample
-        // within reach of the edges as they were: anywhere else the edge
-        // placed by the width takes the increment's step, as at a pitch that
-        // holds.
-        if (!syncOn_ && !stepNear()) stepUnits_ = incUnits_;
+        // A newly placed edge uses the step into this sample, even when
+        // the pitch setter has already changed the step out of it.
         refreshEdgeUnits();
 
         // The falling edge moved across the current phase: the naive value
@@ -980,8 +977,8 @@ private:
      * of the phase waits for that sum alone. A sample takes the residual of
      * an edge its own step crosses from its own increment, and that of an
      * edge the step into it crossed from that step's (stepUnits_), which
-     * every step that crosses an edge and every sample past one set to the
-     * increment of the step out of them: one place of the edge for both
+     * the saw sets on crossing and just after, and the pulse on every
+     * sample in case its width changes: one place of the edge for both
      * samples, however the pitch moves, with no work when it does.
      */
     template <Waveform W>
@@ -1031,6 +1028,9 @@ private:
             const std::uint64_t e = edgeUnits_;
             const std::uint64_t next = wrapUnits(u + d);
             phaseUnits_ = next;
+            // Even away from either edge the next width may put the fall
+            // just behind the phase. Keep the actual step for that sample.
+            stepUnits_ = d;
             // From a sixteenth of a cycle up at a held pitch, a quarter of
             // the samples or more lie within a step of an edge, and the test
             // below cost more than it saved (up to a fifth of the sample at
@@ -1051,7 +1051,6 @@ private:
                 // bit (a residual of an edge out of reach is zero and leaves
                 // the sum as it is).
                 if (s == d) [[likely]] return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
-                stepUnits_ = d;
                 return movingPolyValue<W>(u, next, movingReach(d), movingReach(s), movingPulse());
             }
             return static_cast<T>(((u < e) ? 1.0 : -1.0) - static_cast<Phase>(pulseDc_));
@@ -8330,7 +8329,8 @@ private:
     /// Two values never needed at once, in one place: without hard sync, in
     /// units of the grid, the increment of the step into the next sample
     /// wherever that sample lies past an edge by less than it, and wherever
-    /// not a value no greater than its distance past every edge. The
+    /// not a value no greater than its distance past every edge. The pulse
+    /// keeps the exact step everywhere, as its width can move an edge. The
     /// PolyBLEP residual of a sample past an edge takes it as the step that
     /// crossed the edge, so a pitch that moves needs no test when it is set:
     /// the samples that cross an edge and the sample after one write it,

@@ -3578,6 +3578,51 @@ DSPARK_TEST(Oscillator_pulse_width_places_the_edge_with_the_step_into_the_sample
     EXPECT_LT(worst, 1e-12);
 }
 
+// The last step took the phase from 3/16 to 1/4. Neither edge was in
+// reach at the old width, but the new fall at 7/32 lies half that step
+// back. The next pitch and the order of its setter and the width setter
+// must leave the residual at -1/4. The level after removing DC is then
+// -1 - (-1/4) + 9/16 = -3/16.
+DSPARK_TEST(Oscillator_simultaneous_pitch_and_width_keep_the_incoming_step)
+{
+    const auto check = []<typename T>() {
+        using O = Oscillator<T>;
+        constexpr int pitches[] = { 0, 2048, 8192, 20480, 32768 };
+        long bad = 0;
+        for (const int pitch : pitches)
+            for (int path = 0; path < 3; ++path)
+                for (int first = 0; first < 2; ++first)
+                {
+                    O o;
+                    o.prepare(65536.0);
+                    o.setWaveform(O::Waveform::Square);
+                    o.setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                    o.setFrequency(T(1024));
+                    o.setPhase(T(0.1875));
+                    const T hz = T(4096);
+                    T sample{};
+                    if (path == 2) o.processBlock(&sample, 1, &hz);
+                    else
+                    {
+                        o.setFrequency(hz);
+                        if (path == 1) o.processBlock(&sample, 1);
+                        else sample = o.getNextSample();
+                    }
+                    if (sample != T(1) || o.getPhase() != 0.25) ++bad;
+                    if (first) o.setFrequency(static_cast<T>(pitch));
+                    o.setPulseWidth(T(0.21875));
+                    if (!first) o.setFrequency(static_cast<T>(pitch));
+                    if (o.getNextSample() != T(-0.1875)) ++bad;
+                }
+        return bad;
+    };
+    const long f = check.template operator()<float>();
+    const long d = check.template operator()<double>();
+    std::cout << "  simultaneous pitch and width, differences in float " << f << ", double " << d << "\n";
+    EXPECT_EQ(f, 0L);
+    EXPECT_EQ(d, 0L);
+}
+
 // The PolyBLEP triangle is normalized by the inverse of its integrator's
 // steady peak, (1 + q) / (1 - q) with q = (1 - inc)^(1 / (2 inc)); a pitch
 // takes it from a first-order expansion around the middle of the cell of a

@@ -411,7 +411,8 @@ inline std::uint64_t movingUnitOf(F v, double scale) noexcept
 /// units of the phase grid of the frequencies f[0 .. n) into du[0 .. n)
 /// (those in range as movingUnitOf() makes them, the others any value), and
 /// the least and the largest frequency. Only frequencies from zero to @p top
-/// are in range. A possible NaN gives false.
+/// are in range. A possible NaN or a step too small for the vector
+/// rounding rule gives false.
 /// The AVX2 copy on 128-bit registers where MSVC builds the code around it
 /// without VEX (see DSPARK_SIMD_AVX2_NARROW).
 template <typename F>
@@ -1129,6 +1130,7 @@ private:
      * where it finds both together would otherwise fuse it in a block,
      * which works the kernel out whole, and not in a sample that needs one
      * of the two sums. */
+    template <bool MayStop = false>
     [[nodiscard]] static DSPARK_OSC_INLINE TriangleKernel triangleKernel(Phase inc, Phase ell, Phase blend) noexcept
     {
         TriangleKernel kn;
@@ -1148,7 +1150,14 @@ private:
         kn.before = -(square + tail);
         kn.k0 = k0 + k0;
         kn.k1 = 2.0 * (lam * (1.0 - k0) - ell);
-        kn.per = 1.0 / inc;
+        // A step into this sample can cross an edge just as the pitch
+        // stops. Only a step out needs this reciprocal, and a stopped
+        // phase cannot reach another edge.
+        Phase divisor = (MayStop && inc == 0.0) ? 1.0 : inc;
+        // Keep the select before the divide even if the caller uses
+        // the reciprocal only on the nonzero path.
+        if constexpr (MayStop) DSPARK_OSC_ROUNDED(divisor);
+        kn.per = 1.0 / divisor;
         return kn;
     }
 
@@ -1358,7 +1367,7 @@ private:
         if ((r < in) | (r > 0.5 - inc)) [[unlikely]]
         {
             Phase carry = -1.0;
-            triangleCorners<false>(r, inc, in, triangleKernel(inc, ell, blend), level, carry, raw, shape);
+            triangleCorners<false>(r, inc, in, triangleKernel<true>(inc, ell, blend), level, carry, raw, shape);
         }
         return triangleOutOf(raw, shape, inc, norm, tri);
     }
@@ -3271,6 +3280,25 @@ private:
         return p;
     }
 
+    /// One pulse edge in reach. Select its step before dividing. Evaluating
+    /// both quotients can raise invalid at a stop even though only the
+    /// quotient of a nonzero step contributes to the sample.
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase pulseEdgeStep(std::uint64_t u,
+                                                               [[maybe_unused]] std::uint64_t next,
+                                                               std::uint64_t lead, std::uint64_t lag) noexcept
+    {
+        const bool after = u < lag;
+        Phase step = phaseOf(after ? lag : lead);
+        DSPARK_OSC_ROUNDED(step);
+#if DSPARK_OSC_SHARED_QUOTIENT
+        const Phase t = phaseOf(after ? u : next) / step;
+        return after ? blepAfter(t) : blepAhead(t);
+#else
+        const Phase t = (phaseOf(u) - (after ? 0.0 : 1.0)) / step;
+        return after ? blepAfter(t) : blepBefore(t);
+#endif
+    }
+
     /**
      * @brief stepValue()'s saw (W Saw) or pulse (W Square, @p p) for the
      *        sample at the grid units @p u, @p next the units of the sample
@@ -3306,16 +3334,14 @@ private:
             Phase raw = (u < p.below) ? 1.0 : -1.0;
             if (nearWrap)
             {
-                raw += (u < lag) ? blepAfter(phaseOf(u) / phaseOf(lag))
-                                 : blepBeforeOwn(phaseOf(u), next, phaseOf(lead));
+                raw += pulseEdgeStep(u, next, lead, lag);
             }
             if (nearFall)
             {
                 if (p.fallOnGrid)
                 {
                     // The half phase is the phase of the units h.
-                    raw -= (h < lag) ? blepAfter(phaseOf(h) / phaseOf(lag))
-                                     : blepBeforeOwn(phaseOf(h), hNext, phaseOf(lead));
+                    raw -= pulseEdgeStep(h, hNext, lead, lag);
                 }
                 else
                 {

@@ -2468,7 +2468,8 @@ private:
      *         none). Reached by a tail call from where a block starts. */
     DSPARK_NOINLINE void renderPolySettled(T* out, size_t n) noexcept
     {
-        if (n != 0 && stepNear())
+        if (n == 0) return;   // the step into the next sample still stands
+        if (stepNear())
         {
             out[0] = lineOn() ? linePlainSample() : nextPlainEdge();
             ++out;

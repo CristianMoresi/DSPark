@@ -3498,6 +3498,59 @@ DSPARK_TEST(Oscillator_moving_pitch_takes_the_edge_from_the_step_that_crossed_it
     EXPECT_LT(worst, 1e-12);
 }
 
+// An empty callback between a pitch change and the next sample must
+// preserve the step that crossed the edge. The first nonempty callback
+// still needs the old step, even when it uses a different block path.
+DSPARK_TEST(Oscillator_empty_blocks_preserve_the_step_into_the_next_sample)
+{
+    const auto check = []<typename T>() {
+        using O = Oscillator<T>;
+        using W = typename O::Waveform;
+        using S = typename O::TriangleShape;
+        constexpr W waves[] = { W::Saw, W::Square, W::Triangle, W::Triangle };
+        constexpr int rates[] = { 0, 2048, 16384, 32768 };
+        long bad = 0;
+        for (size_t w = 0; w < std::size(waves); ++w)
+            for (const int pitch : rates)
+                for (int moving = 0; moving < 2; ++moving)
+                {
+                    O direct, empty;
+                    O* const pair[] = { &direct, &empty };
+                    for (auto* osc : pair)
+                    {
+                        osc->prepare(65536.0);
+                        osc->setWaveform(waves[w]);
+                        osc->setTriangleShape(w == 3 ? S::Linear : S::Analog);
+                        osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                        osc->setFrequency(T(8192));
+                        osc->setPhase(T(0.9375));
+                        (void) osc->getNextSample();
+                        osc->setFrequency(static_cast<T>(pitch));
+                    }
+                    T untouched = T(7);
+                    const T hz = T(110);
+                    if (moving) empty.processBlock(&untouched, 0, &hz);
+                    else empty.processBlock(&untouched, 0);
+                    if (untouched != T(7) || direct.getPhase() != empty.getPhase()
+                        || direct.getFrequency() != empty.getFrequency()) ++bad;
+                    for (int i = 0; i < 16; ++i)
+                        if (sampleBits(direct.getNextSample()) != sampleBits(empty.getNextSample())) ++bad;
+                }
+        return bad;
+    };
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        bad += check.template operator()<float>();
+        bad += check.template operator()<double>();
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  differences across an empty block at a wrap " << bad << "\n";
+    EXPECT_EQ(bad, 0L);
+}
+
 // A width that moves the falling edge to just behind the phase places it
 // for the next sample as a step would have crossed it: the residual takes
 // the quotient of the step into that sample, the increment kept since the

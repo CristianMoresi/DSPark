@@ -977,8 +977,12 @@ public:
             case kSamplePlain + 1: return plainSample<Waveform::Saw>();
             case kSamplePlain + 2: return plainSample<Waveform::Square>();
             case kSamplePlain + 3: return plainTriangle();
-            case kSampleLine:      return linePlainSample();
-            case kSampleLineTable: return nextLineSample();
+            case kSampleLine:
+                if constexpr (kForms.linePath) return linePlainSample();
+                else return nextSpecialSample();
+            case kSampleLineTable:
+                if constexpr (kForms.linePath) return nextLineSample();
+                else return nextSpecialSample();
             default:               return nextSpecialSample();
         }
     }
@@ -1047,26 +1051,20 @@ private:
             // Even away from either edge the next width may put the fall
             // just behind the phase. Keep the actual step for that sample.
             stepUnits_ = d;
-            // From a sixteenth of a cycle up at a held pitch, a quarter of
-            // the samples or more lie within a step of an edge, and the test
-            // below cost more than it saved (up to a fifth of the sample at
-            // a third of the rate): the formula of a held pitch at once.
-            if (((d >> kHeldFirstShift) != 0) & (s == d))
-                return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
+            // At high pitches a held pulse can take its formula before testing either edge.
+            if constexpr (kForms.pulseShift != 0)
+            {
+                if (((d >> kForms.pulseShift) != 0) & (s == d))
+                    return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
+            }
             const std::uint64_t h = (u - e) & (kCycleUnits - 1);
             const std::uint64_t hNext = (next - e) & (kCycleUnits - 1);
             if ((u < s) | (next < d) | (h < s) | (hNext < d)) [[unlikely]]
             {
-                // With the step kept at the increment (a held pitch, which
-                // leaves the step as it is) the formula of a held pitch
-                // itself, the two residuals each behind its own test.
-                // Otherwise the residual of each edge the sample lies within
-                // a step of, by polyBlep()'s expression on the same quotient,
-                // and nothing for an edge it does not: with the step kept at
-                // the increment that is the formula of a held pitch bit for
-                // bit (a residual of an edge out of reach is zero and leaves
-                // the sum as it is).
-                if (s == d) [[likely]] return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
+                if constexpr (kForms.wholeEdge)
+                {
+                    if (s == d) [[likely]] return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
+                }
                 return movingPolyValue<W>(u, next, movingReach(d), movingReach(s), movingPulse());
             }
             return static_cast<T>(((u < e) ? 1.0 : -1.0) - static_cast<Phase>(pulseDc_));
@@ -4484,12 +4482,28 @@ private:
         else return r >= kHalfCycleUnits - d;
     }
 
-    /// From 2^-kHeldFirstShift of a cycle up, getNextSample() at a held
-    /// pitch takes the pulse's formula of a held pitch at once, without the
-    /// test of a sample within a step of an edge (see plainSample()), and
-    /// from twice that the linear triangle's (see linePlainSample()): the
-    /// increment in units shifted right by it, or by one more, is not zero.
-    static constexpr int kHeldFirstShift = 48;
+    /// Measured choices for a single sample. A nonzero shift selects
+    /// the held-pitch formula when the step reaches 2^shift grid units.
+    /// A zero shift keeps the distance test at every pitch.
+    struct SampleForms
+    {
+        int pulseShift;
+        int lineShift;
+        bool linePath;    ///< Dispatch the linear triangle directly.
+        bool wholeEdge;   ///< At a held pitch, try both edges in the waveform formula.
+        bool compareSine; ///< Reduce a sine argument in one cycle by comparison.
+    };
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    static constexpr SampleForms kForms{ 0, 50, false, false, false };
+#elif defined(_MSC_VER) && !defined(__clang__)
+    static constexpr SampleForms kForms{ 0, 0, true, false, true };
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr SampleForms kForms{ 49, 49, true, false, true };
+#elif defined(__AVX2__)
+    static constexpr SampleForms kForms{ 48, 50, true, true, true };
+#else
+    static constexpr SampleForms kForms{ 48, 49, true, true, true };
+#endif
     /// polyBlep()'s least increment in units of the grid: an increment below
     /// it has no residual (see polyLoopUnits()).
     static constexpr double kLeastUnits = 1e-10 * kGridUnits;
@@ -4629,12 +4643,14 @@ private:
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
         const auto w = static_cast<std::uint8_t>(waveform_);
-        // The linear triangle without hard sync or the sum of harmonics has
-        // ways of its own: through nextSpecialSample() it took two calls out
-        // of line and two tests a sample.
-        if (special_ && plain)
-            samplePath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kSampleLineTable : kSampleLine;
-        else if (special_) samplePath_ = kSampleSpecial;
+        if (special_)
+        {
+            samplePath_ = kSampleSpecial;
+            if constexpr (kForms.linePath)
+            {
+                if (plain) samplePath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kSampleLineTable : kSampleLine;
+            }
+        }
         else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
             samplePath_ = static_cast<std::uint8_t>(kSampleTable + w);
         else samplePath_ = static_cast<std::uint8_t>(kSamplePlain + w);
@@ -5160,6 +5176,7 @@ private:
      */
     [[nodiscard]] static DSPARK_OSC_INLINE Phase sineOf(Phase x) noexcept
     {
+        if constexpr (!kForms.compareSine) return fastSin(x);
         const Phase k = (x * invTwoPi<Phase> + Phase(0.5) >= Phase(1)) ? Phase(1) : Phase(0);
         x -= k * Phase(6.28125);
         x -= k * Phase(0.0019353071795864769253);
@@ -6303,21 +6320,21 @@ private:
         const std::uint64_t d = incUnits_;
         const std::uint64_t s = stepUnits_;
         phaseUnits_ = wrapUnits(u + d);
-        // From an eighth of a cycle up at a held pitch (half the samples or
-        // more within a step of a corner), the formula of a held pitch at
-        // once (see plainSample()).
-        if (((d >> (kHeldFirstShift + 1)) != 0) & (s == d))
-            return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseInc_));
+        // The held-pitch formula can skip the corner tests at high pitches.
+        if constexpr (kForms.lineShift != 0)
+        {
+            if (((d >> kForms.lineShift) != 0) & (s == d))
+                return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseInc_));
+        }
         // The phase within its half (exact): the distance past the corner
         // behind it.
         const std::uint64_t r = withinHalf(u);
         if ((r < s) | nearHalfEnd(r, d)) [[unlikely]]
         {
-            // A held pitch leaves the step as it is (see triangleEdgeValue())
-            // and takes the formula of a held pitch itself, each corner's
-            // residual behind its own test.
-            if (s == d) [[likely]] return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseInc_));
-            return lineStepSample(u);
+            if (s != d) [[unlikely]] return lineStepSample(u);
+            if constexpr (kForms.wholeEdge)
+                return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseInc_));
+            else return static_cast<T>(lineHeldCorner(u, r, d));
         }
         return static_cast<T>(lineNaive(phaseOf(u)));
     }

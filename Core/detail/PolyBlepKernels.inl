@@ -384,10 +384,11 @@ inline __m128i movingUnitsOf(__m128d y, __m128d half, __m128d magic, __m128i mag
  * For a frequency in range the units are movingUnitOf()'s, bit for bit: the
  * sum of one half and the rounded product truncated by a rounding toward
  * zero (AVX2), by the conversion's own (NEON, which saturates), and in SSE2
- * as movingUnitsOf() does. NEON converts through a signed integer so that
- * negative pitches down to minus Nyquist do not raise invalid before the
- * caller can reject the block. The largest valid result is 2^51.
- * NEON's least and largest carry a NaN on; on x86
+ * as movingUnitsOf() does. On NEON the unsigned minimum of the input bits
+ * with the bits of the positive limit @p top keeps the conversion in range
+ * even on rejected lanes. The sign bit puts a negative value above the
+ * limit in this comparison.
+ * The least and largest use the original inputs and carry a NaN on; on x86
  * they pass one over, and the sum of the frequencies, NaN with any of them,
  * tells it (also, and harmlessly, with infinities of both signs). Narrow
  * keeps the AVX2 copy to 128-bit registers, for code MSVC builds without
@@ -395,7 +396,7 @@ inline __m128i movingUnitsOf(__m128d y, __m128d half, __m128d magic, __m128i mag
  * callers, so that a kernel's own clears the upper halves after it.
  */
 template <int W = kVecWidth<double>, bool Narrow = false, typename F>
-DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi) noexcept
+DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi, [[maybe_unused]] F top) noexcept
 {
     F least = f[0], most = f[0];
     bool clean = true;
@@ -406,18 +407,20 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
     {
         if (n >= 4)
         {
+            const uint32x4_t limit = vreinterpretq_u32_f32(vdupq_n_f32(top));
             float32x4_t mn = vld1q_f32(f), mx = mn;
             for (; i + 4 <= n; i += 4)
             {
                 const float32x4_t v = vld1q_f32(f + i);
                 mn = vminq_f32(mn, v);
                 mx = vmaxq_f32(mx, v);
-                float64x2_t y0 = vmulq_f64(vcvt_f64_f32(vget_low_f32(v)), s);
-                float64x2_t y1 = vmulq_f64(vcvt_high_f64_f32(v), s);
+                const float32x4_t t = vreinterpretq_f32_u32(vminq_u32(vreinterpretq_u32_f32(v), limit));
+                float64x2_t y0 = vmulq_f64(vcvt_f64_f32(vget_low_f32(t)), s);
+                float64x2_t y1 = vmulq_f64(vcvt_high_f64_f32(t), s);
                 DSPARK_OSC_ROUNDED(y0);
                 DSPARK_OSC_ROUNDED(y1);
-                vst1q_u64(du + i, vreinterpretq_u64_s64(vcvtq_s64_f64(vaddq_f64(y0, half))));
-                vst1q_u64(du + i + 2, vreinterpretq_u64_s64(vcvtq_s64_f64(vaddq_f64(y1, half))));
+                vst1q_u64(du + i, vcvtq_u64_f64(vaddq_f64(y0, half)));
+                vst1q_u64(du + i + 2, vcvtq_u64_f64(vaddq_f64(y1, half)));
             }
             least = vminvq_f32(mn);
             most = vmaxvq_f32(mx);
@@ -427,15 +430,20 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
     {
         if (n >= 2)
         {
+            // Cap the high word only. All low words pass unchanged, and
+            // the few extra low bits above top cannot double the product.
+            const uint32x4_t limit = vreinterpretq_u32_u64(
+                vdupq_n_u64(std::bit_cast<std::uint64_t>(top) | 0xffffffffULL));
             float64x2_t mn = vld1q_f64(f), mx = mn;
             for (; i + 2 <= n; i += 2)
             {
                 const float64x2_t v = vld1q_f64(f + i);
                 mn = vminq_f64(mn, v);
                 mx = vmaxq_f64(mx, v);
-                float64x2_t y = vmulq_f64(v, s);
+                const float64x2_t t = vreinterpretq_f64_u32(vminq_u32(vreinterpretq_u32_f64(v), limit));
+                float64x2_t y = vmulq_f64(t, s);
                 DSPARK_OSC_ROUNDED(y);
-                vst1q_u64(du + i, vreinterpretq_u64_s64(vcvtq_s64_f64(vaddq_f64(y, half))));
+                vst1q_u64(du + i, vcvtq_u64_f64(vaddq_f64(y, half)));
             }
             least = vminvq_f64(mn);
             most = vmaxvq_f64(mx);
@@ -624,7 +632,13 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
         clean = clean && v == v;
         least = (v < least) ? v : least;
         most = (v > most) ? v : most;
+#if defined(DSPARK_SIMD_NEON)
+        using Word = std::conditional_t<sizeof(F) == 4, std::uint32_t, std::uint64_t>;
+        const Word bits = std::min(std::bit_cast<Word>(v), std::bit_cast<Word>(top));
+        du[i] = movingUnitAny(std::bit_cast<F>(bits), scale);
+#else
         du[i] = movingUnitAny(v, scale);
+#endif
     }
     lo = least;
     hi = most;
@@ -1143,7 +1157,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             F lo, hi;
             // Each way out clears the upper halves (see DSPARK_SIMD_AVX2_LEAVE();
             // MSVC forces movingPrepare() in, which leaves no call in the loop).
-            if (!movingPrepare(f + c, m, s.scale, du, lo, hi))
+            if (!movingPrepare(f + c, m, s.scale, du, lo, hi, static_cast<F>(s.top)))
             {
                 if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
                 return c;

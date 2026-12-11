@@ -3756,7 +3756,7 @@ long inactiveControlHarmonics(bool width)
     return bad;
 }
 
-template <typename T>
+template <typename T, size_t N>
 long clampedPitchBlock()
 {
     using O = Oscillator<T>;
@@ -3765,9 +3765,16 @@ long clampedPitchBlock()
     block.prepare(48000.0);
     single.setWaveform(O::Waveform::Sine);
     block.setWaveform(O::Waveform::Sine);
-    std::array<T, 64> hz{}, out{};
+    std::array<T, N> hz{}, out{};
     for (size_t i = 0; i < hz.size(); ++i)
         hz[i] = T(750) * (static_cast<T>(i) - T(32));
+    if constexpr (N == 63)
+    {
+        // Out of range even for a signed 64-bit step. Exercise both a
+        // vector lane and the scalar tail before the block is rejected.
+        hz[2] = T(3000 * 48000);
+        hz.back() = T(3000 * 48000);
+    }
     long bad = 0;
 #if defined(FE_INVALID)
     std::fenv_t saved{};
@@ -3780,7 +3787,7 @@ long clampedPitchBlock()
 #endif
     for (size_t i = 0; i < hz.size(); ++i)
     {
-        single.setFrequency(std::max(T(0), hz[i]));
+        single.setFrequency(std::clamp(hz[i], T(0), T(24000)));
         if (sampleBits(single.getNextSample()) != sampleBits(out[i])) ++bad;
     }
     if (single.getPhase() != block.getPhase() || single.getFrequency() != block.getFrequency()) ++bad;
@@ -3801,10 +3808,10 @@ DSPARK_TEST(Oscillator_controls_for_an_inactive_waveform_leave_the_stream_intact
     EXPECT_EQ(width, 0L);
 }
 
-DSPARK_TEST(Oscillator_controls_clamp_negative_pitches_without_invalid_conversion)
+DSPARK_TEST(Oscillator_controls_clamp_pitches_without_invalid_conversion)
 {
-    const long f = clampedPitchBlock<float>();
-    const long d = clampedPitchBlock<double>();
+    const long f = clampedPitchBlock<float, 64>() + clampedPitchBlock<float, 63>();
+    const long d = clampedPitchBlock<double, 64>() + clampedPitchBlock<double, 63>();
     std::cout << "  clamped block, invalid or mismatched samples, float " << f << ", double " << d << "\n";
     EXPECT_EQ(f, 0L);
     EXPECT_EQ(d, 0L);

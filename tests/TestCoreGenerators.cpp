@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -3667,6 +3668,146 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
                     if (sampleBits(moved.getNextSample()) != sampleBits(direct.getNextSample())) ++bad;
             }
     EXPECT_EQ(bad, 0L);
+}
+
+namespace {
+
+// Change a control while its waveform is silent. Both halves of an edge
+// belong to the same step, even when the pitch changes at the wrap.
+template <typename T>
+long inactiveControlEdges()
+{
+    using O = Oscillator<T>;
+    using W = typename O::Waveform;
+    using S = typename O::TriangleShape;
+    constexpr W waves[] = { W::Saw, W::Square };
+    long bad = 0;
+    for (const W wave : waves)
+        for (int block = 0; block < 2; ++block)
+            for (int shape = 0; shape < 2; ++shape)
+            {
+                O osc;
+                osc.prepare(65536.0);
+                osc.setWaveform(wave);
+                osc.setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                osc.setTriangleShape(shape ? S::Analog : S::Linear);
+                osc.setFrequency(T(8192));
+                osc.setPhase(T(0.9375));
+                (void) osc.getNextSample();
+                osc.setFrequency(T(2048));
+                const S next = shape ? S::Linear : S::Analog;
+                osc.setTriangleShape(next);
+                if (osc.getTriangleShape() != next) ++bad;
+                std::array<T, 16> out{};
+                if (block) osc.processBlock(out.data(), out.size());
+                else out[0] = osc.getNextSample();
+                // Halfway through the old step, a quarter of the edge
+                // correction remains on the sample at phase 1/16.
+                if (out[0] != (wave == W::Saw ? T(-0.625) : T(0.75))) ++bad;
+            }
+    return bad;
+}
+
+// Changing an unused control must neither defer the change to the sum of
+// harmonics nor make a voice already there start the table again.
+template <typename T>
+long inactiveControlHarmonics(bool width)
+{
+    using O = Oscillator<T>;
+    using W = typename O::Waveform;
+    using S = typename O::TriangleShape;
+    constexpr W waves[] = { W::Saw, W::Square, W::Triangle };
+    constexpr int starts[] = { 0, 6000 };
+    long bad = 0;
+    for (const W wave : waves)
+    {
+        if (wave == (width ? W::Square : W::Triangle)) continue;
+        for (const int start : starts)
+        {
+            O a, b;
+            O* const pair[] = { &a, &b };
+            for (auto* osc : pair)
+            {
+                osc->prepare(48000.0);
+                osc->setWaveform(wave);
+                osc->setAntiAliasing(O::AntiAliasing::MinBLEP);
+                osc->setFrequency(T(3520));
+                osc->reset();
+                for (int i = 0; i < start; ++i) (void) osc->getNextSample();
+            }
+            std::array<T, 31> x{}, y{};
+            for (int pass = 0; pass < 64; ++pass)
+            {
+                if (width)
+                {
+                    const T duty = pass % 2 ? T(0.25) : T(0.75);
+                    b.setPulseWidth(duty);
+                    if (b.getPulseWidth() != duty) ++bad;
+                }
+                else b.setTriangleShape(pass % 2 ? S::Analog : S::Linear);
+                if (sampleBits(a.getNextSample()) != sampleBits(b.getNextSample())) ++bad;
+                a.processBlock(x.data(), x.size());
+                b.processBlock(y.data(), y.size());
+                for (size_t i = 0; i < x.size(); ++i)
+                    if (sampleBits(x[i]) != sampleBits(y[i])) ++bad;
+            }
+        }
+    }
+    return bad;
+}
+
+template <typename T>
+long clampedPitchBlock()
+{
+    using O = Oscillator<T>;
+    O single, block;
+    single.prepare(48000.0);
+    block.prepare(48000.0);
+    single.setWaveform(O::Waveform::Sine);
+    block.setWaveform(O::Waveform::Sine);
+    std::array<T, 64> hz{}, out{};
+    for (size_t i = 0; i < hz.size(); ++i)
+        hz[i] = T(750) * (static_cast<T>(i) - T(32));
+    long bad = 0;
+#if defined(FE_INVALID)
+    std::fenv_t saved{};
+    if (std::feholdexcept(&saved) != 0) return 1;
+#endif
+    block.processBlock(out.data(), out.size(), hz.data());
+#if defined(FE_INVALID)
+    const int invalid = std::fetestexcept(FE_INVALID);
+    if (std::fesetenv(&saved) != 0 || invalid != 0) ++bad;
+#endif
+    for (size_t i = 0; i < hz.size(); ++i)
+    {
+        single.setFrequency(std::max(T(0), hz[i]));
+        if (sampleBits(single.getNextSample()) != sampleBits(out[i])) ++bad;
+    }
+    if (single.getPhase() != block.getPhase() || single.getFrequency() != block.getFrequency()) ++bad;
+    return bad;
+}
+
+} // namespace
+
+DSPARK_TEST(Oscillator_controls_for_an_inactive_waveform_leave_the_stream_intact)
+{
+    const long edges = inactiveControlEdges<float>() + inactiveControlEdges<double>();
+    const long shape = inactiveControlHarmonics<float>(false) + inactiveControlHarmonics<double>(false);
+    const long width = inactiveControlHarmonics<float>(true) + inactiveControlHarmonics<double>(true);
+    std::cout << "  inactive controls, differences at edges " << edges << ", held shape " << shape
+              << ", held width " << width << "\n";
+    EXPECT_EQ(edges, 0L);
+    EXPECT_EQ(shape, 0L);
+    EXPECT_EQ(width, 0L);
+}
+
+DSPARK_TEST(Oscillator_controls_clamp_negative_pitches_without_invalid_conversion)
+{
+    const long f = clampedPitchBlock<float>();
+    const long d = clampedPitchBlock<double>();
+    std::cout << "  clamped block, invalid or mismatched samples, float " << f << ", double " << d << "\n";
+    EXPECT_EQ(f, 0L);
+    EXPECT_EQ(d, 0L);
 }
 
 // A waveform that has held its pitch is written as the sum of its harmonics

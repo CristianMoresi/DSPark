@@ -315,9 +315,12 @@ DSPARK_TEST(Oscillator_sine_is_fastSin_of_its_phase)
             for (size_t n = 0; n < out.size(); ++n)
             {
                 const std::uint64_t u = (static_cast<std::uint64_t>(n) * d) & (kUnits - 1);
-                const double expected = fastSin(static_cast<double>(u) * (twoPi<double> / 0x1p52));
+                // Compare at the rounded argument. A fused product and
+                // subtraction in the reference would skip that rounding.
+                const volatile double argument = static_cast<double>(u) * (twoPi<double> / 0x1p52);
+                const double expected = fastSin(static_cast<double>(argument));
                 ++compared;
-                if (out[n] != expected) ++differing;
+                if (std::bit_cast<std::uint64_t>(out[n]) != std::bit_cast<std::uint64_t>(expected)) ++differing;
             }
         }
     std::cout << "  sine against fastSin() of its phase, samples that differ: " << differing << " of " << compared
@@ -4007,10 +4010,11 @@ DSPARK_TEST(Oscillator_instances_stay_small)
         return (2 * static_cast<size_t>(MinBlepTable<float>::kTaps) + static_cast<size_t>(MinBlepTable<float>::kStoreMargin))
                    * sample + 512;
     };
+    std::cout << "  an oscillator takes " << sizeof(Oscillator<float>) << " bytes in float and "
+              << sizeof(Oscillator<double>) << " in double (bounds " << bound(sizeof(float)) << " and "
+              << bound(sizeof(double)) << ")\n";
     EXPECT_TRUE(sizeof(Oscillator<float>) <= bound(sizeof(float)));
     EXPECT_TRUE(sizeof(Oscillator<double>) <= bound(sizeof(double)));
-    std::cout << "  an oscillator takes " << sizeof(Oscillator<float>) << " bytes in float and "
-              << sizeof(Oscillator<double>) << " in double\n";
     // One that never sees MinBLEP mode keeps nothing more, and still plays;
     // one prepared in it sums its harmonics.
     Oscillator<double> lfo, voice;

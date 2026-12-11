@@ -8361,7 +8361,6 @@ private:
     TriangleState tri_;               ///< Leaky-integrator state (double: recursive state rule).
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
-    bool     syncOn_     = false;
     Phase    polySpan_   = 0.0;   ///< Cycles a PolyBLEP block spans at most to go by processBlock()'s own loop.
     std::uint64_t edgeUnits_ = kCycleUnits;   ///< fallingEdgeUnits(), the wrap's for the saw (see refreshEdgeUnits()).
     double   gridRate_ = kGridUnits / 48000.0;   ///< invSampleRate_ times kGridUnits (exact): a frequency to units of the grid.
@@ -8383,7 +8382,6 @@ private:
     Phase    triAnchorBlend_ = 0.0;  ///< triangleBlendAt() at triAnchorInc_ (see anchorTriBlend()).
     float    triBlendSlope_ = 0.0f;  ///< Its change per unit of the grid.
     float    triBlendCurve_ = 0.0f;  ///< Half its second derivative per unit squared.
-    bool     triBlendExact_ = false; ///< Each increment of the anchor's cell works the weight out itself (see anchorTriBlend()).
     Phase    blepDelay_  = 0.0;      ///< MinBlepTable::dcDelay(), cached by prepare().
     Phase    perCycleInc_ = -1.0;    ///< Increment perCycle_ was computed for (cache key).
     Phase    perCycle_   = 0.0;      ///< 1 / increment (see samplesPerCycle()).
@@ -8398,6 +8396,8 @@ private:
     bool     harmOdd_    = false;    ///< The harmonics summed are the odd ones (see harmonicOdd()).
     bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
     bool     lineShape_  = false;    ///< The Triangle is drawn as straight segments (see setTriangleShape()).
+    bool     triBlendExact_ = false; ///< Each increment of the anchor's cell works the weight out itself (see anchorTriBlend()).
+    bool     syncOn_     = false;    ///< Hard sync is on (see setSyncRatio()).
     std::uint8_t harmCount_ = 0;     ///< Terms summed.
     std::uint8_t harmFastSlots_ = 0; ///< Harmonics of the plain recurrence (its slots in use).
     int      harmPos_    = 0;        ///< Next sample of harm_->buf (kHarmonicGroup: none left).

@@ -396,7 +396,8 @@ inline __m128i movingUnitsOf(__m128d y, __m128d half, __m128d magic, __m128i mag
  * callers, so that a kernel's own clears the upper halves after it.
  */
 template <int W = kVecWidth<double>, bool Narrow = false, typename F>
-DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi, [[maybe_unused]] F top) noexcept
+DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du,
+                                        F& lo, F& hi, F top) noexcept
 {
     F least = f[0], most = f[0];
     bool clean = true;
@@ -632,13 +633,7 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
         clean = clean && v == v;
         least = (v < least) ? v : least;
         most = (v > most) ? v : most;
-#if defined(DSPARK_SIMD_NEON)
-        using Word = std::conditional_t<sizeof(F) == 4, std::uint32_t, std::uint64_t>;
-        const Word bits = std::min(std::bit_cast<Word>(v), std::bit_cast<Word>(top));
-        du[i] = movingUnitAny(std::bit_cast<F>(bits), scale);
-#else
-        du[i] = movingUnitAny(v, scale);
-#endif
+        du[i] = movingUnitAny(dspark::detail::boundedGridInput(v, top), scale);
     }
     lo = least;
     hi = most;

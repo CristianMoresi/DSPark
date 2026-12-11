@@ -232,6 +232,21 @@
 namespace dspark {
 namespace detail {
 
+/// A safe input to the grid conversion, unchanged for a pitch in range.
+/// The caller still checks the original minimum and maximum. Even a rejected
+/// lane must be safe if the compiler converts before selecting a fallback.
+/// In unsigned bit order a negative pitch is above every nonnegative one.
+template <typename F>
+inline F boundedGridInput(F v, F top) noexcept
+{
+    if constexpr (sizeof(F) == 4 || sizeof(F) == 8)
+    {
+        using Word = std::conditional_t<sizeof(F) == 4, std::uint32_t, std::uint64_t>;
+        return std::bit_cast<F>(std::min(std::bit_cast<Word>(v), std::bit_cast<Word>(top)));
+    }
+    else return (v >= F(0) && v <= top) ? v : F(0);
+}
+
 /// What the PolyBLEP kernels of Oscillator::processBlock() with frequencies
 /// read of the oscillator, the same for every sample of a block (see
 /// simd::movingBlepBlock() in detail/PolyBlepKernels.inl).
@@ -400,7 +415,7 @@ inline std::uint64_t movingUnitOf(F v, double scale) noexcept
 /// The AVX2 copy on 128-bit registers where MSVC builds the code around it
 /// without VEX (see DSPARK_SIMD_AVX2_NARROW).
 template <typename F>
-inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi, [[maybe_unused]] F top) noexcept
+inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi, F top) noexcept
 {
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
   #if defined(DSPARK_SIMD_DISPATCH_AVX2)
@@ -417,7 +432,7 @@ inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F&
         clean = clean && v == v;
         least = (v < least) ? v : least;
         most = (v > most) ? v : most;
-        double y = static_cast<double>(v) * scale;
+        double y = static_cast<double>(boundedGridInput(v, top)) * scale;
         DSPARK_OSC_ROUNDED(y);
         const double z = y + 0.5;
         du[i] = (z >= 0.0 && z < 4503599627370496.0) ? static_cast<std::uint64_t>(static_cast<std::int64_t>(z)) : 0;

@@ -1020,18 +1020,16 @@ private:
             phaseUnits_ = next;
             const std::uint64_t h = (u - e) & (kCycleUnits - 1);
             const std::uint64_t hNext = (next - e) & (kCycleUnits - 1);
-            // At a held pitch from a sixteenth of a cycle up, the formula of
-            // a held pitch for every sample (see kDenseShift).
-            const bool dense = ((d >> kDenseShift) != 0) & (s == d);
-            if (dense | (u < s) | (next < d) | (h < s) | (hNext < d)) [[unlikely]]
+            if ((u < s) | (next < d) | (h < s) | (hNext < d)) [[unlikely]]
             {
-                // With the step kept at the increment (a held pitch) the
-                // formula of a held pitch, which takes the increment for
-                // both: the step into the sample where it lies past an edge
-                // by less than that, and where not none applies (see
-                // stepUnits_). The step stays as it is.
-                if (s == d) return plainValue<W>(phaseOf(u), phaseInc_, pulseWidth_, pulseDc_);
-                stepUnits_ = d;
+                // The residual of each edge the sample lies within a step
+                // of, by polyBlep()'s expression on the same quotient, and
+                // nothing for an edge it does not: with the step kept at the
+                // increment (a held pitch) the formula of a held pitch bit
+                // for bit, whose residual of an edge out of reach is zero
+                // and leaves the sum as it is. A held pitch leaves the step
+                // as it is.
+                if (s != d) [[unlikely]] stepUnits_ = d;
                 return movingPolyValue<W>(u, next, movingReach(d), movingReach(s), movingPulse());
             }
             return static_cast<T>(((u < e) ? 1.0 : -1.0) - static_cast<Phase>(pulseDc_));
@@ -4357,23 +4355,15 @@ private:
     /// Half a cycle: the PolyBLEP triangle's corners lie at the start of
     /// each half.
     static constexpr std::uint64_t kHalfCycleUnits = kCycleUnits / 2;
-    /// The shift that leaves a nonzero value from increments of a sixteenth
-    /// of a cycle up: there most samples of the pulse and the linear
-    /// triangle lie within a step of an edge (a quarter of them from a
-    /// sixteenth on, all of them from a quarter), and a sample at a held
-    /// pitch takes the formula of a held pitch with no test of the edges
-    /// first, as main's did. Below, the test spares that formula on most
-    /// samples. A shift rather than a comparison: no 64-bit constant.
-    static constexpr int kDenseShift = 48;
     /// Whether the arithmetic of a sample on the grid units (the paths a
     /// caller's loop inlines) takes forms with no 64-bit constant: one bit
     /// cleared or tested where a mask or a comparison with a power of two
-    /// would load a constant of ten bytes. With MSVC the loop that calls
-    /// getNextSample() kept five such constants in registers the calls
-    /// clobber and loaded them again after every sample of every waveform;
-    /// GCC loaded them in each waveform's code, every sample. On arm64 each
-    /// is one instruction, a logical immediate or a move.
-#if defined(__x86_64__) || defined(_M_X64)
+    /// would load a constant of ten bytes. GCC and Clang on x86-64 compile
+    /// them to bt and btr, and their loops that call getNextSample() load
+    /// fewer such constants every sample. MSVC compiles both forms with the
+    /// constants, and its loops measured cheaper with the masks. On arm64
+    /// each is one instruction, a logical immediate or a move.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static constexpr bool kUnitBits = true;
 #else
     static constexpr bool kUnitBits = false;
@@ -6199,18 +6189,52 @@ private:
         const std::uint64_t s = stepUnits_;
         phaseUnits_ = wrapUnits(u + d);
         // The phase within its half (exact): the distance past the corner
-        // behind it. At a held pitch from a sixteenth of a cycle up, the
-        // formula of a held pitch for every sample (see kDenseShift).
+        // behind it.
         const std::uint64_t r = withinHalf(u);
-        const bool dense = ((d >> kDenseShift) != 0) & (s == d);
-        if (dense | (r < s) | nearHalfEnd(r, d)) [[unlikely]]
+        if ((r < s) | nearHalfEnd(r, d)) [[unlikely]]
         {
-            // A held pitch leaves the step as it is (see triangleEdgeValue()),
-            // and takes the increment for it as it is.
+            // A held pitch leaves the step as it is (see triangleEdgeValue()).
             if (s != d) [[unlikely]] return lineStepSample(u);
-            return static_cast<T>(lineValueStep(phaseOf(u), phaseInc_, phaseInc_));
+            return static_cast<T>(lineHeldCorner(u, r, d));
         }
         return static_cast<T>(lineNaive(phaseOf(u)));
+    }
+
+    /**
+     * @brief lineValueStep() at a held pitch for the sample at the grid
+     *        units @p u, @p r within its half, within the increment @p d of
+     *        a corner: the residual of that corner alone, on the quotient
+     *        lineCornerStep() divides, added or taken away as it adds or
+     *        takes away the corner's. The other corner's residual is zero
+     *        there and leaves the sum as it is: the same value bit for bit,
+     *        with one quotient and one polynomial. A sample within a step of
+     *        both corners (above a quarter of a cycle) takes lineValueStep().
+     */
+    [[nodiscard]] DSPARK_OSC_INLINE Phase lineHeldCorner(std::uint64_t u, std::uint64_t r,
+                                                         std::uint64_t d) const noexcept
+    {
+        const Phase ph = phaseOf(u);
+        const Phase inc = phaseInc_;
+        const bool past = r < d;
+        const bool ahead = nearHalfEnd(r, d);
+        // Below polyBlep()'s least increment there is no residual.
+        if ((past & ahead) | (d < kLeastWhole)) [[unlikely]]
+            return lineValueStep(ph, inc, inc);
+        const Phase v = lineNaive(ph);
+        // The corner at the wrap adds its residual, the one at half the
+        // cycle takes it away: past the corner behind the sample that is
+        // the wrap's in the first half, ahead of the one in front of it
+        // the wrap's in the second.
+        const bool first = firstHalf(u);
+        if (past)
+        {
+            const Phase c = lineAfter(phaseOf(r) / inc, inc);
+            return first ? v + c : v - c;
+        }
+        // The units the sample after the corner lies past it: the
+        // numerator lineCornerStep() divides, exactly.
+        const Phase c = lineBefore(phaseOf(r + d - kHalfCycleUnits) / inc, inc);
+        return first ? v - c : v + c;
     }
 
     /** @brief linePlainSample() next to a corner after a change of pitch, at

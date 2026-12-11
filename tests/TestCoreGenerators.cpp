@@ -3829,8 +3829,9 @@ long finitePitchFlags()
     // The double just below half a grid unit rounds up when 0.5 is
     // added before truncation, but down if rounded directly.
     const T edge = std::nextafter(T(65536.0 * 0x1p-53), T(0));
-    const T pitches[] = { T(0), -high, high, std::numeric_limits<T>::quiet_NaN(), edge };
-    constexpr size_t lengths[] = { 16, 31, 63, 64, 127 };
+    const T pitches[] = { T(0), -T(0), -std::numeric_limits<T>::denorm_min(), -high,
+                          high, std::numeric_limits<T>::quiet_NaN(), edge };
+    constexpr size_t lengths[] = { 16, 17, 31, 63, 64, 65, 127 };
     long bad = 0;
     for (const W wave : waves)
         for (const size_t n : lengths)
@@ -3851,8 +3852,13 @@ long finitePitchFlags()
                 for (size_t i = 0; i < n; ++i) hz[i] = static_cast<T>(33 + i);
                 // Stop on a corner, or reject a pitch in the first
                 // register before a later register overwrites its lanes.
-                hz[0] = f;
-                hz[3] = f;
+                // Also put negative zero in the tail alone. Some kernels
+                // defer an entire piece to scalar code on a zero lane.
+                if (f != T(0) || !std::signbit(f))
+                {
+                    hz[0] = f;
+                    hz[3] = f;
+                }
                 if (std::isfinite(f)) hz[n - 1] = f;
 #if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
                 std::fenv_t saved{};

@@ -72,6 +72,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -235,14 +236,16 @@ namespace detail {
 /// A safe input to the grid conversion, unchanged for a pitch in range.
 /// The caller still checks the original minimum and maximum. Even a rejected
 /// lane must be safe if the compiler converts before selecting a fallback.
-/// In unsigned bit order a negative pitch is above every nonnegative one.
+/// The original bounds reject negative pitches, but allow either sign of
+/// zero. Cap the magnitude so both zeros leave the phase at rest.
 template <typename F>
 inline F boundedGridInput(F v, F top) noexcept
 {
     if constexpr (sizeof(F) == 4 || sizeof(F) == 8)
     {
         using Word = std::conditional_t<sizeof(F) == 4, std::uint32_t, std::uint64_t>;
-        return std::bit_cast<F>(std::min(std::bit_cast<Word>(v), std::bit_cast<Word>(top)));
+        const Word magnitude = std::bit_cast<Word>(v) & (std::numeric_limits<Word>::max() >> 1);
+        return std::bit_cast<F>(std::min(magnitude, std::bit_cast<Word>(top)));
     }
     else return (v >= F(0) && v <= top) ? v : F(0);
 }

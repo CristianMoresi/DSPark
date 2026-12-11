@@ -72,6 +72,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -235,14 +236,16 @@ namespace detail {
 /// A safe input to the grid conversion, unchanged for a pitch in range.
 /// The caller still checks the original minimum and maximum. Even a rejected
 /// lane must be safe if the compiler converts before selecting a fallback.
-/// In unsigned bit order a negative pitch is above every nonnegative one.
+/// The original bounds reject negative pitches, but allow either sign of
+/// zero. Cap the magnitude so both zeros leave the phase at rest.
 template <typename F>
 inline F boundedGridInput(F v, F top) noexcept
 {
     if constexpr (sizeof(F) == 4 || sizeof(F) == 8)
     {
         using Word = std::conditional_t<sizeof(F) == 4, std::uint32_t, std::uint64_t>;
-        return std::bit_cast<F>(std::min(std::bit_cast<Word>(v), std::bit_cast<Word>(top)));
+        const Word magnitude = std::bit_cast<Word>(v) & (std::numeric_limits<Word>::max() >> 1);
+        return std::bit_cast<F>(std::min(magnitude, std::bit_cast<Word>(top)));
     }
     else return (v >= F(0) && v <= top) ? v : F(0);
 }
@@ -7733,7 +7736,15 @@ private:
     DSPARK_NOINLINE void refreshPerCycle() noexcept
     {
         perCycleInc_ = phaseInc_;
-        perCycle_ = (phaseInc_ > 0.0) ? 1.0 / phaseInc_ : 0.0;
+        // A stopped saw can still empty the correction store. Keep the
+        // reciprocal behind its test even if the compiler uses a select.
+        if (phaseInc_ > 0.0)
+        {
+            Phase divisor = phaseInc_;
+            DSPARK_OSC_ROUNDED(divisor);
+            perCycle_ = 1.0 / divisor;
+        }
+        else perCycle_ = 0.0;
         const std::uint64_t du = unitsOf(phaseInc_);
         for (size_t k = 0; k < laneSteps_.size(); ++k)
             laneSteps_[k] = static_cast<std::uint64_t>(k) * du;

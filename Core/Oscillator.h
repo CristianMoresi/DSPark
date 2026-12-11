@@ -232,6 +232,21 @@
 namespace dspark {
 namespace detail {
 
+/// A safe input to the grid conversion, unchanged for a pitch in range.
+/// The caller still checks the original minimum and maximum. Even a rejected
+/// lane must be safe if the compiler converts before selecting a fallback.
+/// In unsigned bit order a negative pitch is above every nonnegative one.
+template <typename F>
+inline F boundedGridInput(F v, F top) noexcept
+{
+    if constexpr (sizeof(F) == 4 || sizeof(F) == 8)
+    {
+        using Word = std::conditional_t<sizeof(F) == 4, std::uint32_t, std::uint64_t>;
+        return std::bit_cast<F>(std::min(std::bit_cast<Word>(v), std::bit_cast<Word>(top)));
+    }
+    else return (v >= F(0) && v <= top) ? v : F(0);
+}
+
 /// What the PolyBLEP kernels of Oscillator::processBlock() with frequencies
 /// read of the oscillator, the same for every sample of a block (see
 /// simd::movingBlepBlock() in detail/PolyBlepKernels.inl).
@@ -395,18 +410,19 @@ inline std::uint64_t movingUnitOf(F v, double scale) noexcept
 /// simd::movingPrepare() on the kernel set in use, otherwise one by one: the
 /// units of the phase grid of the frequencies f[0 .. n) into du[0 .. n)
 /// (those in range as movingUnitOf() makes them, the others any value), and
-/// the least and the largest frequency; false where one of them may be NaN.
+/// the least and the largest frequency. Only frequencies from zero to @p top
+/// are in range. A possible NaN gives false.
 /// The AVX2 copy on 128-bit registers where MSVC builds the code around it
 /// without VEX (see DSPARK_SIMD_AVX2_NARROW).
 template <typename F>
-inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi) noexcept
+inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F& lo, F& hi, F top) noexcept
 {
 #if defined(DSPARK_SIMD_SSE2) || defined(DSPARK_SIMD_NEON)
   #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::isRuntimeDispatchActive())
-        return simd::avx2::movingPrepare<4, DSPARK_SIMD_AVX2_NARROW != 0>(f, n, scale, du, lo, hi);
+        return simd::avx2::movingPrepare<4, DSPARK_SIMD_AVX2_NARROW != 0>(f, n, scale, du, lo, hi, top);
   #endif
-    return simd::movingPrepare(f, n, scale, du, lo, hi);
+    return simd::movingPrepare(f, n, scale, du, lo, hi, top);
 #else
     F least = f[0], most = f[0];
     bool clean = true;
@@ -416,7 +432,7 @@ inline bool movingPrepare(const F* f, int n, double scale, std::uint64_t* du, F&
         clean = clean && v == v;
         least = (v < least) ? v : least;
         most = (v > most) ? v : most;
-        double y = static_cast<double>(v) * scale;
+        double y = static_cast<double>(boundedGridInput(v, top)) * scale;
         DSPARK_OSC_ROUNDED(y);
         const double z = y + 0.5;
         du[i] = (z >= 0.0 && z < 4503599627370496.0) ? static_cast<std::uint64_t>(static_cast<std::int64_t>(z)) : 0;
@@ -2953,7 +2969,7 @@ private:
                                    std::uint64_t* du) const noexcept
     {
         T lo, hi;
-        if (!detail::movingPrepare(f, m, scale, du, lo, hi) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
+        if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
         double most = static_cast<double>(hi) * scale;
         DSPARK_OSC_ROUNDED(most);
         if (!(most <= 0.5 * kGridUnits)) return false;
@@ -2975,7 +2991,7 @@ private:
                                                              std::uint64_t* du) const noexcept
     {
         T lo, hi;
-        if (!detail::movingPrepare(f, m, scale, du, lo, hi) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
+        if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
         double most = static_cast<double>(hi) * scale;
         DSPARK_OSC_ROUNDED(most);
         if (!(most <= 0.5 * kGridUnits)) return false;

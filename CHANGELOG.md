@@ -621,6 +621,14 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `Oscillator` keeps a saw or pulse's PolyBLEP correction across a change
+  of the inactive triangle shape. Losing the second half of a correction
+  could move the next sample by 0.25 at a pitch change. Changing the shape
+  or pulse width while another waveform plays also leaves its sum of
+  harmonics running.
+- `Oscillator` on arm64 no longer raises the invalid floating-point flag
+  while clamping a pitch sweep from minus Nyquist to Nyquist in a block.
+  The output samples are unchanged.
 - `WavetableBank`, `ResonanceSuppressor`, `Saturation` (exciter) and
   `PitchFollower`: the six loops over constant braced lists now run over
   named arrays or an index. One compiler (GCC 13 on arm64, GNU mode) was

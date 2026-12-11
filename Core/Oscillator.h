@@ -764,15 +764,16 @@ public:
     {
         const bool line = shape == TriangleShape::Linear;
         if (line == lineShape_) return;
-        if (harmonic_) leaveHarmonic(phaseInc_);
+        if (harmonic_ && waveform_ == Waveform::Triangle) leaveHarmonic(phaseInc_);
         lineShape_ = line;
         // The curve's normalization and decay are not kept while the
         // segments play (see refreshPitchWork()): seedTriangle() works the
         // normalization out below, and the kernel its decay.
         if (!line && antiAliasing_ == AntiAliasing::PolyBLEP) triKept_ = false;
+        // A step the saw or pulse took into this sample still belongs to it.
+        if (waveform_ != Waveform::Triangle) return;
         restartStep();
         refreshBlockPath();
-        if (waveform_ != Waveform::Triangle) return;
         // The analog curve picks up on its steady cycle at the phase (its
         // normalization is not kept while the segments play).
         if (!line) seedTriangle();
@@ -849,11 +850,17 @@ public:
         if (width != width) return;
         const T w = std::clamp(width, kMinPulseWidth, T(1) - kMinPulseWidth);
         if (w == pulseWidth_) return;
-        if (harmonic_) [[unlikely]] leaveHarmonic(phaseInc_);
+        if (harmonic_ && waveform_ == Waveform::Square) [[unlikely]] leaveHarmonic(phaseInc_);
         const T old = pulseWidth_;
         pulseWidth_ = w;
         pulseDc_ = T(2) * w - T(1);
-        if (waveform_ != Waveform::Square) return;
+        if (waveform_ != Waveform::Square)
+        {
+            // A width saved for a later pulse leaves the current waveform's
+            // count toward the sum of harmonics intact.
+            steadyWidth_ = w;
+            return;
+        }
         // The step kept for an edge (see stepUnits_) stays only for a sample
         // within reach of the edges as they were: anywhere else the edge
         // placed by the width takes the increment's step, as at a pitch that

@@ -384,7 +384,10 @@ inline __m128i movingUnitsOf(__m128d y, __m128d half, __m128d magic, __m128i mag
  * For a frequency in range the units are movingUnitOf()'s, bit for bit: the
  * sum of one half and the rounded product truncated by a rounding toward
  * zero (AVX2), by the conversion's own (NEON, which saturates), and in SSE2
- * as movingUnitsOf() does. NEON's least and largest carry a NaN on; on x86
+ * as movingUnitsOf() does. NEON converts through a signed integer so that
+ * negative pitches down to minus Nyquist do not raise invalid before the
+ * caller can reject the block. The largest valid result is 2^51.
+ * NEON's least and largest carry a NaN on; on x86
  * they pass one over, and the sum of the frequencies, NaN with any of them,
  * tells it (also, and harmlessly, with infinities of both signs). Narrow
  * keeps the AVX2 copy to 128-bit registers, for code MSVC builds without
@@ -413,8 +416,8 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 float64x2_t y1 = vmulq_f64(vcvt_high_f64_f32(v), s);
                 DSPARK_OSC_ROUNDED(y0);
                 DSPARK_OSC_ROUNDED(y1);
-                vst1q_u64(du + i, vcvtq_u64_f64(vaddq_f64(y0, half)));
-                vst1q_u64(du + i + 2, vcvtq_u64_f64(vaddq_f64(y1, half)));
+                vst1q_u64(du + i, vreinterpretq_u64_s64(vcvtq_s64_f64(vaddq_f64(y0, half))));
+                vst1q_u64(du + i + 2, vreinterpretq_u64_s64(vcvtq_s64_f64(vaddq_f64(y1, half))));
             }
             least = vminvq_f32(mn);
             most = vmaxvq_f32(mx);
@@ -432,7 +435,7 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
                 mx = vmaxq_f64(mx, v);
                 float64x2_t y = vmulq_f64(v, s);
                 DSPARK_OSC_ROUNDED(y);
-                vst1q_u64(du + i, vcvtq_u64_f64(vaddq_f64(y, half)));
+                vst1q_u64(du + i, vreinterpretq_u64_s64(vcvtq_s64_f64(vaddq_f64(y, half))));
             }
             least = vminvq_f64(mn);
             most = vmaxvq_f64(mx);

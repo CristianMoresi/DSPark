@@ -883,6 +883,8 @@ public:
         }
         // A newly placed edge uses the step into this sample, even when
         // the pitch setter has already changed the step out of it.
+        if constexpr (kHalfPath == HalfPath::Carry)
+            if (!syncOn_) stepUnits_ &= ~kHasAfter;
         refreshEdgeUnits();
 
         // The falling edge moved across the current phase: the naive value
@@ -1009,6 +1011,8 @@ private:
     [[nodiscard]] DSPARK_OSC_INLINE T plainSample() noexcept
     {
         static_assert(W != Waveform::Triangle, "the triangle's sample is plainTriangle()");
+        if constexpr (kHalfPath != HalfPath::General && W == Waveform::Square)
+            if (pulseWidth_ == T(0.5)) return halfSample<false>();
         const std::uint64_t u = phaseUnits_;
         const std::uint64_t d = incUnits_;
         if constexpr (W == Waveform::Sine)
@@ -4030,6 +4034,7 @@ private:
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
     {
+        if constexpr (kHalfPath == HalfPath::Carry && W == Waveform::Square) stepUnits_ &= ~kHasAfter;
         if (!detail::movingBlepWide() || n == 0 || !movingTakesBlocks<W>(frequencies[0], n, movingPulse()))
             renderMovingPolySteps<W>(out, n, frequencies);
         else
@@ -4533,6 +4538,26 @@ private:
 #else
     static constexpr SampleForms kForms{ 48, 49, true, true, true };
 #endif
+
+    // At most one crossing on each side of a sample. Share the
+    // quotient across the crossing where the saved tail costs less
+    // than another division. The general path serves all other widths.
+    enum class HalfPath { General, Separate, Carry, Combined };
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    static constexpr HalfPath kHalfPath = HalfPath::Separate;
+#elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+    static constexpr HalfPath kHalfPath = HalfPath::Carry;
+#elif defined(__GNUC__) && !defined(__clang__) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__AVX2__)))
+    static constexpr HalfPath kHalfPath = HalfPath::Carry;
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+    static constexpr HalfPath kHalfPath = HalfPath::Combined;
+#else
+    static constexpr HalfPath kHalfPath = HalfPath::General;
+#endif
+    // No step can reach a whole turn. This bit says that past_[0]
+    // holds the residual for the sample after the last crossing.
+    static constexpr std::uint64_t kHasAfter = kCycleUnits;
+
     /// polyBlep()'s least increment in units of the grid: an increment below
     /// it has no residual (see polyLoopUnits()).
     static constexpr double kLeastUnits = 1e-10 * kGridUnits;
@@ -6337,6 +6362,123 @@ private:
         return u;
     }
 
+    /**
+     * @brief A symmetric pulse or a straight triangle on a half cycle.
+     *
+     * A step spans at most half a cycle. The distance from the last
+     * boundary tests for a tail and the phase after the step tests for
+     * the next boundary. When both fall inside the kernel, add the
+     * correction at the wrap first, as the general paths do.
+     *
+     * The carry path stores the second residual in the idle history
+     * of the delayed waveforms. The block paths and a width change
+     * clear its flag before using the step on its own.
+     */
+    template <bool Line>
+    [[nodiscard]] DSPARK_OSC_INLINE T halfSample() noexcept
+    {
+        const std::uint64_t u = phaseUnits_;
+        const std::uint64_t d = incUnits_;
+        const std::uint64_t s = stepUnits_;
+        const std::uint64_t next = wrapUnits(u + d);
+        phaseUnits_ = next;
+        const std::uint64_t r = withinHalf(u);
+        const std::uint64_t past = withinHalf(next);
+        const bool first = firstHalf(u);
+        const Phase v = Line ? lineNaiveUnits(u) : (first ? 1.0 : -1.0);
+        if constexpr (kHalfPath == HalfPath::Combined)
+        {
+            // past is below d on a crossing, otherwise it is r+d.
+            // One comparison therefore covers both sides, including
+            // any overlap when the two steps span more than half a turn.
+            if constexpr (!Line)
+                if (s != d) stepUnits_ = d;
+            if (past >= d + s) return static_cast<T>(v);
+            if constexpr (Line) stepUnits_ = d;
+            const bool after = r < s;
+            if (!(after & (past < d)))
+            {
+                const std::uint64_t used = after ? s : d;
+                if (used < kLeastWhole) return static_cast<T>(v);
+                const auto a = static_cast<std::int64_t>(r);
+                auto b = static_cast<std::int64_t>(past);
+#if !DSPARK_OSC_SHARED_QUOTIENT
+                if constexpr (!Line) b = a - static_cast<std::int64_t>(kHalfCycleUnits);
+#endif
+                Phase divisor = static_cast<Phase>(static_cast<std::int64_t>(used));
+                DSPARK_OSC_ROUNDED(divisor);
+                const Phase q = static_cast<Phase>(after ? a : b) / divisor;
+                Phase z;
+                if constexpr (Line)
+                {
+                    const Phase x = after ? 1.0 - q : q;
+                    const Phase factor = after ? 3.0 + q : 4.0 - q;
+                    Phase square = x * x;
+                    DSPARK_OSC_ROUNDED(square);
+                    Phase cube = square * x;
+                    DSPARK_OSC_ROUNDED(cube);
+                    Phase poly = cube * factor;
+                    DSPARK_OSC_ROUNDED(poly);
+                    z = poly * (0.5 * phaseOf(used));
+                    DSPARK_OSC_ROUNDED(z);
+                }
+                else
+                {
+#if DSPARK_OSC_SHARED_QUOTIENT
+                    z = after ? blepAfter(q) : blepAhead(q);
+#else
+                    z = after ? blepAfter(q) : blepBefore(q);
+#endif
+                }
+                return static_cast<T>(first == after ? v + z : v - z);
+            }
+        }
+        else
+        {
+            if constexpr (!Line) stepUnits_ = d;
+            if (!((r < s) | (past < d))) return static_cast<T>(v);
+        }
+
+        Phase behind = 0.0;
+        if constexpr (kHalfPath == HalfPath::Carry)
+        {
+            if ((s & kHasAfter) != 0) behind = past_[0];
+            else if ((r < s) & (s >= kLeastWhole)) [[unlikely]]
+                behind = tailOfHalf<Line>(r, s);
+        }
+        else if ((r < s) & (s >= kLeastWhole))
+            behind = tailOfHalf<Line>(r, s);
+
+        Phase ahead = 0.0;
+        if ((past < d) & (d >= kLeastWhole))
+        {
+            if constexpr (kHalfPath == HalfPath::Carry)
+            {
+                if constexpr (Line) ahead = lineAround(past, d, past_[0]);
+                else ahead = blepBeforeCarry(phaseOf(r + kHalfCycleUnits), past, phaseInc_, past_[0]);
+                stepUnits_ = d | kHasAfter;
+            }
+            else
+            {
+                if constexpr (Line) ahead = lineBefore(phaseOf(past) / phaseInc_, phaseInc_);
+                else ahead = blepBeforeOwn(phaseOf(r + kHalfCycleUnits), past, phaseInc_);
+                stepUnits_ = d;
+            }
+        }
+        else stepUnits_ = d;
+        return static_cast<T>(first ? v + behind - ahead : v + ahead - behind);
+    }
+
+    /// Residual just after an edge, from the step that crossed it.
+    template <bool Line>
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase tailOfHalf(std::uint64_t r, std::uint64_t s) noexcept
+    {
+        const Phase inc = phaseOf(s);
+        const Phase q = phaseOf(r) / inc;
+        if constexpr (Line) return lineAfter(q, inc);
+        else return blepAfter(q);
+    }
+
     /** @brief getNextSample() for the linear triangle under PolyBLEP: within
      *         a step of a corner, before it or past it by less than the step
      *         into the sample (see plainTriangleOf()), lineValueStep() with
@@ -6345,6 +6487,7 @@ private:
      *         lineValueStep() gives there, bit for bit. */
     [[nodiscard]] DSPARK_OSC_INLINE T linePlainSample() noexcept
     {
+        if constexpr (kHalfPath != HalfPath::General) return halfSample<true>();
         const std::uint64_t u = phaseUnits_;
         const std::uint64_t d = incUnits_;
         const std::uint64_t s = stepUnits_;
@@ -6685,6 +6828,7 @@ private:
      */
     DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept
     {
+        if constexpr (kHalfPath == HalfPath::Carry) stepUnits_ &= ~kHasAfter;
         const double scale = invSampleRate_ * kGridUnits;
         alignas(32) std::uint64_t du[kMovingPiece];
         const bool poly = antiAliasing_ == AntiAliasing::PolyBLEP;
@@ -8400,7 +8544,8 @@ private:
     /// units of the grid, the increment of the step into the next sample
     /// wherever that sample lies past an edge by less than it, and wherever
     /// not a value no greater than its distance past every edge. The pulse
-    /// keeps the exact step everywhere, as its width can move an edge. The
+    /// keeps the exact step everywhere, as its width can move an edge.
+    /// A step tagged with kHasAfter also has its tail in past_[0]. The
     /// PolyBLEP residual of a sample past an edge takes it as the step that
     /// crossed the edge, so a pitch that moves needs no test when it is set:
     /// the samples that cross an edge and the sample after one write it,

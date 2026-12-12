@@ -373,9 +373,13 @@ struct TriangleCurve
     // Keep every product rounded identically in a block and on its own.
     static DSPARK_OSC_INLINE Phase curveSum(Phase base, Phase arg, Phase coeff) noexcept
     {
+#if DSPARK_CURVE_FMA && (defined(__FMA__) || defined(__aarch64__)) && (defined(__GNUC__) || defined(__clang__))
+        return std::fma(arg, coeff, base);
+#else
         Phase p = arg * coeff;
         DSPARK_OSC_ROUNDED(p);
         return base + p;
+#endif
     }
 
     template <int Degree>

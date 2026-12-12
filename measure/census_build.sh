@@ -40,7 +40,7 @@ if [ "$kind" = gcc ]; then extra=-ffunction-sections; link=(-Wl,-T,order.lds); f
 listings=()
 dir=order-census
 mkdir -p "$dir"
-for family in main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad; do
+for family in main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare; do
   inc=old
   src=measure/census.cpp
   if [ "$family" = mainc ]; then src=measure/census_c.cpp; fi

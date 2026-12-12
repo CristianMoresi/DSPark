@@ -3128,8 +3128,12 @@ private:
             run += d;
             const std::uint64_t next = run & kMask;
             const Phase inc = phaseOf(d);
-            const int row = Shared ? common : detail::TriangleCurve::rowFor(d);
+            [[maybe_unused]] const int row = Shared ? common : detail::TriangleCurve::rowFor(d);
+#if DSPARK_PROFILE != 1 && DSPARK_PROFILE != 7
             norm = static_cast<T>(detail::TriangleCurve::inRow<false>(row, inc));
+#else
+            norm = triNorm_;
+#endif
             // Next to the wrap or to the half cycle (where two increments
             // are at most a sixteenth of a cycle, both by the phase within a
             // half).
@@ -3138,14 +3142,19 @@ private:
             const Phase level = (u < kHalf) ? 1.0 : -1.0;
             Phase raw = level;
             Phase shape = 0.0;
-            if (nearEdge) [[unlikely]]
+            // Diagnostic builds remove one part of this block. Only the
+            // complete builds can be checked against the integral.
+            if (nearEdge && DSPARK_PROFILE != 6 && DSPARK_PROFILE != 7) [[unlikely]]
             {
-                const Phase ell = detail::TriangleCurve::inRow<true>(row, inc);
-                const Phase weight = Shared && DSPARK_PIECE == 2 ? detail::TriangleCurve::weightIn(inc, mix)
+                const Phase ell = DSPARK_PROFILE == 2 ? triEll_ : detail::TriangleCurve::inRow<true>(row, inc);
+                const Phase weight = DSPARK_PROFILE == 3 ? triBlend_ :
+                                     Shared && DSPARK_PIECE == 2 ? detail::TriangleCurve::weightIn(inc, mix)
                                                                : detail::TriangleCurve::triangleBlendAt(inc, triBand_);
                 triangleCorners<false>(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
                                        triangleKernel(inc, ell, weight, row),
                                        level, carry, raw, shape);
+                if constexpr (DSPARK_PROFILE == 4) shape = 0.0;
+                if constexpr (DSPARK_PROFILE == 5) raw = level;
             }
             else
                 carry = -1.0;

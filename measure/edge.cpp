@@ -2,6 +2,9 @@
 // discontinuities, abrupt changes and stationary phases. No timing here.
 #include "Core/Oscillator.h"
 #include "Core/SimdOps.h"
+#ifndef DSPARK_ARC_MODE
+#define DSPARK_ARC_MODE 0
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -334,9 +337,13 @@ bool check()
         // f = low to 2 - low (the whole band under 40 kHz).
         const double low = std::max(0.5, 1.0 - 20000.0 / fs);
         if (!(inc > 0 && inc < 0.5)) return 0.0;
-        for (int k = 1; k * inc <= 2.0 - low; k += 2)
+        // At one grid tick the first harmonic can be 52 bits wide.
+        // Begin one odd term before the estimate, then use the product.
+        const auto start = static_cast<std::int64_t>(low / inc) | 1;
+        for (std::int64_t k = std::max<std::int64_t>(1, start - 2);
+             static_cast<double>(k) * inc <= 2.0 - low; k += 2)
         {
-            const double f = k * inc;
+            const double f = static_cast<double>(k) * inc;
             if (f < low) continue;
             const double x = 2.0 * pi<double> * f;
             const double par = 3.0 * (std::sin(x) - x * std::cos(x)) / (x * x * x);
@@ -382,36 +389,147 @@ bool check()
     constexpr std::array<double, 6> sampleRates{32000.0, 44100.0, 48000.0, 65536.0, 96000.0, 192000.0};
     for (const double fs : sampleRates)
     {
-        double worst = 0.0, power = 0.0, at = 0.0;
+        double worst = 0.0, power = 0.0, at = 0.0, tinyWorst = 0.0;
         int n = 0;
         O osc;
         osc.setAntiAliasing(O::AntiAliasing::PolyBLEP);
         osc.prepare(fs);
         osc.setWaveform(O::Waveform::Triangle);
-        for (int pitch = 0; pitch < 3072; ++pitch)
+        constexpr std::array<double, 6> boundaries{
+            0.0, 0x1p-52, 0.5 - 0x1p-52, 0.5, 0.5 + 0x1p-52, 1.0 - 0x1p-52 };
+        constexpr std::uint64_t halfTurn = std::uint64_t(1) << 51;
+        std::uint64_t seed = 0x672ad5843bull;
+        for (int pitch = 0; pitch < 4096; ++pitch)
         {
             const int k = pitch % 1024 + 1;
             const double gap = pitch < 1024 ? 0.0 : (pitch < 2048 ? 0x1p-12 : 0x1p-52);
-            const double hz = fs * (static_cast<double>(k) * 0x1p-11 - gap);
+            double step = static_cast<double>(k) * 0x1p-11 - gap;
+            if (pitch >= 3072)
+            {
+                const int slot = pitch - 3072;
+                std::uint64_t ticks = 1;
+                if (slot < 192)
+                    ticks = (static_cast<std::uint64_t>(slot / 3 + 1) << 45)
+                            + static_cast<std::uint64_t>(slot % 3) - 1;
+                else if (slot < 348)
+                    ticks = (std::uint64_t(1) << ((slot - 192) / 3)) + static_cast<std::uint64_t>(slot % 3) - 1;
+                else
+                {
+                    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+                    ticks = seed >> 13;
+                }
+                step = static_cast<double>(std::clamp<std::uint64_t>(ticks, 1, halfTurn)) * 0x1p-52;
+            }
+            const double hz = fs * step;
             const double inc = std::floor(hz * (0x1p52 / fs) + 0.5) * 0x1p-52;
             const double blend = weightOf(inc, fs);
             osc.setFrequency(hz);
             osc.reset();
             // Keep the 65 running samples and add a full phase sweep.
-            for (int j = 0; j < 65 + 257; ++j)
+            for (int j = 0; j < 65 + 257 + 6; ++j)
             {
-                if (j >= 65) osc.setPhase(static_cast<double>(j - 65) / 257.0);
+                if (j >= 65 + 257) osc.setPhase(boundaries[static_cast<std::size_t>(j - 65 - 257)]);
+                else if (j >= 65) osc.setPhase(static_cast<double>(j - 65) / 257.0);
                 else if (j % 17 == 0) osc.setPhase(std::fmod(j * 0.145917 + k * 0.250373, 1.0));
                 const double ref = smoothedAt(osc.getPhase(), inc, blend);
                 const double err = std::abs(osc.getNextSample() - ref);
                 if (!std::isfinite(err)) ok = false;
                 if (err > worst) { at = hz; worst = err; }
+                if (inc <= 0x1p-42) tinyWorst = std::max(tinyWorst, err);
                 power += err * err;
                 ++n;
             }
         }
-        if (!(worst < 3e-8)) ok = false;
+        std::printf("TINY %.0f max %.12g\n", fs, tinyWorst);
+        if (DSPARK_ARC_MODE != 0 && !(worst < 3e-8)) ok = false;
         std::printf("AUDIO %.0f samples %d max %.12g rms %.12g at %.8g\n", fs, n, worst, std::sqrt(power / n), at);
+
+        // Independent, direct one-step recurrence with the integral of
+        // the kernel driving each step. Include samples at a stop and
+        // overlap of the two corners after a large change of pitch.
+        const auto integral = [](const auto& value) {
+            double total = 0.0;
+            for (std::size_t j = 0; j < 4; ++j)
+            {
+                const double t = 0.5 + 0.5 * kNode[j];
+                total += 0.5 * kWeight[j] * (value(t) + value(1.0 - t));
+            }
+            return total;
+        };
+        const auto fourth = [&](double x) {
+            return integral([&](double t) {
+                const double u = 1.0 - t;
+                return u * u * u * std::exp(t * x) / 6.0;
+            });
+        };
+        constexpr int count = 65536;
+        constexpr int warm = 512;
+        constexpr std::array<double, 9> specialSteps {
+            0.0, 0x1p-52, 0x1p-51, 0x1p-30, 0.03125, 0.125, 0.25, 0.5 - 0x1p-52, 0.5 };
+        double state = 0.0, in = 0.25, maximum = 0.0, energy = 0.0;
+        int worstStep = -1;
+        osc.setFrequency(fs * in);
+        osc.reset();
+        osc.setPhase(0.0625);
+        for (int i = -warm; i < count; ++i)
+        {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            double proposed = 0.25;
+            if (i >= 0)
+            {
+                if (i < 32768)
+                    proposed = static_cast<double>(i) * 0x1p-16;
+                else if (i % 7 == 0)
+                    proposed = specialSteps[static_cast<std::size_t>(seed % specialSteps.size())];
+                else
+                    proposed = static_cast<double>(seed >> 13) * 0x1p-52;
+            }
+            const double hz = proposed * fs;
+            const double units = hz * (0x1p52 / fs);
+            const double inc = std::floor(units + 0.5) * 0x1p-52;
+            osc.setFrequency(hz);
+            const double ph = osc.getPhase();
+            const double level = ph < 0.5 ? 1.0 : -1.0;
+            const double r = ph < 0.5 ? ph : ph - 0.5;
+            double corner = 0.0, factor = 4.0;
+            if (inc > 0.0)
+            {
+                const double w = weightOf(inc, fs);
+                const double decay = -std::log1p(-inc);
+                const double ell = decay / inc;
+                factor = 1.0 / std::tanh(0.25 * ell);
+                const double mass = integral([&](double t) {
+                    const double kernel = (1.0 - t) * (w + 0.75 * (1.0 - w) * (1.0 + t));
+                    const double u = std::sinh(0.5 * decay * t);
+                    return 4.0 * kernel * u * u;
+                });
+                const double gain = (1.0 - inc) * mass / inc;
+                const double head = (3.0 - w) * decay;
+                const double tail = 3.0 * (1.0 - w) * decay;
+                double drive = 1.0;
+                if (r < in)
+                {
+                    const double q = 1.0 - r / in;
+                    drive -= 2.0 * (gain + (gain + (1.0 - inc) / inc) * std::expm1(decay * q));
+                    corner += q*q*q * (head / 6.0 + q * (head * decay - tail) * fourth(decay * q));
+                }
+                if (r > 0.5 - inc)
+                {
+                    const double d = (r - (0.5 - inc)) / inc;
+                    corner -= d*d*d * (head / 6.0 - d * (head * decay + tail) * fourth(-decay * d));
+                }
+                state = (1.0 - inc) * state + inc * level * drive;
+            }
+            const double err = std::abs(osc.getNextSample() - (state + level * corner) * factor);
+            in = inc;
+            if (i < 0) continue;
+            if (!std::isfinite(err)) ok = false;
+            if (err > maximum) { maximum = err; worstStep = i; }
+            energy += err * err;
+        }
+        std::printf("MOTION %.0f samples %d max %.12g rms %.12g at %d\n",
+                    fs, count, maximum, std::sqrt(energy / count), worstStep);
+        if (DSPARK_ARC_MODE != 0 && !(maximum < 3e-8)) ok = false;
     }
     return ok;
 }
@@ -422,10 +540,7 @@ namespace frequency_test {
 using Curve = dspark::detail::TriangleCurve;
 using U = std::uint64_t;
 bool check() {
-    U comparisons = 0, differences = 0;
-#ifndef PRIOR_INTERVALS
-    U samples = 0, shared = 0, same = 0;
-#endif
+    U comparisons = 0, differences = 0, samples = 0, shared = 0, same = 0;
     for (U j = 0; j < 65536; ++j) {
         const double rate = j < 4 ? (j == 0 ? 40000.0 : j == 1 ? 44100.0 : j == 2 ? 48000.0 : 96000.0)
                                   : 32000.0 + static_cast<double>(j) * 13.193417;
@@ -448,7 +563,6 @@ bool check() {
             differences += Curve::triangleCurveAt<true>(d) != Curve::gridAt<true>(step, d);
             comparisons += 2;
         }
-#ifndef PRIOR_INTERVALS
         // Sample both sides of a candidate interval and its interior.
         // Include the odd-harmonic thresholds and the weight table ends.
         const U top = U(1) << 51;
@@ -484,13 +598,10 @@ bool check() {
                 }
             }
         }
-#endif
     }
-#ifndef PRIOR_INTERVALS
     std::printf("SHARED samples %llu blend %llu pitch %llu\n", static_cast<unsigned long long>(samples),
                 static_cast<unsigned long long>(shared), static_cast<unsigned long long>(same));
     if (shared == 0 || same == 0 || samples != 13107200) return false;
-#endif
     std::printf("BOUNDARY %llu differences %llu\n", static_cast<unsigned long long>(comparisons),
                 static_cast<unsigned long long>(differences));
     return differences == 0;

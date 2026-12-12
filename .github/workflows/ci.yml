@@ -10,10 +10,6 @@ on:
         default: trial
         options:
           - trial
-          - one-x64
-          - one-x64-v3
-          - one-msvc
-          - one-arm
           - census-arm
           - census-x64
           - census-x64-v3
@@ -23,7 +19,7 @@ on:
 permissions:
   contents: read
 
-# Check drive formulas against both triangle modes on identical calls.
+# Isolate the cost of the gain and the corner terms in moving blocks.
 # Every timed job includes the published build and a separate control.
 # All timings run serially after the builds finish.
 
@@ -38,7 +34,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 4
         with:
-          fetch-depth: 16
+          fetch-depth: 32
           persist-credentials: false
       - name: Build all triangle paths
         timeout-minutes: 40
@@ -50,11 +46,8 @@ jobs:
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
           mkdir vprev
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
           python3 measure/forms.py
-          for variant in vprev vtgt vp vm vmp vmw vd vdp vdm vdmp vdmw vab vad; do
+          for variant in vprev vtgt vp vmw vfused vfshare; do
             echo "Mode $variant"
             g++ -std=gnu++20 -O2 -march=x86-64-v3 -Wall -Wextra -Wpedantic -Werror -I "$variant" measure/edge.cpp -o check
             ./check > samples.txt
@@ -65,9 +58,7 @@ jobs:
             awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' samples.txt > "signals$variant.txt"
             case "$variant" in
               vp) diff -u signalsvtgt.txt "signals$variant.txt" ;;
-              vmp|vmw) diff -u signalsvm.txt "signals$variant.txt" ;;
-              vdp) diff -u signalsvd.txt "signals$variant.txt" ;;
-              vdmp|vdmw) diff -u signalsvdm.txt "signals$variant.txt" ;;
+              vfshare) diff -u signalsvfused.txt "signals$variant.txt" ;;
             esac
           done
       - name: Check setup and allocation counters
@@ -97,8 +88,8 @@ jobs:
           git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
           echo "$ADAPT" | base64 -d > adapt.cpp
           g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
-          for kind in one census; do
-            for name in vtgt vmw vdmw; do
+          for kind in census; do
+            for name in vtgt vmw vfshare vgain vdecay vweight vshape vraw vnone vflat; do
               g++ -std=gnu++20 -O2 $MARCH -DBUILD_WAVE=0 -DSET_ID=$name -I "$name" "measure/$kind.cpp" adapt.o -o probe
               ./probe > "$kind-$name.txt"
               awk '/^INT / {print $3, $4, $5, $6, $8, $9; if ($7 <= 0 || $8 == $9 || NF != 9) exit 1}' "$kind-$name.txt" > "signals-$kind-$name.txt"
@@ -131,7 +122,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 16
+          fetch-depth: 32
           persist-credentials: false
       - name: Processor
         timeout-minutes: 2
@@ -155,7 +146,7 @@ jobs:
           git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
           echo "$ADAPT" | base64 -d > adapt.cpp
           g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -166,16 +157,33 @@ jobs:
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
           mkdir vprev
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
           "$py" measure/forms.py
+      - name: Check both complete curve evaluations
+        timeout-minutes: 22
+        shell: bash
+        run: |
+          set -eu
+          for variant in vtgt vp vfused vfshare; do
+            echo "Mode $variant"
+            if [ "$RUNNER_OS" = Windows ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
+            else
+              driver=g++
+              if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+              "$driver" -std=gnu++20 -O2 $MARCH -Wall -Wextra -Wpedantic -Werror -I "$variant" measure/edge.cpp -o check.exe
+            fi
+            ./check.exe > "samples$variant.txt"
+            cat "samples$variant.txt"
+            if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
+          done
+          diff -u samplesvtgt.txt samplesvp.txt
+          diff -u samplesvfused.txt samplesvfshare.txt
       - name: Compare storage and setup
         timeout-minutes: 40
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vm vmp vmw vd vdp vdm vdmp vdmw vab vad; do
+          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -191,7 +199,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 130
         shell: bash
-        run: bash measure/census_build.sh gcc "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2 main3 mainc3 prev3 tgt3 p3 m3 mp3 mw3 d3 dp3 dm3 dmp3 dmw3 ab3 ad3 main4 mainc4 prev4 tgt4 p4 m4 mp4 mw4 d4 dp4 dm4 dmp4 dmw4 ab4 ad4"
+        run: bash measure/census_build.sh gcc "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2 main3 mainc3 prev3 tgt3 p3 mw3 gain3 decay3 weight3 shape3 raw3 none3 flat3 fused3 fshare3 main4 mainc4 prev4 tgt4 p4 mw4 gain4 decay4 weight4 shape4 raw4 none4 flat4 fused4 fshare4"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
@@ -214,7 +222,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: dcost-census-gcc-x64-${{ matrix.march }}
+          name: profile-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -237,7 +245,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 16
+          fetch-depth: 32
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@v1
         timeout-minutes: 5
@@ -266,7 +274,7 @@ jobs:
           git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
           echo "$ADAPT" | base64 -d > adapt.cpp
           cl -nologo -std:c++17 -EHsc -O2 -DTEST -D_USE_MATH_DEFINES -I ra -I rb -c adapt.cpp -Foadapt.obj > adapt.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -277,16 +285,33 @@ jobs:
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
           mkdir vprev
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
           "$py" measure/forms.py
+      - name: Check both complete curve evaluations
+        timeout-minutes: 22
+        shell: bash
+        run: |
+          set -eu
+          for variant in vtgt vp vfused vfshare; do
+            echo "Mode $variant"
+            if [ "$RUNNER_OS" = Windows ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
+            else
+              driver=g++
+              if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+              "$driver" -std=gnu++20 -O2 $MARCH -Wall -Wextra -Wpedantic -Werror -I "$variant" measure/edge.cpp -o check.exe
+            fi
+            ./check.exe > "samples$variant.txt"
+            cat "samples$variant.txt"
+            if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
+          done
+          diff -u samplesvtgt.txt samplesvp.txt
+          diff -u samplesvfused.txt samplesvfshare.txt
       - name: Compare storage and setup
         timeout-minutes: 40
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vm vmp vmw vd vdp vdm vdmp vdmw vab vad; do
+          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -302,7 +327,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 170
         shell: bash
-        run: bash measure/census_build.sh msvc "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2 main3 mainc3 prev3 tgt3 p3 m3 mp3 mw3 d3 dp3 dm3 dmp3 dmw3 ab3 ad3 main4 mainc4 prev4 tgt4 p4 m4 mp4 mw4 d4 dp4 dm4 dmp4 dmw4 ab4 ad4"
+        run: bash measure/census_build.sh msvc "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2 main3 mainc3 prev3 tgt3 p3 mw3 gain3 decay3 weight3 shape3 raw3 none3 flat3 fused3 fshare3 main4 mainc4 prev4 tgt4 p4 mw4 gain4 decay4 weight4 shape4 raw4 none4 flat4 fused4 fshare4"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
@@ -325,208 +350,12 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: dcost-census-msvc-x64
+          name: profile-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
             integrated-census.txt
             order-census/
-
-  one-x64:
-    name: One sample (GCC x64, ${{ matrix.march }})
-    if: inputs.part == 'one-x64' || inputs.part == 'one-x64-v3'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 260
-    strategy:
-      fail-fast: false
-      matrix:
-        march: ["${{ endsWith(inputs.part, '-v3') && '-march=x86-64-v3' || '-march=x86-64' }}"]
-    env:
-      RAMP_SETS: none
-      REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
-      REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
-      REF_LD: c3RtbGli
-      ADAPT: Ly8gQWRhcHRlciBmb3IgcmVmZXJlbmNlIEEncyBmcmVlLXJ1bm5pbmcgb3NjaWxsYXRvciAoYnVpbHQgaW4gdGhlIHJ1bm5lciBvbmx5KS4KI2luY2x1ZGUgPGFsZ29yaXRobT4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxuZXc+CiNpbmNsdWRlICJwbGFpdHMvZHNwL29zY2lsbGF0b3Ivb3NjaWxsYXRvci5oIgoKbmFtZXNwYWNlIHsKCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bkhlbGQoZmxvYXQgZm5vcm0sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IgbzsKICAgIG8uSW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpICs9IGJsb2NrKQogICAgICAgIG8uUmVuZGVyPFM+KGZub3JtLCBwdywgb3V0ICsgaSwgc3RhdGljX2Nhc3Q8c2l6ZV90PihzdGQ6Om1pbihibG9jaywgbiAtIGkpKSk7Cn0KCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bk1vdmluZyhjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgcGxhaXRzOjpPc2NpbGxhdG9yIG87CiAgICBvLkluaXQoKTsKICAgIGludCBrID0gMDsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgbjsgaSArPSBibG9jaykKICAgIHsKICAgICAgICBvLlJlbmRlcjxTPihmMTZba10sIHB3LCBvdXQgKyBpLCBzdGF0aWNfY2FzdDxzaXplX3Q+KHN0ZDo6bWluKGJsb2NrLCBuIC0gaSkpKTsKICAgICAgICBrID0gKGsgKyAxKSAmIDE1OwogICAgfQp9Cgp0ZW1wbGF0ZSA8cGxhaXRzOjpPc2NpbGxhdG9yU2hhcGUgUz4Kdm9pZCBydW5QZXJTYW1wbGUoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHBsYWl0czo6T3NjaWxsYXRvciBvOwogICAgby5Jbml0KCk7CiAgICBmb3IgKGludCBpID0gMDsgaSA8IG47ICsraSkgby5SZW5kZXI8Uz4oZm5baV0sIHB3LCBvdXQgKyBpLCAxKTsKfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgb2JqZWN0IGluIG1lbW9yeSB0aGUgY29tcGlsZXIgY2Fubm90IHNlZSB0aHJvdWdoLCBhcwovLyBhIGNhbGxlcidzIG9iamVjdCBpczogaXRzIHN0YXRlIGdvZXMgdG8gbWVtb3J5IGFuZCBiYWNrIGV2ZXJ5IGNhbGwuCmFsaWduYXMoNjQpIHVuc2lnbmVkIGNoYXIgZ1JlZkFyZW5hWzEgPDwgMTJdOwpwbGFpdHM6Ok9zY2lsbGF0b3IqIHZvbGF0aWxlIGdSZWZPYmplY3QgPSBudWxscHRyOwoKdGVtcGxhdGUgPHBsYWl0czo6T3NjaWxsYXRvclNoYXBlIFM+CnZvaWQgcnVuUGVyU2FtcGxlSW5NZW1vcnkoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIGdSZWZPYmplY3QgPSBuZXcgKGdSZWZBcmVuYSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IqIGNvbnN0IG8gPSBnUmVmT2JqZWN0OwogICAgby0+SW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyArK2kpIG8tPlJlbmRlcjxTPihmbltpXSwgcHcsIG91dCArIGksIDEpOwp9Cgp9IC8vIG5hbWVzcGFjZQoKLy8gc2hhcGUgMTogdGhlIHNhdzsgMjogdGhlIHRyaWFuZ2xlOyA0OiB0aGUgc3F1YXJlLiBuIHNhbXBsZXMgaW4gY2FsbHMgb2YKLy8gYGJsb2NrYCBzYW1wbGVzLCB0aGUgcGl0Y2ggaW4gY3ljbGVzIHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3JlbmRlcihpbnQgc2hhcGUsIGZsb2F0IGZub3JtLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkU+KGZub3JtLCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuSGVsZDxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFX1RSSUFOR0xFPihmbm9ybSwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICB9Cn0KCi8vIFRoZSBzYW1lIHdpdGggdGhlIHBpdGNoIG1vdmVkIGJlZm9yZSBldmVyeSBjYWxsOiBmMTZba10sIGsgcnVubmluZwovLyB0aHJvdWdoIHRoZSBzaXh0ZWVuIHN0ZXBzLgpleHRlcm4gIkMiIHZvaWQgcmVmQV9tb3ZpbmcoaW50IHNoYXBlLCBjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bk1vdmluZzxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU0FXPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5Nb3Zpbmc8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZjE2LCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGYxNiwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5Nb3Zpbmc8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICB9Cn0KCi8vIEEgcGl0Y2ggb2YgaXRzIG93biBmb3IgZXZlcnkgc2FtcGxlLCBmbltpXTogY2FsbHMgb2Ygb25lIHNhbXBsZSwgdGhlIG9ubHkKLy8gd2F5IHRoZSByZWZlcmVuY2UgdGFrZXMgYSBmcmVxdWVuY3kgcGVyIHNhbXBsZS4KZXh0ZXJuICJDIiB2b2lkIHJlZkFfcGVyc2FtcGxlKGludCBzaGFwZSwgY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHN3aXRjaCAoc2hhcGUpCiAgICB7CiAgICAgICAgY2FzZSAxOiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBjYXNlIDQ6IHJ1blBlclNhbXBsZTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgIH0KfQoKLy8gcmVmQV9wZXJzYW1wbGUoKSB3aXRoIHRoZSBvYmplY3QgaW4gbWVtb3J5LgpleHRlcm4gIkMiIHZvaWQgcmVmQV9wZXJzYW1wbGVfbWVtKGludCBzaGFwZSwgY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHN3aXRjaCAoc2hhcGUpCiAgICB7CiAgICAgICAgY2FzZSAxOiBydW5QZXJTYW1wbGVJbk1lbW9yeTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU0FXPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGNhc2UgNDogcnVuUGVyU2FtcGxlSW5NZW1vcnk8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBjYXNlIDc6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuUGVyU2FtcGxlSW5NZW1vcnk8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgfQp9Cg==
-      MARCH: ${{ matrix.march }}
-    steps:
-      - uses: actions/checkout@v7
-        timeout-minutes: 5
-        with:
-          fetch-depth: 16
-          persist-credentials: false
-      - name: Processor
-        timeout-minutes: 2
-        run: grep -m1 -P "model name\t:" /proc/cpuinfo
-      - name: Check shell syntax
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          for file in measure/*.sh; do bash -n "$file" || exit 1; done
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" -m py_compile measure/*.py
-      - name: The reference and main's headers
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          git clone -q --depth 1 "$(echo "$REF_A" | base64 -d)" ra > /dev/null 2>&1
-          mkdir -p rb
-          git clone -q --depth 1 "$(echo "$REF_L" | base64 -d)" "rb/$(echo "$REF_LD" | base64 -d)" > /dev/null 2>&1
-          git -C ra rev-parse HEAD
-          git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
-          echo "$ADAPT" | base64 -d > adapt.cpp
-          g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
-          git fetch -q --depth 1 origin main
-          test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
-          mkdir -p old
-          git archive FETCH_HEAD Core | tar -x -C old
-          echo "main's headers at $(git log -1 --format=%h FETCH_HEAD)"
-          git log -1 --format='headers %h %s'
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
-          git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
-          "$py" measure/forms.py
-      - name: Build the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: bash measure/one_build.sh gcc "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2 main3 mainc3 prev3 tgt3 p3 m3 mp3 mw3 d3 dp3 dm3 dmp3 dmw3 ab3 ad3 main4 mainc4 prev4 tgt4 p4 m4 mp4 mw4 d4 dp4 dm4 dmp4 dmw4 ab4 ad4"
-      - name: Compare linked positions
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          for f in y_*-poly-4; do
-            echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
-          done
-      - name: Run the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: |
-          bash measure/one_run.sh 3
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" measure/verify.py one 3 4
-      - name: Listings
-        if: always()
-        timeout-minutes: 20
-        shell: bash
-        run: bash measure/lst.sh gcc
-      - name: Keep the one-sample rows
-        if: always()
-        timeout-minutes: 10
-        uses: actions/upload-artifact@v7
-        with:
-          name: dcost-one-gcc-x64-${{ matrix.march }}
-          retention-days: 7
-          path: |
-            ones.txt
-            integrated-one.txt
-            order-one/
-
-  one-msvc:
-    name: One sample (MSVC x64)
-    if: inputs.part == 'one-msvc'
-    runs-on: windows-latest
-    continue-on-error: true
-    timeout-minutes: 260
-    env:
-      RAMP_SETS: none
-      REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
-      REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
-      REF_LD: c3RtbGli
-      ADAPT: Ly8gQWRhcHRlciBmb3IgcmVmZXJlbmNlIEEncyBmcmVlLXJ1bm5pbmcgb3NjaWxsYXRvciAoYnVpbHQgaW4gdGhlIHJ1bm5lciBvbmx5KS4KI2luY2x1ZGUgPGFsZ29yaXRobT4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxuZXc+CiNpbmNsdWRlICJwbGFpdHMvZHNwL29zY2lsbGF0b3Ivb3NjaWxsYXRvci5oIgoKbmFtZXNwYWNlIHsKCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bkhlbGQoZmxvYXQgZm5vcm0sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IgbzsKICAgIG8uSW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpICs9IGJsb2NrKQogICAgICAgIG8uUmVuZGVyPFM+KGZub3JtLCBwdywgb3V0ICsgaSwgc3RhdGljX2Nhc3Q8c2l6ZV90PihzdGQ6Om1pbihibG9jaywgbiAtIGkpKSk7Cn0KCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bk1vdmluZyhjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgcGxhaXRzOjpPc2NpbGxhdG9yIG87CiAgICBvLkluaXQoKTsKICAgIGludCBrID0gMDsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgbjsgaSArPSBibG9jaykKICAgIHsKICAgICAgICBvLlJlbmRlcjxTPihmMTZba10sIHB3LCBvdXQgKyBpLCBzdGF0aWNfY2FzdDxzaXplX3Q+KHN0ZDo6bWluKGJsb2NrLCBuIC0gaSkpKTsKICAgICAgICBrID0gKGsgKyAxKSAmIDE1OwogICAgfQp9Cgp0ZW1wbGF0ZSA8cGxhaXRzOjpPc2NpbGxhdG9yU2hhcGUgUz4Kdm9pZCBydW5QZXJTYW1wbGUoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHBsYWl0czo6T3NjaWxsYXRvciBvOwogICAgby5Jbml0KCk7CiAgICBmb3IgKGludCBpID0gMDsgaSA8IG47ICsraSkgby5SZW5kZXI8Uz4oZm5baV0sIHB3LCBvdXQgKyBpLCAxKTsKfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgb2JqZWN0IGluIG1lbW9yeSB0aGUgY29tcGlsZXIgY2Fubm90IHNlZSB0aHJvdWdoLCBhcwovLyBhIGNhbGxlcidzIG9iamVjdCBpczogaXRzIHN0YXRlIGdvZXMgdG8gbWVtb3J5IGFuZCBiYWNrIGV2ZXJ5IGNhbGwuCmFsaWduYXMoNjQpIHVuc2lnbmVkIGNoYXIgZ1JlZkFyZW5hWzEgPDwgMTJdOwpwbGFpdHM6Ok9zY2lsbGF0b3IqIHZvbGF0aWxlIGdSZWZPYmplY3QgPSBudWxscHRyOwoKdGVtcGxhdGUgPHBsYWl0czo6T3NjaWxsYXRvclNoYXBlIFM+CnZvaWQgcnVuUGVyU2FtcGxlSW5NZW1vcnkoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIGdSZWZPYmplY3QgPSBuZXcgKGdSZWZBcmVuYSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IqIGNvbnN0IG8gPSBnUmVmT2JqZWN0OwogICAgby0+SW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyArK2kpIG8tPlJlbmRlcjxTPihmbltpXSwgcHcsIG91dCArIGksIDEpOwp9Cgp9IC8vIG5hbWVzcGFjZQoKLy8gc2hhcGUgMTogdGhlIHNhdzsgMjogdGhlIHRyaWFuZ2xlOyA0OiB0aGUgc3F1YXJlLiBuIHNhbXBsZXMgaW4gY2FsbHMgb2YKLy8gYGJsb2NrYCBzYW1wbGVzLCB0aGUgcGl0Y2ggaW4gY3ljbGVzIHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3JlbmRlcihpbnQgc2hhcGUsIGZsb2F0IGZub3JtLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkU+KGZub3JtLCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuSGVsZDxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFX1RSSUFOR0xFPihmbm9ybSwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICB9Cn0KCi8vIFRoZSBzYW1lIHdpdGggdGhlIHBpdGNoIG1vdmVkIGJlZm9yZSBldmVyeSBjYWxsOiBmMTZba10sIGsgcnVubmluZwovLyB0aHJvdWdoIHRoZSBzaXh0ZWVuIHN0ZXBzLgpleHRlcm4gIkMiIHZvaWQgcmVmQV9tb3ZpbmcoaW50IHNoYXBlLCBjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bk1vdmluZzxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU0FXPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5Nb3Zpbmc8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZjE2LCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGYxNiwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5Nb3Zpbmc8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICB9Cn0KCi8vIEEgcGl0Y2ggb2YgaXRzIG93biBmb3IgZXZlcnkgc2FtcGxlLCBmbltpXTogY2FsbHMgb2Ygb25lIHNhbXBsZSwgdGhlIG9ubHkKLy8gd2F5IHRoZSByZWZlcmVuY2UgdGFrZXMgYSBmcmVxdWVuY3kgcGVyIHNhbXBsZS4KZXh0ZXJuICJDIiB2b2lkIHJlZkFfcGVyc2FtcGxlKGludCBzaGFwZSwgY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHN3aXRjaCAoc2hhcGUpCiAgICB7CiAgICAgICAgY2FzZSAxOiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBjYXNlIDQ6IHJ1blBlclNhbXBsZTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgIH0KfQoKLy8gcmVmQV9wZXJzYW1wbGUoKSB3aXRoIHRoZSBvYmplY3QgaW4gbWVtb3J5LgpleHRlcm4gIkMiIHZvaWQgcmVmQV9wZXJzYW1wbGVfbWVtKGludCBzaGFwZSwgY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHN3aXRjaCAoc2hhcGUpCiAgICB7CiAgICAgICAgY2FzZSAxOiBydW5QZXJTYW1wbGVJbk1lbW9yeTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU0FXPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGNhc2UgNDogcnVuUGVyU2FtcGxlSW5NZW1vcnk8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBjYXNlIDc6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuUGVyU2FtcGxlSW5NZW1vcnk8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgfQp9Cg==
-    steps:
-      - uses: actions/checkout@v7
-        timeout-minutes: 5
-        with:
-          fetch-depth: 16
-          persist-credentials: false
-      - uses: ilammy/msvc-dev-cmd@v1
-        timeout-minutes: 5
-        with:
-          arch: x64
-      - name: Processor
-        timeout-minutes: 2
-        shell: pwsh
-        run: (Get-CimInstance Win32_Processor).Name
-      - name: Check shell syntax
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          for file in measure/*.sh; do bash -n "$file" || exit 1; done
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" -m py_compile measure/*.py
-      - name: The reference and main's headers
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          git clone -q --depth 1 "$(echo "$REF_A" | base64 -d)" ra > /dev/null 2>&1
-          mkdir -p rb
-          git clone -q --depth 1 "$(echo "$REF_L" | base64 -d)" "rb/$(echo "$REF_LD" | base64 -d)" > /dev/null 2>&1
-          git -C ra rev-parse HEAD
-          git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
-          echo "$ADAPT" | base64 -d > adapt.cpp
-          cl -nologo -std:c++17 -EHsc -O2 -DTEST -D_USE_MATH_DEFINES -I ra -I rb -c adapt.cpp -Foadapt.obj > adapt.log 2>&1
-          git fetch -q --depth 1 origin main
-          test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
-          mkdir -p old
-          git archive FETCH_HEAD Core | tar -x -C old
-          echo "main's headers at $(git log -1 --format=%h FETCH_HEAD)"
-          git log -1 --format='headers %h %s'
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
-          git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
-          "$py" measure/forms.py
-      - name: Build the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: bash measure/one_build.sh msvc "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2 main3 mainc3 prev3 tgt3 p3 m3 mp3 mw3 d3 dp3 dm3 dmp3 dmw3 ab3 ad3 main4 mainc4 prev4 tgt4 p4 m4 mp4 mw4 d4 dp4 dm4 dmp4 dmw4 ab4 ad4"
-      - name: Compare linked positions
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          for f in y_*-poly-4; do
-            echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
-          done
-      - name: Run the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: |
-          bash measure/one_run.sh 3
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" measure/verify.py one 3 4
-      - name: Listings
-        if: always()
-        timeout-minutes: 20
-        shell: bash
-        run: bash measure/lst.sh msvc
-      - name: Keep the one-sample rows
-        if: always()
-        timeout-minutes: 10
-        uses: actions/upload-artifact@v7
-        with:
-          name: dcost-one-msvc-x64
-          retention-days: 7
-          path: |
-            ones.txt
-            integrated-one.txt
-            order-one/
 
   census-arm:
     name: Census (GCC arm64)
@@ -545,7 +374,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 16
+          fetch-depth: 32
           persist-credentials: false
       - name: Processor
         timeout-minutes: 2
@@ -569,7 +398,7 @@ jobs:
           git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
           echo "$ADAPT" | base64 -d > adapt.cpp
           g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -580,16 +409,33 @@ jobs:
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
           mkdir vprev
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
           "$py" measure/forms.py
+      - name: Check both complete curve evaluations
+        timeout-minutes: 22
+        shell: bash
+        run: |
+          set -eu
+          for variant in vtgt vp vfused vfshare; do
+            echo "Mode $variant"
+            if [ "$RUNNER_OS" = Windows ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
+            else
+              driver=g++
+              if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+              "$driver" -std=gnu++20 -O2 $MARCH -Wall -Wextra -Wpedantic -Werror -I "$variant" measure/edge.cpp -o check.exe
+            fi
+            ./check.exe > "samples$variant.txt"
+            cat "samples$variant.txt"
+            if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
+          done
+          diff -u samplesvtgt.txt samplesvp.txt
+          diff -u samplesvfused.txt samplesvfshare.txt
       - name: Compare storage and setup
         timeout-minutes: 40
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vm vmp vmw vd vdp vdm vdmp vdmw vab vad; do
+          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -605,7 +451,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 130
         shell: bash
-        run: bash measure/census_build.sh gcc "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2 main3 mainc3 prev3 tgt3 p3 m3 mp3 mw3 d3 dp3 dm3 dmp3 dmw3 ab3 ad3 main4 mainc4 prev4 tgt4 p4 m4 mp4 mw4 d4 dp4 dm4 dmp4 dmw4 ab4 ad4"
+        run: bash measure/census_build.sh gcc "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2 main3 mainc3 prev3 tgt3 p3 mw3 gain3 decay3 weight3 shape3 raw3 none3 flat3 fused3 fshare3 main4 mainc4 prev4 tgt4 p4 mw4 gain4 decay4 weight4 shape4 raw4 none4 flat4 fused4 fshare4"
       - name: Compare linked positions
         if: runner.os == 'Linux'
         timeout-minutes: 2
@@ -628,109 +474,15 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: dcost-census-gcc-arm64
+          name: profile-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
             integrated-census.txt
             order-census/
 
-  one-arm:
-    name: One sample (GCC arm64)
-    if: inputs.part == 'one-arm'
-    runs-on: ubuntu-24.04-arm
-    continue-on-error: true
-    timeout-minutes: 260
-    env:
-      RAMP_SETS: none
-      REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
-      REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
-      REF_LD: c3RtbGli
-      ADAPT: Ly8gQWRhcHRlciBmb3IgcmVmZXJlbmNlIEEncyBmcmVlLXJ1bm5pbmcgb3NjaWxsYXRvciAoYnVpbHQgaW4gdGhlIHJ1bm5lciBvbmx5KS4KI2luY2x1ZGUgPGFsZ29yaXRobT4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxuZXc+CiNpbmNsdWRlICJwbGFpdHMvZHNwL29zY2lsbGF0b3Ivb3NjaWxsYXRvci5oIgoKbmFtZXNwYWNlIHsKCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bkhlbGQoZmxvYXQgZm5vcm0sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IgbzsKICAgIG8uSW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpICs9IGJsb2NrKQogICAgICAgIG8uUmVuZGVyPFM+KGZub3JtLCBwdywgb3V0ICsgaSwgc3RhdGljX2Nhc3Q8c2l6ZV90PihzdGQ6Om1pbihibG9jaywgbiAtIGkpKSk7Cn0KCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bk1vdmluZyhjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgcGxhaXRzOjpPc2NpbGxhdG9yIG87CiAgICBvLkluaXQoKTsKICAgIGludCBrID0gMDsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgbjsgaSArPSBibG9jaykKICAgIHsKICAgICAgICBvLlJlbmRlcjxTPihmMTZba10sIHB3LCBvdXQgKyBpLCBzdGF0aWNfY2FzdDxzaXplX3Q+KHN0ZDo6bWluKGJsb2NrLCBuIC0gaSkpKTsKICAgICAgICBrID0gKGsgKyAxKSAmIDE1OwogICAgfQp9Cgp0ZW1wbGF0ZSA8cGxhaXRzOjpPc2NpbGxhdG9yU2hhcGUgUz4Kdm9pZCBydW5QZXJTYW1wbGUoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHBsYWl0czo6T3NjaWxsYXRvciBvOwogICAgby5Jbml0KCk7CiAgICBmb3IgKGludCBpID0gMDsgaSA8IG47ICsraSkgby5SZW5kZXI8Uz4oZm5baV0sIHB3LCBvdXQgKyBpLCAxKTsKfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgb2JqZWN0IGluIG1lbW9yeSB0aGUgY29tcGlsZXIgY2Fubm90IHNlZSB0aHJvdWdoLCBhcwovLyBhIGNhbGxlcidzIG9iamVjdCBpczogaXRzIHN0YXRlIGdvZXMgdG8gbWVtb3J5IGFuZCBiYWNrIGV2ZXJ5IGNhbGwuCmFsaWduYXMoNjQpIHVuc2lnbmVkIGNoYXIgZ1JlZkFyZW5hWzEgPDwgMTJdOwpwbGFpdHM6Ok9zY2lsbGF0b3IqIHZvbGF0aWxlIGdSZWZPYmplY3QgPSBudWxscHRyOwoKdGVtcGxhdGUgPHBsYWl0czo6T3NjaWxsYXRvclNoYXBlIFM+CnZvaWQgcnVuUGVyU2FtcGxlSW5NZW1vcnkoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIGdSZWZPYmplY3QgPSBuZXcgKGdSZWZBcmVuYSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IqIGNvbnN0IG8gPSBnUmVmT2JqZWN0OwogICAgby0+SW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyArK2kpIG8tPlJlbmRlcjxTPihmbltpXSwgcHcsIG91dCArIGksIDEpOwp9Cgp9IC8vIG5hbWVzcGFjZQoKLy8gc2hhcGUgMTogdGhlIHNhdzsgMjogdGhlIHRyaWFuZ2xlOyA0OiB0aGUgc3F1YXJlLiBuIHNhbXBsZXMgaW4gY2FsbHMgb2YKLy8gYGJsb2NrYCBzYW1wbGVzLCB0aGUgcGl0Y2ggaW4gY3ljbGVzIHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3JlbmRlcihpbnQgc2hhcGUsIGZsb2F0IGZub3JtLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkU+KGZub3JtLCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuSGVsZDxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFX1RSSUFOR0xFPihmbm9ybSwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICB9Cn0KCi8vIFRoZSBzYW1lIHdpdGggdGhlIHBpdGNoIG1vdmVkIGJlZm9yZSBldmVyeSBjYWxsOiBmMTZba10sIGsgcnVubmluZwovLyB0aHJvdWdoIHRoZSBzaXh0ZWVuIHN0ZXBzLgpleHRlcm4gIkMiIHZvaWQgcmVmQV9tb3ZpbmcoaW50IHNoYXBlLCBjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bk1vdmluZzxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU0FXPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5Nb3Zpbmc8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZjE2LCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGYxNiwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5Nb3Zpbmc8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICB9Cn0KCi8vIEEgcGl0Y2ggb2YgaXRzIG93biBmb3IgZXZlcnkgc2FtcGxlLCBmbltpXTogY2FsbHMgb2Ygb25lIHNhbXBsZSwgdGhlIG9ubHkKLy8gd2F5IHRoZSByZWZlcmVuY2UgdGFrZXMgYSBmcmVxdWVuY3kgcGVyIHNhbXBsZS4KZXh0ZXJuICJDIiB2b2lkIHJlZkFfcGVyc2FtcGxlKGludCBzaGFwZSwgY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHN3aXRjaCAoc2hhcGUpCiAgICB7CiAgICAgICAgY2FzZSAxOiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBjYXNlIDQ6IHJ1blBlclNhbXBsZTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGNhc2UgNzogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgIH0KfQoKLy8gcmVmQV9wZXJzYW1wbGUoKSB3aXRoIHRoZSBvYmplY3QgaW4gbWVtb3J5LgpleHRlcm4gIkMiIHZvaWQgcmVmQV9wZXJzYW1wbGVfbWVtKGludCBzaGFwZSwgY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHN3aXRjaCAoc2hhcGUpCiAgICB7CiAgICAgICAgY2FzZSAxOiBydW5QZXJTYW1wbGVJbk1lbW9yeTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU0FXPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGNhc2UgNDogcnVuUGVyU2FtcGxlSW5NZW1vcnk8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBjYXNlIDc6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkVfVFJJQU5HTEU+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuUGVyU2FtcGxlSW5NZW1vcnk8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgfQp9Cg==
-      MARCH: ""
-    steps:
-      - uses: actions/checkout@v7
-        timeout-minutes: 5
-        with:
-          fetch-depth: 16
-          persist-credentials: false
-      - name: Processor
-        timeout-minutes: 2
-        run: lscpu | grep -i "model name" || true
-      - name: Check shell syntax
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          for file in measure/*.sh; do bash -n "$file" || exit 1; done
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" -m py_compile measure/*.py
-      - name: The reference and main's headers
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          git clone -q --depth 1 "$(echo "$REF_A" | base64 -d)" ra > /dev/null 2>&1
-          mkdir -p rb
-          git clone -q --depth 1 "$(echo "$REF_L" | base64 -d)" "rb/$(echo "$REF_LD" | base64 -d)" > /dev/null 2>&1
-          git -C ra rev-parse HEAD
-          git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
-          echo "$ADAPT" | base64 -d > adapt.cpp
-          g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
-          git fetch -q --depth 1 origin main
-          test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
-          mkdir -p old
-          git archive FETCH_HEAD Core | tar -x -C old
-          echo "main's headers at $(git log -1 --format=%h FETCH_HEAD)"
-          git log -1 --format='headers %h %s'
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
-          git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
-          "$py" measure/forms.py
-      - name: Build the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: bash measure/one_build.sh gcc "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2 main3 mainc3 prev3 tgt3 p3 m3 mp3 mw3 d3 dp3 dm3 dmp3 dmw3 ab3 ad3 main4 mainc4 prev4 tgt4 p4 m4 mp4 mw4 d4 dp4 dm4 dmp4 dmw4 ab4 ad4"
-      - name: Compare linked positions
-        if: runner.os == 'Linux'
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          for f in y_*-poly-4; do
-            echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
-          done
-      - name: Run the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: |
-          bash measure/one_run.sh 3
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" measure/verify.py one 3 4
-      - name: Listings
-        if: always()
-        timeout-minutes: 20
-        shell: bash
-        run: bash measure/lst.sh gcc
-      - name: Keep the one-sample rows
-        if: always()
-        timeout-minutes: 10
-        uses: actions/upload-artifact@v7
-        with:
-          name: dcost-one-gcc-arm64
-          retention-days: 7
-          path: |
-            ones.txt
-            integrated-one.txt
-            order-one/
-
   both-mac:
-    name: Census and one sample (Clang arm64, macOS)
+    name: Census (Clang arm64, macOS)
     if: inputs.part == 'mac'
     runs-on: macos-latest
     continue-on-error: true
@@ -746,7 +498,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 16
+          fetch-depth: 32
           persist-credentials: false
       - name: Processor
         timeout-minutes: 2
@@ -770,7 +522,7 @@ jobs:
           git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
           echo "$ADAPT" | base64 -d > adapt.cpp
           clang++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -781,53 +533,33 @@ jobs:
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
           mkdir vprev
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
-          test "$(git rev-parse 3538dea074d06cf7147a2196eb32a1b92cc17b6a^0)" = 3538dea074d06cf7147a2196eb32a1b92cc17b6a
-          mkdir interval
-          git archive 3538dea074d06cf7147a2196eb32a1b92cc17b6a Core | tar -x -C interval
           "$py" measure/forms.py
-      - name: Build the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: bash measure/one_build.sh clang "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2"
-      - name: Compare linked positions
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        timeout-minutes: 2
+      - name: Check both complete curve evaluations
+        timeout-minutes: 22
         shell: bash
         run: |
-          for f in y_*-poly-4; do
-            echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+          set -eu
+          for variant in vtgt vp vfused vfshare; do
+            echo "Mode $variant"
+            if [ "$RUNNER_OS" = Windows ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
+            else
+              driver=g++
+              if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+              "$driver" -std=gnu++20 -O2 $MARCH -Wall -Wextra -Wpedantic -Werror -I "$variant" measure/edge.cpp -o check.exe
+            fi
+            ./check.exe > "samples$variant.txt"
+            cat "samples$variant.txt"
+            if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
           done
-      - name: Run the one-sample harness
-        timeout-minutes: 98
-        shell: bash
-        run: |
-          bash measure/one_run.sh 3
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" measure/verify.py one 3 2
-      - name: Listings
-        if: always()
-        timeout-minutes: 20
-        shell: bash
-        run: bash measure/lst.sh clang
-      - name: Keep the one-sample rows
-        if: always()
-        timeout-minutes: 10
-        uses: actions/upload-artifact@v7
-        with:
-          name: dcost-one-clang-macos
-          retention-days: 7
-          path: |
-            ones.txt
-            integrated-one.txt
-            order-one/
+          diff -u samplesvtgt.txt samplesvp.txt
+          diff -u samplesvfused.txt samplesvfshare.txt
       - name: Compare storage and setup
         timeout-minutes: 40
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vm vmp vmw vd vdp vdm vdmp vdmw vab vad; do
+          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -843,7 +575,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 90
         shell: bash
-        run: bash measure/census_build.sh clang "main mainc prev tgt p m mp mw d dp dm dmp dmw ab ad main2 mainc2 prev2 tgt2 p2 m2 mp2 mw2 d2 dp2 dm2 dmp2 dmw2 ab2 ad2"
+        run: bash measure/census_build.sh clang "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
@@ -866,7 +598,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: dcost-census-clang-macos
+          name: profile-census-clang-macos
           retention-days: 7
           path: |
             rows.txt

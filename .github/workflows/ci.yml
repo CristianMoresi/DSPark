@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 
-# Check the transition from a changing note to a held one.
+# Check correction reads through a pitch change or a return from hard sync.
 # Every timed job includes the published build and a separate control.
 # All timings run serially after the builds finish.
 
@@ -236,7 +236,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: mcost-census-gcc-x64-${{ matrix.march }}
+          name: qcost-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -360,7 +360,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: mcost-census-msvc-x64
+          name: qcost-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -480,7 +480,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: mcost-census-gcc-arm64
+          name: qcost-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -600,7 +600,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: mcost-census-clang-macos
+          name: qcost-census-clang-macos
           retention-days: 7
           path: |
             rows.txt

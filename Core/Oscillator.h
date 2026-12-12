@@ -4539,7 +4539,7 @@ private:
         const bool exact = waveform_ == Waveform::Triangle;
         // Nothing to count towards a steady waveform while this pitch and
         // width cannot be one (see steadyAfterCrossing()).
-        const bool counted = !(phaseInc_ == steadyInc_ && pulseWidth_ == steadyWidth_ && steadyNeed_ == kNeverSteady);
+        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady);
         // The phase a discontinuity is next met at: the wrap for the saw,
         // the falling edge and then the wrap for the pulse and the triangle.
         const auto limitFrom = [edgeUnits](std::uint64_t at) noexcept {
@@ -5282,7 +5282,6 @@ private:
     void markPrimed() noexcept
     {
         steadyInc_ = phaseInc_;
-        steadyWidth_ = pulseWidth_;
         steadyCrossings_ = 0;
         steadyNeed_ = steadyCount(true);
     }
@@ -5332,10 +5331,10 @@ private:
      */
     [[nodiscard]] bool steadyAfterCrossing() noexcept
     {
-        if (phaseInc_ != steadyInc_ || pulseWidth_ != steadyWidth_) [[unlikely]]
+        // A width change has already invalidated the pitch in setPulseWidth().
+        if (phaseInc_ != steadyInc_) [[unlikely]]
         {
             steadyInc_ = phaseInc_;
-            steadyWidth_ = pulseWidth_;
             // The first crossing after a change cannot finish the run.
             // Work out its length only if a second one agrees.
             steadyCrossings_ = 1;
@@ -7272,11 +7271,10 @@ private:
     [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept
     {
         if (corrEnd_ == 0) return T(0);
-        // The slot is zeroed as it is read, so a store read this way alone
-        // needs no clearing at its end (see settleCorrections()).
+        // Each read advances without writing. Clear or slide once the
+        // last slot or the end of the first half has been reached.
         const auto slot = static_cast<size_t>(corrHead_);
         const T value = corr_[slot];
-        corr_[slot] = T(0);
         corrHead_ += 1;
         if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();
         return value;
@@ -7286,7 +7284,6 @@ private:
      *         (and left as they were). */
     DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept
     {
-        storeRead_ = true;
         corrHead_ += count;
         if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();
     }
@@ -7313,10 +7310,7 @@ private:
         }
         else
         {
-            // Slots one sample read are zero already; those a block read
-            // are not.
-            if (storeRead_) detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
-            storeRead_ = false;
+            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
             corrHead_ = 0;
             corrEnd_ = 0;
         }
@@ -7327,7 +7321,6 @@ private:
     {
         if (corrEnd_ != 0)
             detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));
-        storeRead_ = false;
         corrHead_ = 0;
         corrEnd_ = 0;
     }
@@ -7875,7 +7868,7 @@ private:
     T        pulseDc_    = T(0);     ///< 2 * pulseWidth_ - 1, removed from the Square.
     int      corrHead_   = 0;        ///< Slot of the next output sample (see corr_).
     int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
-    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
+    [[maybe_unused]] bool storePad_ = false;
     bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).
     std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).
     std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit), in the last byte of that padding.
@@ -7942,8 +7935,8 @@ private:
     int      steadyCrossings_ = 0;   ///< Samples with a discontinuity since the pitch and width last changed.
     int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
     int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
-    Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.
-    T        steadyWidth_ = T(-1);
+    Phase    steadyInc_  = -1.0;     ///< The increment the crossings were counted for.
+    [[maybe_unused]] T steadyPad_ = T(-1);
     T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.
     detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.
 

@@ -1,70 +1,190 @@
 {
   "cold": [
     [
-      "     *         A negative key restarts the count at the next crossing. */",
-      "     *         A nonpositive key cannot match a crossing. */"
+      "                const int stop = std::min(count, k + (std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const int stop = std::min(count, k + (static_cast<int>(corrStop_) - head));"
     ],
     [
-      "        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;",
-      "        // A stopped step cannot itself reach a crossing. Remember zero\n        // whenever the pitch changed, including a change back to rest.\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyInc_ = std::bit_cast<Phase>(key == step ? key : std::uint64_t(0));"
+      "            if (head + m > std::min(corrEnd_, kCorrHeadEnd)) return false;",
+      "            if (head + m > static_cast<int>(corrStop_)) return false;"
+    ],
+    [
+      "                const size_t span = std::min(n - i, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const size_t span = std::min(n - i, static_cast<size_t>(static_cast<int>(corrStop_) - head));"
+    ],
+    [
+      "            corrEnd_ = slot + kCorrLen;",
+      "            corrEnd_ = slot + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "            corrEnd_ = corrHead_ + kCorrLen;",
+      "            corrEnd_ = corrHead_ + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;",
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (pending) m = std::min(m, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - corrHead_));",
+      "        if (pending) m = std::min(m, static_cast<size_t>(static_cast<int>(corrStop_) - corrHead_));"
+    ],
+    [
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;",
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;\n        corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "                corrEnd_ = s.end;",
+      "                corrEnd_ = s.end;\n                corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (corrEnd_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        if (corrStop_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        corrHead_ += count;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        corrHead_ += count;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;",
+      "            corrStop_ = static_cast<std::uint8_t>(std::min(corrEnd_, kCorrHeadEnd));\n        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;\n            corrStop_ = 0;"
+    ],
+    [
+      "        corrHead_ = 0;\n        corrEnd_ = 0;",
+      "        corrHead_ = 0;\n        corrEnd_ = 0;\n        corrStop_ = 0;"
+    ],
+    [
+      "    [[maybe_unused]] bool storePad_ = false;",
+      "    std::uint8_t corrStop_ = 0;      ///< First slot the reader cannot consume before settling the store."
+    ],
+    [
+      "    static constexpr int kCorrHeadEnd = kCorrLen;",
+      "    static constexpr int kCorrHeadEnd = kCorrLen;\n    static_assert(kCorrHeadEnd <= 255);"
     ]
   ],
   "gate": [
     [
-      "phaseInc_ == steadyInc_ && pulseWidth_ == steadyWidth_ && steadyNeed_ == kNeverSteady",
-      "phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady"
+      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady);",
+      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);"
     ],
     [
-      "        steadyWidth_ = pulseWidth_;\n        steadyCrossings_ = 0;",
-      "        steadyCrossings_ = 0;"
+      "     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;",
+      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);"
     ],
     [
-      "        if (phaseInc_ != steadyInc_ || pulseWidth_ != steadyWidth_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyWidth_ = pulseWidth_;",
-      "        // A width change has already invalidated the pitch in setPulseWidth().\n        if (phaseInc_ != steadyInc_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;"
-    ],
-    [
-      "    Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.\n    T        steadyWidth_ = T(-1);",
-      "    Phase    steadyInc_  = -1.0;     ///< The increment the crossings were counted for.\n    [[maybe_unused]] T steadyPad_ = T(-1);"
+      "        if (phaseInc_ != steadyInc_) [[unlikely]]",
+      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]"
     ]
   ],
   "whole": [
     [
-      "     *         A negative key restarts the count at the next crossing. */",
-      "     *         A nonpositive key cannot match a crossing. */"
+      "                const int stop = std::min(count, k + (std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const int stop = std::min(count, k + (static_cast<int>(corrStop_) - head));"
     ],
     [
-      "        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;",
-      "        // A stopped step cannot itself reach a crossing. Remember zero\n        // whenever the pitch changed, including a change back to rest.\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyInc_ = std::bit_cast<Phase>(key == step ? key : std::uint64_t(0));"
+      "            if (head + m > std::min(corrEnd_, kCorrHeadEnd)) return false;",
+      "            if (head + m > static_cast<int>(corrStop_)) return false;"
     ],
     [
-      "phaseInc_ == steadyInc_ && pulseWidth_ == steadyWidth_ && steadyNeed_ == kNeverSteady",
-      "phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady"
+      "                const size_t span = std::min(n - i, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const size_t span = std::min(n - i, static_cast<size_t>(static_cast<int>(corrStop_) - head));"
     ],
     [
-      "        steadyWidth_ = pulseWidth_;\n        steadyCrossings_ = 0;",
-      "        steadyCrossings_ = 0;"
+      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady);",
+      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);"
     ],
     [
-      "        if (phaseInc_ != steadyInc_ || pulseWidth_ != steadyWidth_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyWidth_ = pulseWidth_;",
-      "        // A width change has already invalidated the pitch in setPulseWidth().\n        if (phaseInc_ != steadyInc_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;"
+      "            corrEnd_ = slot + kCorrLen;",
+      "            corrEnd_ = slot + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
     ],
     [
-      "    Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.\n    T        steadyWidth_ = T(-1);",
-      "    Phase    steadyInc_  = -1.0;     ///< The increment the crossings were counted for.\n    [[maybe_unused]] T steadyPad_ = T(-1);"
+      "            corrEnd_ = corrHead_ + kCorrLen;",
+      "            corrEnd_ = corrHead_ + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;",
+      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);"
+    ],
+    [
+      "        if (phaseInc_ != steadyInc_) [[unlikely]]",
+      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]"
+    ],
+    [
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;",
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (pending) m = std::min(m, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - corrHead_));",
+      "        if (pending) m = std::min(m, static_cast<size_t>(static_cast<int>(corrStop_) - corrHead_));"
+    ],
+    [
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;",
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;\n        corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "                corrEnd_ = s.end;",
+      "                corrEnd_ = s.end;\n                corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (corrEnd_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        if (corrStop_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        corrHead_ += count;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        corrHead_ += count;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;",
+      "            corrStop_ = static_cast<std::uint8_t>(std::min(corrEnd_, kCorrHeadEnd));\n        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;\n            corrStop_ = 0;"
+    ],
+    [
+      "        corrHead_ = 0;\n        corrEnd_ = 0;",
+      "        corrHead_ = 0;\n        corrEnd_ = 0;\n        corrStop_ = 0;"
+    ],
+    [
+      "    [[maybe_unused]] bool storePad_ = false;",
+      "    std::uint8_t corrStop_ = 0;      ///< First slot the reader cannot consume before settling the store."
+    ],
+    [
+      "    static constexpr int kCorrHeadEnd = kCorrLen;",
+      "    static constexpr int kCorrHeadEnd = kCorrLen;\n    static_assert(kCorrHeadEnd <= 255);"
     ]
   ],
   "prior": [
     [
-      "        if (!quietTableBlock(out, n)) renderMinBlepBlock(out, n);\n        else if (n != 0) observeTableStep();",
-      "        if (!quietTableBlock(out, n)) renderMinBlepBlock(out, n);"
+      "        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];",
+      "        // The slot is zeroed as it is read, so a store read this way alone\n        // needs no clearing at its end (see settleCorrections()).\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corr_[slot] = T(0);"
     ],
     [
-      "    void renderMinBlepBlock(T* out, size_t n) noexcept\n    {\n        if (n != 0) observeTableStep();",
-      "    void renderMinBlepBlock(T* out, size_t n) noexcept\n    {"
+      "    DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept\n    {",
+      "    DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept\n    {\n        storeRead_ = true;"
     ],
     [
-      "        if (path == kPathTable)\n        {\n",
-      "        if (path == kPathTable)\n        {\n            if (numSamples != 0) observeTableStep();\n"
+      "            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));",
+      "            // Slots one sample read are zero already; those a block read\n            // are not.\n            if (storeRead_) detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            storeRead_ = false;"
+    ],
+    [
+      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));",
+      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));\n        storeRead_ = false;"
+    ],
+    [
+      "    [[maybe_unused]] bool storePad_ = false;",
+      "    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection())."
     ]
   ]
 }

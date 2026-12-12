@@ -626,12 +626,12 @@ All notable user-facing changes to DSPark are documented here.
   could move the next sample by 0.25 at a pitch change. Changing the shape
   or pulse width while another waveform plays also leaves its sum of
   harmonics running.
-- `Oscillator` avoids invalid conversions, overflow and division by zero
-  when a block of pitches stops at a pulse or triangle edge or includes
-  finite values outside the supported range. The phase and samples still
-  match setting the frequency before each sample, including steps close
-  to half a unit of the phase grid. A MinBLEP saw can finish a pending
-  correction at zero frequency without dividing by the phase increment.
+- `Oscillator` avoids invalid conversions and overflow when a pitch
+  block includes finite values outside the supported range. Both signs
+  of zero stop the phase. Pitches close to half a grid unit follow the
+  rounding of `setFrequency()`. At a stop, the PolyBLEP pulse and analog
+  triangle can finish an edge without dividing by zero. The same holds
+  for pending corrections on the MinBLEP saw.
 - `WavetableBank`, `ResonanceSuppressor`, `Saturation` (exciter) and
   `PitchFollower`: the six loops over constant braced lists now run over
   named arrays or an index. One compiler (GCC 13 on arm64, GNU mode) was

@@ -3299,7 +3299,11 @@ private:
             const std::uint64_t h = (u - p.below) & kMask;
             const std::uint64_t hNext = (next - p.below) & kMask;
             const bool nearWrap = u < lag || next < lead;
-            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead) : (((hNext + 2) & kMask) < lead + lag + 4);
+            // The phase still advances below the correction threshold.
+            // In that case lead is zero and the incoming interval starts
+            // from h, not from the advanced phase.
+            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead)
+                                             : (((h + lead + 2) & kMask) < lead + lag + 4);
             if (!(nearWrap || nearFall)) return (u < p.below) ? p.highOut : p.lowOut;
             Phase raw = (u < p.below) ? 1.0 : -1.0;
             if (nearWrap)

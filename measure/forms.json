@@ -1,0 +1,71 @@
+{
+  "base": [],
+  "apple": [
+    [
+      "Oscillator.h",
+      "        Phase divisor = (MayStop && inc == 0.0) ? 1.0 : inc;\n        // Keep the select before the divide even if the caller uses\n        // the reciprocal only on the nonzero path.\n        if constexpr (MayStop) DSPARK_OSC_ROUNDED(divisor);\n        kn.per = 1.0 / divisor;",
+      "        if constexpr (!MayStop) kn.per = 1.0 / inc;"
+    ],
+    [
+      "Oscillator.h",
+      "triangleCorners<false>(r, inc, in, triangleKernel<true>",
+      "triangleCorners<false, true>(r, inc, in, triangleKernel<true>"
+    ],
+    [
+      "Oscillator.h",
+      "    template <bool Same>\n    static DSPARK_OSC_INLINE void triangleCorners",
+      "    template <bool Same, bool MayStop = false>\n    static DSPARK_OSC_INLINE void triangleCorners"
+    ],
+    [
+      "Oscillator.h",
+      "            Phase d = (r - (0.5 - inc)) * kn.per;",
+      "            Phase perOut = kn.per;\n            if constexpr (MayStop)\n            {\n                // A step can reach this corner only when it is positive.\n                Phase step = inc;\n                DSPARK_OSC_ROUNDED(step);\n                perOut = 1.0 / step;\n            }\n            Phase d = (r - (0.5 - inc)) * perOut;"
+    ]
+  ],
+  "v3": [
+    [
+      "Oscillator.h",
+      "    /**\n     * @brief movingPiece() forced in, for the PolyBLEP saw and pulse",
+      "    // Some paths need only an interval check. Compare all four lanes\n    // without reducing the lowest and highest frequency to scalars.\n    [[nodiscard]] DSPARK_OSC_GNU_INLINE bool movingWithin(const T* f, int m, double scale,\n                                                          std::uint64_t* du, double lower) const noexcept\n    {\n        if ((m & 3) == 0)\n        {\n            detail::MovingBlepSetup setup;\n            setup.scale = scale;\n            setup.top = nyquist_;\n            setup.least = lower;\n            return simd::movingUnitsIn<0>(f, m, setup, du) != 0;\n        }\n        MovingRange range;\n        return movingPiece(f, m, scale, range, du) && static_cast<double>(range.low) >= lower;\n    }\n\n    /**\n     * @brief movingPiece() forced in, for the PolyBLEP saw and pulse"
+    ],
+    [
+      "Oscillator.h",
+      "            MovingRange range;\n            if (!movingPiece(f, count, scale, range, du)) [[unlikely]]",
+      "            if (!movingWithin(f, count, scale, du, 0.0)) [[unlikely]]"
+    ],
+    [
+      "Oscillator.h",
+      "            MovingRange range;\n            const bool units = movingPiece(f, static_cast<int>(m), scale, range, du);\n            if (poly)\n            {\n                if (units && range.low >= kLeastWhole) [[likely]]",
+      "            const bool units = movingWithin(f, static_cast<int>(m), scale, du, poly ? kLeastProduct : 0.0);\n            if (poly)\n            {\n                if (units) [[likely]]"
+    ]
+  ],
+  "arm": [
+    [
+      "detail/PolyBlepKernels.inl",
+      "    // top is half the sample rate. The scalar tail adds one half itself.\n    clean = static_cast<double>(least) >= static_cast<double>(top) * 0x1p-51 && most <= top;",
+      "    // The calling range test covers the vector step and the scalar tail."
+    ],
+    [
+      "Oscillator.h",
+      "        if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;",
+      "        if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) ||\n            !(static_cast<double>(lo) >= static_cast<double>(nyquist_) * 0x1p-51) || !(hi <= nyquist_)) return false;",
+      2
+    ],
+    [
+      "Oscillator.h",
+      "        range.low = detail::movingUnitOf(lo, scale);\n        range.high = detail::movingUnitOf(hi, scale);",
+      "        double least = static_cast<double>(lo) * scale;\n        DSPARK_OSC_ROUNDED(least);\n        range.low = vcvtad_u64_f64(least);\n        range.high = vcvtad_u64_f64(most);",
+      2
+    ],
+    [
+      "Oscillator.h",
+      "        // A stopped saw can still empty the correction store. Keep the\n        // reciprocal behind its test even if the compiler uses a select.\n        if (phaseInc_ > 0.0)\n        {\n            Phase divisor = phaseInc_;\n            DSPARK_OSC_ROUNDED(divisor);\n            perCycle_ = 1.0 / divisor;\n        }\n        else perCycle_ = 0.0;\n        const std::uint64_t du = unitsOf(phaseInc_);",
+      "        // Keep the reciprocal behind the test. The step also feeds the\n        // lane offsets, so a change of pitch needs only one copy of it.\n        Phase step = phaseInc_;\n        if (step > 0.0)\n        {\n            DSPARK_OSC_ROUNDED(step);\n            perCycle_ = 1.0 / step;\n        }\n        else perCycle_ = 0.0;\n        const std::uint64_t du = unitsOf(step);"
+    ],
+    [
+      "Oscillator.h",
+      "            const bool units = movingPiece(f, static_cast<int>(m), scale, range, du);",
+      "            const bool units = movingPieceTest(f, static_cast<int>(m), scale, range, du);"
+    ]
+  ]
+}

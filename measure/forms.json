@@ -11,8 +11,8 @@
       "        refreshEdgeUnits();"
     ],
     [
-      "        if constexpr (W == Waveform::Square) stepInc_ = inc;",
-      "        if constexpr (W == Waveform::Square)\n        {\n            const Phase in = stepInc_;\n            stepInc_ = inc;\n            return stepValue<W>(ph, inc, in, pulseWidth_, pulseDc_);\n        }"
+      "        if constexpr (W == Waveform::Square) stepInc_ = inc;\n        // The triangle's formula takes its integrator, its decay and its\n        // kernel besides (see triangleValue()): the other waveforms' stays\n        // clear of them, in what it is handed too.\n        if constexpr (W == Waveform::Triangle)",
+      "        if constexpr (W == Waveform::Square)\n        {\n            const Phase in = stepInc_;\n            stepInc_ = inc;\n            return stepValue<W>(ph, inc, in, pulseWidth_, pulseDc_);\n        }\n        // The triangle's formula takes its integrator, its decay and its\n        // kernel besides (see triangleValue()): the other waveforms' stays\n        // clear of them, in what it is handed too.\n        else if constexpr (W == Waveform::Triangle)"
     ],
     [
       "                if (n != 0) stepInc_ = phaseInc_;",
@@ -49,8 +49,8 @@
       "        // A clamped float width lies on the phase grid. Only the\n        // waveform sets the quiet reach and it has not changed.\n        if constexpr (std::is_same_v<T, float>) edgeUnits_ = unitsOnGrid(static_cast<Phase>(w));\n        else edgeUnits_ = fallingEdgeUnits();\n        if (!syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) return;"
     ],
     [
-      "        if constexpr (W == Waveform::Square) stepInc_ = inc;",
-      "        if constexpr (W == Waveform::Square)\n        {\n            const Phase in = stepInc_;\n            stepInc_ = inc;\n            return stepValue<W>(ph, inc, in, pulseWidth_, pulseDc_);\n        }"
+      "        if constexpr (W == Waveform::Square) stepInc_ = inc;\n        // The triangle's formula takes its integrator, its decay and its\n        // kernel besides (see triangleValue()): the other waveforms' stays\n        // clear of them, in what it is handed too.\n        if constexpr (W == Waveform::Triangle)",
+      "        if constexpr (W == Waveform::Square)\n        {\n            const Phase in = stepInc_;\n            stepInc_ = inc;\n            return stepValue<W>(ph, inc, in, pulseWidth_, pulseDc_);\n        }\n        // The triangle's formula takes its integrator, its decay and its\n        // kernel besides (see triangleValue()): the other waveforms' stays\n        // clear of them, in what it is handed too.\n        else if constexpr (W == Waveform::Triangle)"
     ],
     [
       "                if (n != 0) stepInc_ = phaseInc_;",

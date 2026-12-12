@@ -30,7 +30,7 @@ permissions:
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Linear triangle changes (${{ matrix.target }})
+    name: Return to the analog triangle (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -63,7 +63,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Linear triangle changes (${{ matrix.target }})
+    name: Return to the analog triangle (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -95,7 +95,7 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Linear triangle changes (${{ matrix.target }})
+    name: Return to the analog triangle (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -234,7 +234,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: path-census-gcc-x64-${{ matrix.march }}
+          name: restore-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -348,7 +348,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: path-census-msvc-x64
+          name: restore-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -458,7 +458,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: path-census-gcc-arm64
+          name: restore-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -568,7 +568,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: path-census-clang-macos
+          name: restore-census-clang-macos
           retention-days: 7
           path: |
             rows.txt
@@ -693,7 +693,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: path-census-clang-x64-${{ matrix.march }}
+          name: restore-census-clang-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt

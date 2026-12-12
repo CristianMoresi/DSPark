@@ -67,28 +67,8 @@
   ],
   "gate": [
     [
-      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
-      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
-    ],
-    [
-      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
-      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
-    ],
-    [
-      "        // from the same pure function of the increment. (The linear triangle\n        // reads neither, but keeps them current at no cost to the analog\n        // curve's test here.) The curve's decay is read by the analog curve\n        // under PolyBLEP alone and worked out there alone: on the correction\n        // table and for the linear triangle a change of pitch keeps the\n        // normalization. This function is inside setFrequency(), and that",
-      "        // from the same pure function of the increment. The line keeps\n        // only the choice of anchor for a return to the analog curve.\n        // This function is inside setFrequency(), and that"
-    ],
-    [
-      "        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,\n                        antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
-      "        const Phase inc = syncOn_ ? slaveInc_ : phaseInc_;\n        if (lineShape_) rememberLineAnchor(inc);\n        else updateTriNormAt(inc, antiAliasing_ == AntiAliasing::PolyBLEP);"
-    ],
-    [
-      "        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);",
-      "        // An analog seed or a new waveform needs the coefficients of\n        // the last window the linear triangle selected.\n        if (triNormInc_ == kLineAnchorPending) solveTrianglePeak(triAnchorInc_);\n        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);\n    }\n\n    static constexpr Phase kLineAnchorPending = -2.0;\n\n    /** @brief Follow the same sequence of windows as updateTriNormAt().\n     *         The line never reads the gain. Only the final anchor can\n     *         matter to the next analog sample, including after a stop. */\n    DSPARK_OSC_INLINE void rememberLineAnchor(Phase inc) noexcept\n    {\n        if (inc > 0.0 && !(std::abs((inc - triAnchorInc_) * kGridUnits) <= triWindow_))\n        {\n            triAnchorInc_ = inc;\n            triWindow_ = 1e-3 * inc * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n        }"
-    ],
-    [
-      "    Phase    triAnchorInc_ = -1.0;   ///< Increment the peak was last solved exactly at.",
-      "    Phase    triAnchorInc_ = -1.0;   ///< Increment at the center of the current window."
+      "    DSPARK_NOINLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                           [[maybe_unused]] MovingRange range) noexcept\n    {\n        for (size_t i = 0; i < count; ++i) rememberLineAnchor(phaseOf(steps[i]));",
+      "    DSPARK_OSC_INLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                             MovingRange range) noexcept\n    {\n        // With both ends in the same window, no step can move its center.\n        const Phase center = triAnchorInc_;\n        if ((phaseOf(range.high) - center) * kGridUnits <= triWindow_ &&\n            (center - phaseOf(range.low)) * kGridUnits <= triWindow_) return;\n        followLineWindows(steps, count);\n    }\n\n    /** @brief Once a step moves the window, its center is on the grid\n     *         even if the previous one came from a sync ratio. */\n    DSPARK_NOINLINE void followLineWindows(const std::uint64_t* steps, size_t count) noexcept\n    {\n        for (size_t i = 0; i < count; ++i)\n        {\n            if (steps[i] == 0) continue;\n            const Phase offset = (phaseOf(steps[i]) - triAnchorInc_) * kGridUnits;\n            if (std::abs(offset) <= triWindow_) continue;\n            std::uint64_t center = steps[i];\n            auto reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            for (++i; i < count; ++i)\n            {\n                const std::uint64_t step = steps[i];\n                // An unsigned difference below the lower limit wraps.\n                if (step - (center - reach) <= 2 * reach || step == 0) continue;\n                center = step;\n                reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            }\n            triAnchorInc_ = phaseOf(center);\n            triWindow_ = 1e-3 * triAnchorInc_ * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n            return;\n        }"
     ]
   ],
   "whole": [
@@ -137,28 +117,16 @@
       "        stepWatch_ = false;"
     ],
     [
+      "    DSPARK_NOINLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                           [[maybe_unused]] MovingRange range) noexcept\n    {\n        for (size_t i = 0; i < count; ++i) rememberLineAnchor(phaseOf(steps[i]));",
+      "    DSPARK_OSC_INLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                             MovingRange range) noexcept\n    {\n        // With both ends in the same window, no step can move its center.\n        const Phase center = triAnchorInc_;\n        if ((phaseOf(range.high) - center) * kGridUnits <= triWindow_ &&\n            (center - phaseOf(range.low)) * kGridUnits <= triWindow_) return;\n        followLineWindows(steps, count);\n    }\n\n    /** @brief Once a step moves the window, its center is on the grid\n     *         even if the previous one came from a sync ratio. */\n    DSPARK_NOINLINE void followLineWindows(const std::uint64_t* steps, size_t count) noexcept\n    {\n        for (size_t i = 0; i < count; ++i)\n        {\n            if (steps[i] == 0) continue;\n            const Phase offset = (phaseOf(steps[i]) - triAnchorInc_) * kGridUnits;\n            if (std::abs(offset) <= triWindow_) continue;\n            std::uint64_t center = steps[i];\n            auto reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            for (++i; i < count; ++i)\n            {\n                const std::uint64_t step = steps[i];\n                // An unsigned difference below the lower limit wraps.\n                if (step - (center - reach) <= 2 * reach || step == 0) continue;\n                center = step;\n                reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            }\n            triAnchorInc_ = phaseOf(center);\n            triWindow_ = 1e-3 * triAnchorInc_ * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n            return;\n        }"
+    ],
+    [
       "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
       "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
     ],
     [
-      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
-      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
-    ],
-    [
-      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
-      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
-    ],
-    [
       "        else if (special_) [[unlikely]] endSpecial(held);",
       "        else if (pitchSpecial_) [[unlikely]] endSpecial(held);"
-    ],
-    [
-      "        // from the same pure function of the increment. (The linear triangle\n        // reads neither, but keeps them current at no cost to the analog\n        // curve's test here.) The curve's decay is read by the analog curve\n        // under PolyBLEP alone and worked out there alone: on the correction\n        // table and for the linear triangle a change of pitch keeps the\n        // normalization. This function is inside setFrequency(), and that",
-      "        // from the same pure function of the increment. The line keeps\n        // only the choice of anchor for a return to the analog curve.\n        // This function is inside setFrequency(), and that"
-    ],
-    [
-      "        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,\n                        antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
-      "        const Phase inc = syncOn_ ? slaveInc_ : phaseInc_;\n        if (lineShape_) rememberLineAnchor(inc);\n        else updateTriNormAt(inc, antiAliasing_ == AntiAliasing::PolyBLEP);"
     ],
     [
       "            special_ = false;",
@@ -169,16 +137,8 @@
       "        syncOn_ = phaseInc_ > 0.0;\n        pitchSpecial_ = syncOn_;"
     ],
     [
-      "        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);",
-      "        // An analog seed or a new waveform needs the coefficients of\n        // the last window the linear triangle selected.\n        if (triNormInc_ == kLineAnchorPending) solveTrianglePeak(triAnchorInc_);\n        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);\n    }\n\n    static constexpr Phase kLineAnchorPending = -2.0;\n\n    /** @brief Follow the same sequence of windows as updateTriNormAt().\n     *         The line never reads the gain. Only the final anchor can\n     *         matter to the next analog sample, including after a stop. */\n    DSPARK_OSC_INLINE void rememberLineAnchor(Phase inc) noexcept\n    {\n        if (inc > 0.0 && !(std::abs((inc - triAnchorInc_) * kGridUnits) <= triWindow_))\n        {\n            triAnchorInc_ = inc;\n            triWindow_ = 1e-3 * inc * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n        }"
-    ],
-    [
       "    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().",
       "    bool     pitchSpecial_ = false;    ///< A pitch change may end hard sync or a sum of harmonics."
-    ],
-    [
-      "    Phase    triAnchorInc_ = -1.0;   ///< Increment the peak was last solved exactly at.",
-      "    Phase    triAnchorInc_ = -1.0;   ///< Increment at the center of the current window."
     ]
   ]
 }

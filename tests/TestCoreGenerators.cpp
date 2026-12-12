@@ -3493,6 +3493,71 @@ DSPARK_TEST(Oscillator_triangle_decay_is_current_after_another_mode)
     EXPECT_EQ(differing, 0L);
 }
 
+// The straight segments do not use the analog normalization, but
+// playing the same pitches through either interface must select the
+// same window for the next curved note. Include a stop, a held pitch,
+// a second window and a block split at each end of a moving piece.
+DSPARK_TEST(Oscillator_linear_pitch_blocks_keep_the_next_analog_anchor)
+{
+    const auto compare = []<typename T>() {
+        using O = Oscillator<T>;
+        using W = typename O::Waveform;
+        using S = typename O::TriangleShape;
+        using A = typename O::AntiAliasing;
+        constexpr double rate = 48000.0;
+        constexpr size_t lengths[] = { 2, 16, 63, 64, 65, 257, 513 };
+        std::array<T, 513> pitch{}, out{};
+        size_t differences = 0;
+        for (const A mode : { A::PolyBLEP, A::MinBLEP })
+            for (const double hz : { 220.0, 3000.0, 15000.0 })
+                for (const size_t n : lengths)
+                    for (int path = 0; path < 4; ++path)
+                    {
+                        O sample, block;
+                        for (O* p : { &sample, &block })
+                        {
+                            p->prepare(rate);
+                            p->setWaveform(W::Triangle);
+                            p->setAntiAliasing(mode);
+                            p->setFrequency(static_cast<T>(hz));
+                            p->setPhase(T(0.0625));
+                            p->setTriangleShape(S::Linear);
+                        }
+                        for (size_t i = 0; i < n; ++i)
+                        {
+                            const double shift = path == 2 && i >= n / 2 ? 0.975 : 1.01;
+                            const double offset = path == 3 ? 0.0 : 0.0004 * static_cast<double>(i) / static_cast<double>(n - 1);
+                            pitch[i] = static_cast<T>(hz * (shift + offset));
+                        }
+                        if (path == 1) pitch[n / 2] = T(0);
+                        block.processBlock(out.data(), n, pitch.data());
+                        for (size_t i = 0; i < n; ++i)
+                        {
+                            sample.setFrequency(pitch[i]);
+                            if (sampleBits(sample.getNextSample()) != sampleBits(out[i])) ++differences;
+                        }
+                        sample.setTriangleShape(S::Analog);
+                        block.setTriangleShape(S::Analog);
+                        for (int i = 0; i < 128; ++i)
+                            if (sampleBits(sample.getNextSample()) != sampleBits(block.getNextSample())) ++differences;
+                        if (sample.getPhase() != block.getPhase() || sample.getFrequency() != block.getFrequency())
+                            ++differences;
+                    }
+        return differences;
+    };
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    size_t errors = 0;
+    for (int set = 0; set <= static_cast<int>(dispatch); ++set)
+    {
+        simd::setRuntimeDispatch(set != 0);
+        errors += compare.template operator()<float>();
+        errors += compare.template operator()<double>();
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::printf("  linear pitch blocks, sample or state differences %zu\n", errors);
+    EXPECT_EQ(errors, size_t(0));
+}
+
 // getNextSample() takes the PolyBLEP triangle's kernel from the factors the
 // oscillator keeps of it since its increment, its decay or its blend last
 // changed, and so does a block at a held pitch in the builds whose blocks

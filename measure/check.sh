@@ -38,8 +38,13 @@ for variant in old . vcold vgate vwhole; do
         if grep -Eq '^LINE .*flagged [1-9]' log.txt; then status=1; fi
         if [[ "$TARGET" == clang-x64 || "$TARGET" == clang-v3 ]] && grep -Eq '^REVISIT .*flagged [1-9]' log.txt; then status=1; fi
       fi
-      sed -E 's/flagged [0-9]+/flagged X/g' log.txt > samples.txt
-      if [ "$variant" = old ]; then cp samples.txt original.txt; fi
+      sed -E '/^CURVE /d;s/flagged [0-9]+/flagged X/g' log.txt > samples.txt
+      if [ "$variant" = old ]; then
+        cp samples.txt original.txt
+        cp log.txt old_curves.txt
+      else
+        "$py" measure/returns.py old_curves.txt log.txt || status=1
+      fi
       diff -u original.txt samples.txt || status=1
     fi
   done
@@ -52,6 +57,10 @@ for variant in old . vcold vgate vwhole; do
   if [ "$variant" = old ]; then
     ./test.exe --prefix Oscillator_stopped_linear_triangle_avoids_division_by_zero || rc=$?
     if [ "$TARGET" = clang-x64 ] && [ "$rc" != 1 ]; then status=1; fi
+    echo "Old stop status $rc"
+    rc=0
+    ./test.exe --prefix Oscillator_linear_pitch_blocks_keep_the_next_analog_anchor || rc=$?
+    if [ "$rc" != 1 ]; then status=1; fi
   else
     ./test.exe || rc=$?
     if [ "$rc" != 0 ]; then status=1; fi

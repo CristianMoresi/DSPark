@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and vary the linear path and the choice of window."""
+"""Hold the public controls fixed and vary the tracking of pitch windows."""
 import json
 from pathlib import Path
 import shutil

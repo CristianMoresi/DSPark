@@ -3499,6 +3499,83 @@ DSPARK_TEST(Oscillator_moving_pitch_takes_the_edge_from_the_step_that_crossed_it
     EXPECT_LT(worst, 1e-12);
 }
 
+// Every step below lies on the phase grid. Cross the two half-cycle
+// boundaries in succession, stop on a boundary and leave it, and switch
+// callers while both the preceding and the following edge contribute.
+DSPARK_TEST(Oscillator_half_cycle_residuals_follow_both_steps_at_overlapping_edges)
+{
+    using O = Oscillator<double>;
+    using W = O::Waveform;
+    constexpr W waves[] = { W::Square, W::Triangle };
+    constexpr double rate = 65536.0;
+    constexpr double pitches[] = { 32768, 32767, 1, 0, 16384, 0, 32768, 30011, 29641, 23457, 259, 1047, 0 };
+    constexpr size_t chunks[] = { 1, 2, 15, 16, 17, 33, 64, 65, 127 };
+    const auto corner = [](double x, double future, double past) {
+        const double step = x < 0.5 ? past : future;
+        const double distance = std::min(x, 1.0 - x);
+        if (distance >= step) return 0.0;
+        const double t = 1.0 - distance / step;
+        return 0.5 * step * t * t * t * (4.0 - t);
+    };
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    double worst = 0.0;
+    long differences = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        for (const auto wave : waves)
+        {
+            O single, block;
+            O* const pair[] = { &single, &block };
+            for (auto* osc : pair)
+            {
+                osc->prepare(rate);
+                osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                osc->setWaveform(wave);
+                osc->setTriangleShape(O::TriangleShape::Linear);
+                osc->setFrequency(0.0);
+                osc->setPhase(0.0);
+            }
+            double phase = 0.0, past = 0.0;
+            size_t k = 0;
+            std::array<double, 127> hz{}, out{};
+            for (int repeat = 0; repeat < 32; ++repeat)
+                for (const size_t n : chunks)
+                {
+                    for (size_t j = 0; j < n; ++j) hz[j] = pitches[(k + j) % std::size(pitches)];
+                    if (n == 1)
+                    {
+                        block.setFrequency(hz[0]);
+                        out[0] = block.getNextSample();
+                    }
+                    else block.processBlock(out.data(), n, hz.data());
+                    for (size_t j = 0; j < n; ++j, ++k)
+                    {
+                        const double future = hz[j] / rate;
+                        const double half = phase < 0.5 ? phase + 0.5 : phase - 0.5;
+                        const double want = wave == W::Square
+                            ? (phase < 0.5 ? 1.0 : -1.0) + edgeStepResidual(phase, future, past)
+                              - edgeStepResidual(half, future, past)
+                            : 1.0 - 4.0 * std::abs(phase - 0.5) + corner(phase, future, past)
+                              - corner(half, future, past);
+                        single.setFrequency(hz[j]);
+                        const double v = single.getNextSample();
+                        if (!std::isfinite(v) || sampleBits(v) != sampleBits(out[j])) ++differences;
+                        worst = std::max(worst, std::abs(v - want));
+                        phase += future;
+                        if (phase >= 1.0) phase -= 1.0;
+                        past = future;
+                    }
+                    if (single.getPhase() != phase || block.getPhase() != phase) ++differences;
+                }
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  half-cycle residuals, worst " << worst << ", block or state differences " << differences << "\n";
+    EXPECT_EQ(differences, 0L);
+    EXPECT_LT(worst, 1e-14);
+}
+
 // An empty callback between a pitch change and the next sample must
 // preserve the step that crossed the edge. The first nonempty callback
 // still needs the old step, even when it uses a different block path.

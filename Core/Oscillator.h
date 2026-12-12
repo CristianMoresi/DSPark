@@ -1123,6 +1123,14 @@ private:
     /// triangle (see polyStretches()).
     struct NoKernel {};
 
+    // With a changing step, defer the division until an outgoing
+    // corner needs it on the two-lane Apple kernels.
+#if defined(DSPARK_OSC_APPLE_KERNELS)
+    static constexpr bool kDeferCornerPeriod = true;
+#else
+    static constexpr bool kDeferCornerPeriod = false;
+#endif
+
     /** @brief The kernel of triangleCorners() at the increment @p inc, the
      *         decay @p ell and the weight @p blend of the triangular kernel.
      *
@@ -1156,11 +1164,14 @@ private:
         // A step into this sample can cross an edge just as the pitch
         // stops. Only a step out needs this reciprocal, and a stopped
         // phase cannot reach another edge.
-        Phase divisor = (MayStop && inc == 0.0) ? 1.0 : inc;
-        // Keep the select before the divide even if the caller uses
-        // the reciprocal only on the nonzero path.
-        if constexpr (MayStop) DSPARK_OSC_ROUNDED(divisor);
-        kn.per = 1.0 / divisor;
+        if constexpr (!MayStop || !kDeferCornerPeriod)
+        {
+            Phase divisor = (MayStop && inc == 0.0) ? 1.0 : inc;
+            // Keep the select before the divide even if the caller uses
+            // the reciprocal only on the nonzero path.
+            if constexpr (MayStop) DSPARK_OSC_ROUNDED(divisor);
+            kn.per = 1.0 / divisor;
+        }
         return kn;
     }
 
@@ -1370,7 +1381,8 @@ private:
         if ((r < in) | (r > 0.5 - inc)) [[unlikely]]
         {
             Phase carry = -1.0;
-            triangleCorners<false>(r, inc, in, triangleKernel<true>(inc, ell, blend), level, carry, raw, shape);
+            triangleCorners<false, kDeferCornerPeriod>(r, inc, in, triangleKernel<true>(inc, ell, blend),
+                                                       level, carry, raw, shape);
         }
         return triangleOutOf(raw, shape, inc, norm, tri);
     }
@@ -1459,9 +1471,10 @@ private:
      * r + inc - 0.5 here, exactly on the grid): a block hands the quotient
      * on in @p carry (negative for none), and leaves there this sample's d
      * when it lies before an edge, so that a block at a held pitch divides
-     * once.
+     * once. With DeferPeriod the caller leaves the outgoing reciprocal
+     * to this function. Only a strictly positive step can need it.
      */
-    template <bool Same>
+    template <bool Same, bool DeferPeriod = false>
     static DSPARK_OSC_INLINE void triangleCorners(Phase r, Phase inc, Phase in, const TriangleKernel& kn, Phase level,
                                                   Phase& carry, Phase& raw, Phase& shape) noexcept
     {
@@ -1496,7 +1509,15 @@ private:
         carry = -1.0;
         if (r > 0.5 - inc)
         {
-            Phase d = (r - (0.5 - inc)) * kn.per;
+            Phase perOut = kn.per;
+            if constexpr (DeferPeriod)
+            {
+                // A step can reach this corner only when it is positive.
+                Phase step = inc;
+                DSPARK_OSC_ROUNDED(step);
+                perOut = 1.0 / step;
+            }
+            Phase d = (r - (0.5 - inc)) * perOut;
             DSPARK_OSC_ROUNDED(d);
             carry = d;
             const Phase x = -(kn.lam * d);

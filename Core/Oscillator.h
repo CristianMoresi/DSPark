@@ -836,6 +836,7 @@ public:
         pulseWidth_ = w;
         pulseDc_ = T(2) * w - T(1);
         if (waveform_ != Waveform::Square) return;
+        if (antiAliasing_ == AntiAliasing::MinBLEP) steadyInc_ = -1.0;
         refreshEdgeUnits();
 
         // The falling edge moved across the current phase: the naive value
@@ -2537,6 +2538,7 @@ public:
         }
         if (path == kPathTable)
         {
+            if (numSamples != 0) observeTableStep();
             // A block more likely than not to hold no discontinuity tries
             // the short way; the others go straight to the general one.
             if (static_cast<std::uint64_t>(numSamples) * laneSteps_[1] < quietReach_) renderTableBlock(buffer, numSamples);
@@ -3031,6 +3033,7 @@ private:
         // Whether a sample here has queued corrections: what follows reads
         // the store in its own groups (see levelOverBlepStore()).
         bool written = false;
+        int begin = 0;
         int k = 0;
         while (k < count)
         {
@@ -3065,8 +3068,9 @@ private:
                 tri_.take(tri);
             }
             phase_ = phaseOf(u);
-            out[e] = movingTableEdge<W>(f[e], du[e]);
+            out[e] = movingTableEdge<W>(f[e], du + begin, static_cast<size_t>(e + 1 - begin));
             k = e + 1;
+            begin = k;
             if (special_) [[unlikely]] return k;
             written = true;
             u = unitsOf(phase_);
@@ -3079,6 +3083,7 @@ private:
         }
         phase_ = phaseOf(u);
         takeMovingLast(f[count - 1], du[count - 1]);
+        if (begin < count) observeTableSpan(du + begin, static_cast<size_t>(count - begin));
         if constexpr (W == Waveform::Triangle)
         {
             tri_.take(tri);
@@ -3088,13 +3093,14 @@ private:
     }
 
     /** @brief The sample of renderMovingTable() at the frequency @p freq (in
-     *         range, of @p units on the grid) whose interval holds a
+     *         range, the last of @p count grid steps at @p steps) whose interval holds a
      *         discontinuity: setFrequency()'s steps for it and tableSample(),
      *         out of line. */
     template <Waveform W>
-    DSPARK_NOINLINE T movingTableEdge(T freq, std::uint64_t units) noexcept
+    DSPARK_NOINLINE T movingTableEdge(T freq, const std::uint64_t* steps, size_t count) noexcept
     {
-        takeMovingLast(freq, units);
+        takeMovingLast(freq, steps[count - 1]);
+        observeTableSpan(steps, count);
         if constexpr (W == Waveform::Triangle) updateTriNormAt(phaseInc_, false);
         return tableSample<W>();
     }
@@ -4981,6 +4987,7 @@ private:
     template <Waveform W>
     [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept
     {
+        observeTableStep();
         // Each waveform is a straight run: this is the path of every sample.
         // The interval's discontinuities are handled out of line (an edge
         // comes once or twice a cycle; an increment of zero crosses nothing,
@@ -5279,6 +5286,34 @@ private:
         steadyNeed_ = steadyCount(true);
     }
 
+    /** @brief A pitch can leave and return to the same value between
+     *         discontinuities. A single rendered step at another pitch
+     *         ends the current run, even if the next edge is at the old one.
+     *         A negative key restarts the count at the next crossing. */
+    DSPARK_OSC_INLINE void observeTableStep() noexcept
+    {
+        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;
+    }
+
+    /** @brief Check all steps since the last crossing or piece boundary.
+     *         The last pitch is already in phaseInc_. Only a match there
+     *         can require checking any of the preceding steps. */
+    DSPARK_OSC_INLINE void observeTableSpan(const std::uint64_t* steps, size_t count) noexcept
+    {
+        if (phaseInc_ != steadyInc_)
+        {
+            steadyInc_ = -1.0;
+            return;
+        }
+        const std::uint64_t last = steps[count - 1];
+        for (size_t i = 0; i + 1 < count; ++i)
+            if (steps[i] != last)
+            {
+                steadyInc_ = -1.0;
+                break;
+            }
+    }
+
     /**
      * @brief Counts a sample whose interval held a discontinuity; true when
      *        the waveform goes on as a sum of harmonics from the next one.
@@ -5293,9 +5328,13 @@ private:
         {
             steadyInc_ = phaseInc_;
             steadyWidth_ = pulseWidth_;
-            steadyCrossings_ = 0;
-            steadyNeed_ = steadyCount(false);
+            // The first crossing after a change cannot finish the run.
+            // Work out its length only if a second one agrees.
+            steadyCrossings_ = 1;
+            steadyNeed_ = 0;
+            return false;
         }
+        if (steadyNeed_ == 0) steadyNeed_ = steadyCount(false);
         if (steadyNeed_ == kNeverSteady) return false;
         return ++steadyCrossings_ >= steadyNeed_;
     }
@@ -6056,6 +6095,7 @@ private:
      */
     [[nodiscard]] DSPARK_OSC_INLINE T lineTableSample() noexcept
     {
+        observeTableStep();
         const T pending = takeCorrection();
         const Phase old = phase_;
         const Phase inc = phaseInc_;
@@ -6100,6 +6140,7 @@ private:
             renderLinePoly(out, n);
             return;
         }
+        if (n != 0) observeTableStep();
         size_t i = 0;
         while (i < n)
         {
@@ -6163,7 +6204,11 @@ private:
             {
                 past_ = { p0, p1, p2, p3 };
                 phase_ = next;
-                if constexpr (Moving) takeFrequency<Waveform::Square>(f[k]);
+                if constexpr (Moving)
+                {
+                    takeFrequency<Waveform::Square>(f[k]);
+                    observeTableSpan(du, k + 1);
+                }
                 if (pending) advanceCorrections(static_cast<int>(k + 1));
                 lineCrossCorner(old);
                 return k + 1;
@@ -6173,7 +6218,11 @@ private:
         phase_ = ph;
         if constexpr (Moving)
         {
-            if (m != 0) takeMovingLast(f[m - 1], du[m - 1]);
+            if (m != 0)
+            {
+                takeMovingLast(f[m - 1], du[m - 1]);
+                observeTableSpan(du, m);
+            }
         }
         if (pending) advanceCorrections(static_cast<int>(m));
         return m;

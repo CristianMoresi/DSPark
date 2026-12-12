@@ -6,46 +6,377 @@ on:
         type: choice
         required: true
         default: trial
-        options: [trial]
+        options: [trial, baseline, portable, mac]
 permissions:
   contents: read
 
-# Isolate the switch from the table to a steady note on a changing signal.
+# A pitch or duty excursion can disappear before an edge is reached.
 jobs:
-  watch:
+  trial:
     if: inputs.part == 'trial'
-    runs-on: ubuntu-latest
+    name: Continuity between crossings (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
     continue-on-error: true
-    timeout-minutes: 35
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: gcc-v3, os: ubuntu-latest, cxx: g++, options: -march=x86-64-v3 }
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - name: Prepare the probe and two controls
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          path: old
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: matrix.cxx == 'cl'
         timeout-minutes: 4
+        with:
+          arch: x64
+      - name: Prepare the probe and two controls
+        timeout-minutes: 5
         shell: bash
         run: |
           set -eu
           git rev-parse HEAD
           python3 measure/setup.py
       - name: Compare samples and the exact switching instants
-        timeout-minutes: 21
         shell: bash
+        timeout-minutes: 25
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
         run: |
           set -eu
           status=0
-          for variant in old trace table; do
+          for variant in old trace table target fixed; do
             echo "Form $variant"
             inc=$variant
             argument=-DTRACE
-            if [ "$variant" = old ]; then inc=.; argument=""; fi
-            g++ -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror -march=x86-64-v3 $argument -I "$inc" measure/watch.cpp -o check
+            if [ "$variant" = old ]; then argument=""; fi
+            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
+            fi
             rc=0
-            ./check > "$variant.txt" || rc=$?
+            ./check.exe > "$variant.txt" || rc=$?
             cat "$variant.txt"
             echo "Test status $rc"
             if [ "$rc" != 0 ]; then status=1; fi
           done
           python3 measure/results.py
+          exit "$status"
+      - name: Reproduce the transient and check the whole generator unit
+        timeout-minutes: 35
+        if: always()
+        shell: bash
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
+        run: |
+          set -eu
+          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
+          status=0
+          for inc in old .; do
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
+            fi
+            rc=0
+            if [ "$inc" = old ]; then
+              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
+              echo "Old status $rc"
+              if [ "$rc" != 1 ]; then status=1; fi
+            else
+              ./test.exe || rc=$?
+              echo "Fixed status $rc"
+              if [ "$rc" != 0 ]; then status=1; fi
+            fi
+          done
+          exit "$status"
+  baseline:
+    if: inputs.part == 'baseline'
+    name: Continuity between crossings (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: gcc-arm64, os: ubuntu-24.04-arm, cxx: g++, options: "" }
+          - { target: gcc-x64, os: ubuntu-latest, cxx: g++, options: -march=x86-64 }
+          - { target: msvc, os: windows-latest, cxx: cl, options: "" }
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          path: old
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: matrix.cxx == 'cl'
+        timeout-minutes: 4
+        with:
+          arch: x64
+      - name: Prepare the probe and two controls
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -eu
+          git rev-parse HEAD
+          python3 measure/setup.py
+      - name: Compare samples and the exact switching instants
+        shell: bash
+        timeout-minutes: 25
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
+        run: |
+          set -eu
+          status=0
+          for variant in old trace table target fixed; do
+            echo "Form $variant"
+            inc=$variant
+            argument=-DTRACE
+            if [ "$variant" = old ]; then argument=""; fi
+            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
+            fi
+            rc=0
+            ./check.exe > "$variant.txt" || rc=$?
+            cat "$variant.txt"
+            echo "Test status $rc"
+            if [ "$rc" != 0 ]; then status=1; fi
+          done
+          python3 measure/results.py
+          exit "$status"
+      - name: Reproduce the transient and check the whole generator unit
+        timeout-minutes: 35
+        if: always()
+        shell: bash
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
+        run: |
+          set -eu
+          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
+          status=0
+          for inc in old .; do
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
+            fi
+            rc=0
+            if [ "$inc" = old ]; then
+              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
+              echo "Old status $rc"
+              if [ "$rc" != 1 ]; then status=1; fi
+            else
+              ./test.exe || rc=$?
+              echo "Fixed status $rc"
+              if [ "$rc" != 0 ]; then status=1; fi
+            fi
+          done
+          exit "$status"
+  portable:
+    if: inputs.part == 'portable'
+    name: Continuity between crossings (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: clang-x64, os: ubuntu-latest, cxx: clang++, options: -march=x86-64 }
+          - { target: clang-arm64, os: ubuntu-24.04-arm, cxx: clang++, options: "" }
+          - { target: two-lanes, os: ubuntu-24.04-arm, cxx: clang++, options: -DDSPARK_OSC_APPLE_KERNELS=1 }
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          path: old
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: matrix.cxx == 'cl'
+        timeout-minutes: 4
+        with:
+          arch: x64
+      - name: Prepare the probe and two controls
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -eu
+          git rev-parse HEAD
+          python3 measure/setup.py
+      - name: Compare samples and the exact switching instants
+        shell: bash
+        timeout-minutes: 25
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
+        run: |
+          set -eu
+          status=0
+          for variant in old trace table target fixed; do
+            echo "Form $variant"
+            inc=$variant
+            argument=-DTRACE
+            if [ "$variant" = old ]; then argument=""; fi
+            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
+            fi
+            rc=0
+            ./check.exe > "$variant.txt" || rc=$?
+            cat "$variant.txt"
+            echo "Test status $rc"
+            if [ "$rc" != 0 ]; then status=1; fi
+          done
+          python3 measure/results.py
+          exit "$status"
+      - name: Reproduce the transient and check the whole generator unit
+        timeout-minutes: 35
+        if: always()
+        shell: bash
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
+        run: |
+          set -eu
+          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
+          status=0
+          for inc in old .; do
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
+            fi
+            rc=0
+            if [ "$inc" = old ]; then
+              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
+              echo "Old status $rc"
+              if [ "$rc" != 1 ]; then status=1; fi
+            else
+              ./test.exe || rc=$?
+              echo "Fixed status $rc"
+              if [ "$rc" != 0 ]; then status=1; fi
+            fi
+          done
+          exit "$status"
+  mac:
+    if: inputs.part == 'mac'
+    name: Continuity between crossings (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: apple, os: macos-latest, cxx: clang++, options: "" }
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          path: old
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: matrix.cxx == 'cl'
+        timeout-minutes: 4
+        with:
+          arch: x64
+      - name: Prepare the probe and two controls
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -eu
+          git rev-parse HEAD
+          python3 measure/setup.py
+      - name: Compare samples and the exact switching instants
+        shell: bash
+        timeout-minutes: 25
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
+        run: |
+          set -eu
+          status=0
+          for variant in old trace table target fixed; do
+            echo "Form $variant"
+            inc=$variant
+            argument=-DTRACE
+            if [ "$variant" = old ]; then argument=""; fi
+            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
+            fi
+            rc=0
+            ./check.exe > "$variant.txt" || rc=$?
+            cat "$variant.txt"
+            echo "Test status $rc"
+            if [ "$rc" != 0 ]; then status=1; fi
+          done
+          python3 measure/results.py
+          exit "$status"
+      - name: Reproduce the transient and check the whole generator unit
+        timeout-minutes: 35
+        if: always()
+        shell: bash
+        env:
+          CXX: ${{ matrix.cxx }}
+          FLAGS: ${{ matrix.options }}
+        run: |
+          set -eu
+          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
+          status=0
+          for inc in old .; do
+            if [ "$CXX" = cl ]; then
+              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
+            else
+              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
+            fi
+            rc=0
+            if [ "$inc" = old ]; then
+              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
+              echo "Old status $rc"
+              if [ "$rc" != 1 ]; then status=1; fi
+            else
+              ./test.exe || rc=$?
+              echo "Fixed status $rc"
+              if [ "$rc" != 0 ]; then status=1; fi
+            fi
+          done
           exit "$status"

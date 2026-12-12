@@ -123,6 +123,7 @@ bool check(int wide)
         const auto changing = render<T>(wave, pattern, false, 1);
         const auto fixed = render<T>(wave, pattern, false, 2);
         unsigned long long hash = 1469598103934665603ull, neighbor = hash;
+        unsigned long long prefix = 0;
         int bad = 0, split = 0, other = 0, at = -1;
         double early = 0, late = 0, sum = 0;
         for (std::size_t j = 0; j < length; ++j)
@@ -130,6 +131,7 @@ bool check(int wide)
             const T value = actual.out[j];
             const auto v = std::bit_cast<Word<T>>(value);
             hash = (hash ^ v) * 1099511628211ull;
+            if (j == 4095) prefix = hash;
             neighbor = (neighbor ^ std::bit_cast<Word<T>>(moved.out[j])) * 1099511628211ull;
             if (v != std::bit_cast<Word<T>>(changing.out[j])) ++split;
             if (v != std::bit_cast<Word<T>>(fixed.out[j])) ++other;
@@ -142,9 +144,9 @@ bool check(int wide)
         }
         if (actual.phase != fixed.phase || actual.phase != changing.phase || actual.phase != moved.phase) ++bad;
         const int flags = actual.errors | changing.errors | fixed.errors | moved.errors;
-        std::printf("WATCH %zu %d %d %d %d %d %d %d %.12g %.12g %.12g %d %d %d %d %016llx %016llx\n",
+        std::printf("WATCH %zu %d %d %d %d %d %d %d %.12g %.12g %.12g %d %d %d %d %016llx %016llx %016llx\n",
                     sizeof(T), wide, wave, pattern, actual.entered, actual.first, moved.entered, at, early, late,
-                    std::sqrt(sum / static_cast<double>(length)), split, other, bad, flags, hash, neighbor);
+                    std::sqrt(sum / static_cast<double>(length)), split, other, bad, flags, hash, neighbor, prefix);
         if (bad || flags || split || other) ok = false;
     }
     return ok;

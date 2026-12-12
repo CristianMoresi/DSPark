@@ -3669,6 +3669,94 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
     EXPECT_EQ(bad, 0L);
 }
 
+// Equal increments at two edges need not mean a steady note. Move the
+// pitch or width strictly between edges and return to it for each crossing.
+// A second oscillator adds one grid unit on two crossing steps and takes
+// it back on the next two. Its pitch at the edges cannot stay constant,
+// and the perturbation must not change the sound by more than roundoff.
+DSPARK_TEST(Oscillator_table_keeps_transients_between_equal_crossing_steps)
+{
+    using O = Oscillator<double>;
+    using W = O::Waveform;
+    constexpr double rate = 65536.0;
+    constexpr double hz = rate * 0.125;
+    static constexpr W forms[] = { W::Saw, W::Square, W::Triangle, W::Triangle };
+    static constexpr size_t lengths[] = { 16, 1, 33, 3, 64, 5, 2, 31 };
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    double worst = 0.0;
+    size_t differences = 0;
+    for (int set = 0; set <= static_cast<int>(dispatch); ++set)
+    {
+        simd::setRuntimeDispatch(set != 0);
+        for (size_t form = 0; form < 4; ++form)
+            for (int change = 0; change < 4; ++change)
+            {
+                const bool width = change >= 2;
+                if (width && forms[form] != W::Square) continue;
+                O sample, block, closePitch;
+                O* const all[] = { &sample, &block, &closePitch };
+                for (auto* osc : all)
+                {
+                    osc->prepare(rate);
+                    osc->setAntiAliasing(O::AntiAliasing::MinBLEP);
+                    osc->setWaveform(forms[form]);
+                    if (form == 3) osc->setTriangleShape(O::TriangleShape::Linear);
+                    osc->setFrequency(hz);
+                    osc->reset();
+                    osc->setPhase(0.03125);
+                }
+                // A single excursion checks the first crossing after reset.
+                // Repeated excursions also cover the full settling interval.
+                const bool repeat = change % 2 != 0;
+                const size_t total = repeat ? 8192u : 256u;
+                std::array<double, 64> pitch{}, y{};
+                size_t part = 0;
+                for (size_t i = 0; i < total;)
+                {
+                    const auto duty = [repeat](size_t k) { return (repeat ? k % 8 : k) == 1 ? 0.0625 : 0.5; };
+                    size_t n = std::min(total - i, lengths[part++ % std::size(lengths)]);
+                    if (width)
+                    {
+                        for (auto* osc : all) osc->setPulseWidth(duty(i));
+                        for (size_t j = 1; j < n; ++j)
+                            if (duty(i + j) != duty(i))
+                            {
+                                n = j;
+                                break;
+                            }
+                    }
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        const size_t k = repeat ? (i + j) % 8 : i + j;
+                        pitch[j] = hz;
+                        if (!width && k == 0) pitch[j] += rate * 0.0625;
+                        if (!width && repeat && k == 4) pitch[j] -= rate * 0.0625;
+                    }
+                    block.processBlock(y.data(), n, pitch.data());
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        const size_t k = i + j;
+                        const double delta = k % 4 == 3 ? (k % 16 < 8 ? 0x1p-52 : -0x1p-52) : 0.0;
+                        sample.setFrequency(pitch[j]);
+                        closePitch.setFrequency(pitch[j] + rate * delta);
+                        const double x = sample.getNextSample();
+                        const double z = closePitch.getNextSample();
+                        if (!std::isfinite(x) || !std::isfinite(z) ||
+                            std::bit_cast<std::uint64_t>(x) != std::bit_cast<std::uint64_t>(y[j]))
+                            ++differences;
+                        worst = std::max(worst, std::abs(x - z));
+                    }
+                    i += n;
+                }
+                if (sample.getPhase() != block.getPhase() || sample.getPhase() != closePitch.getPhase()) ++differences;
+            }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::printf("  table between crossings, peak difference %.12g, block or phase differences %zu\n", worst, differences);
+    EXPECT_EQ(differences, size_t(0));
+    EXPECT_LT(worst, 1.e-10);
+}
+
 // A waveform that has held its pitch is written as the sum of its harmonics
 // (Oscillator::enterHarmonic()), each the ideal waveform's times the
 // correction kernel's response: the same samples as the correction table

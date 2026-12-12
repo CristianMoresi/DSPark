@@ -28,7 +28,7 @@ permissions:
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Pitch history across an empty store (${{ matrix.target }})
+    name: Pitch requests across calls without audio (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -59,7 +59,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Pitch history across an empty store (${{ matrix.target }})
+    name: Pitch requests across calls without audio (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -90,7 +90,7 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Pitch history across an empty store (${{ matrix.target }})
+    name: Pitch requests across calls without audio (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -236,7 +236,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: idle-census-gcc-x64-${{ matrix.march }}
+          name: stamp-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -360,7 +360,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: idle-census-msvc-x64
+          name: stamp-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -480,7 +480,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: idle-census-gcc-arm64
+          name: stamp-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -600,7 +600,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: idle-census-clang-macos
+          name: stamp-census-clang-macos
           retention-days: 7
           path: |
             rows.txt

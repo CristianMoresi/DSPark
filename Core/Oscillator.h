@@ -927,9 +927,9 @@ public:
         // the correction as set, not a test of each setting every sample.
         switch (samplePath_)
         {
-            case kSampleTable + 1: return tableSample<Waveform::Saw>();
-            case kSampleTable + 2: return tableSample<Waveform::Square>();
-            case kSampleTable + 3: return tableSample<Waveform::Triangle>();
+            case kSampleTable + 1: return tableSample<Waveform::Saw, true>();
+            case kSampleTable + 2: return tableSample<Waveform::Square, true>();
+            case kSampleTable + 3: return tableSample<Waveform::Triangle, true>();
             case kSamplePlain + 0: return plainSample<Waveform::Sine>();
             case kSamplePlain + 1: return plainSample<Waveform::Saw>();
             case kSamplePlain + 2: return plainSample<Waveform::Square>();
@@ -2545,7 +2545,7 @@ public:
             return;
         }
         if (harmonic_) renderHarmonic(buffer, numSamples);
-        else if (!special_) renderSine(buffer, numSamples);
+        else if (samplePath_ != kSampleSpecial) renderSine(buffer, numSamples);
         else renderSamples(buffer, numSamples);
     }
 
@@ -2589,7 +2589,7 @@ public:
             renderMovingSamples(buffer, numSamples, frequencies);
             return;
         }
-        // samplePath_ is the special path's while special_ holds.
+        // The special path also covers the line and a held step.
         switch (samplePath_)
         {
             case kSampleTable + 1: renderMovingTable<Waveform::Saw>(buffer, numSamples, frequencies); return;
@@ -2667,6 +2667,7 @@ private:
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingTable(T* out, size_t n, const T* frequencies) noexcept
     {
+        if (n != 0) beginTablePitches();
         const double scale = invSampleRate_ * kGridUnits;
         alignas(32) std::uint64_t du[kMovingPiece];
         for (size_t i = 0; i < n; i += kMovingPiece)
@@ -2682,7 +2683,7 @@ private:
             const int done = (anchored && movingPiece(f, count, scale, range, du) && range.low != 0)
                                  ? movingTablePiece<W>(out + i, count, f, du)
                                  : movingTableSamples<W>(out + i, count, f);
-            if (special_) [[unlikely]]
+            if (harmonic_) [[unlikely]]
             {
                 const auto taken = static_cast<size_t>(done);
                 renderMovingSamples(out + i + taken, n - i - taken, f + taken);
@@ -2701,7 +2702,7 @@ private:
         {
             takeFrequency<W>(f[k]);
             out[k] = tableSample<W>();
-            if (special_) [[unlikely]] return k + 1;
+            if (harmonic_) [[unlikely]] return k + 1;
         }
         return count;
     }
@@ -3070,7 +3071,7 @@ private:
             out[e] = movingTableEdge<W>(f[e], du + begin, static_cast<size_t>(e + 1 - begin));
             k = e + 1;
             begin = k;
-            if (special_) [[unlikely]] return k;
+            if (harmonic_) [[unlikely]] return k;
             written = true;
             u = unitsOf(phase_);
             if constexpr (W == Waveform::Triangle)
@@ -4237,7 +4238,7 @@ private:
 
     /** @brief blockPath_, samplePath_, polyLimit_ and polySpan_ for the
      *         settings as they are (and the kernel set in use): after every
-     *         change of the waveform, the correction or special_. */
+     *         change of the waveform, the correction or the playing mode. */
     void refreshBlockPath() noexcept
     {
         // A step held for the next sample (see holdStep()) only stands for a
@@ -4249,8 +4250,8 @@ private:
         stepWatch_ = poly && plain;
         // The linear triangle's samples and blocks have paths of their own,
         // which the special way reaches (see nextSpecialSample()).
-        special_ = !plain || lineOn();
-        if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
+        const bool extra = !plain || lineOn();
+        if (extra || waveform_ == Waveform::Sine) blockPath_ = kPathOther;
         else blockPath_ = (antiAliasing_ == AntiAliasing::MinBLEP) ? kPathTable : kPathPoly;
         // polyLimit_ and polySpan_: below them processBlock() writes a
         // PolyBLEP block itself (see kPolyBounds).
@@ -4261,7 +4262,7 @@ private:
         static_assert(static_cast<int>(Waveform::Sine) == 0 && static_cast<int>(Waveform::Triangle) == 3,
                       "samplePath_ counts on the order of the waveforms");
         const auto w = static_cast<std::uint8_t>(waveform_);
-        if (special_) samplePath_ = kSampleSpecial;
+        if (extra) samplePath_ = kSampleSpecial;
         else if (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine)
             samplePath_ = static_cast<std::uint8_t>(kSampleTable + w);
         else samplePath_ = static_cast<std::uint8_t>(kSamplePlain + w);
@@ -4539,7 +4540,7 @@ private:
         const bool exact = waveform_ == Waveform::Triangle;
         // Nothing to count towards a steady waveform while this pitch and
         // width cannot be one (see steadyAfterCrossing()).
-        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);
+        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady);
         // The phase a discontinuity is next met at: the wrap for the saw,
         // the falling edge and then the wrap for the pulse and the triangle.
         const auto limitFrom = [edgeUnits](std::uint64_t at) noexcept {
@@ -4988,6 +4989,7 @@ private:
     template <Waveform W, bool Observed = false>
     [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept
     {
+        if constexpr (!Observed) observeTableStep();
         // Each waveform is a straight run: this is the path of every sample.
         // The interval's discontinuities are handled out of line (an edge
         // comes once or twice a cycle; an increment of zero crosses nothing,
@@ -4995,7 +4997,7 @@ private:
         // with a single comparison: against their falling edge while the
         // phase is below it (which takes in the wrap too), against the wrap
         // after it.
-        const T pending = takeCorrection<Observed>();
+        const T pending = takeCorrection();
         const Phase old = phase_;
         const Phase next = old + phaseInc_;
         phase_ = next;
@@ -5283,17 +5285,56 @@ private:
         steadyInc_ = phaseInc_;
         steadyCrossings_ = 0;
         steadyNeed_ = steadyCount(true);
+        tableLeft_ = 0;
+        pitchSpecial_ = syncOn_ || harmonic_ ||
+            (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine && watchTablePitch());
+    }
+
+    // A pitch eligible for the harmonic sum must wrap in fewer than
+    // 80 samples. Its first different step always starts within a
+    // correction left by priming or the preceding crossing.
+    [[nodiscard]] bool watchTablePitch() const noexcept
+    {
+        static_assert(80 * kHarmonicEnd > 2 * kMaxHarmonics + 1);
+        static_assert(kCorrLen >= 80 && kCorrLen < 256);
+        return !lineOn() && phaseInc_ > 1.0 / 80.0;
+    }
+
+    // Only the number left matters. Sliding the store preserves it.
+    // The next crossing sets a new key even if an entire turn was made.
+    void requestTablePitch() noexcept
+    {
+        const int remaining = corrEnd_ - corrHead_;
+        if (tableLeft_ != 0 && tableLeft_ != remaining)
+        {
+            steadyInc_ = -1.0;
+            pitchSpecial_ = false;
+            tableLeft_ = 0;
+        }
+        else
+        {
+            tableLeft_ = static_cast<std::uint8_t>(phaseInc_ == steadyInc_ ? 0 : remaining);
+        }
+    }
+
+    // Moving blocks can replace the pitch without a setter. Account
+    // for the preceding samples before inspecting the block's steps.
+    void beginTablePitches() noexcept
+    {
+        if (tableLeft_ != 0)
+        {
+            if (tableLeft_ != corrEnd_ - corrHead_) steadyInc_ = -1.0;
+            tableLeft_ = 0;
+        }
     }
 
     /** @brief A pitch can leave and return to the same value between
      *         discontinuities. A single rendered step at another pitch
      *         ends the current run, even if the next edge is at the old one.
-     *         A negative count restarts it at the next crossing. */
+     *         A negative key restarts the count at the next crossing. */
     DSPARK_OSC_INLINE void observeTableStep() noexcept
     {
-        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);
-        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);
-        steadyCrossings_ |= -static_cast<int>(key != step);
+        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;
     }
 
     /** @brief Check all steps since the last crossing or piece boundary.
@@ -5333,13 +5374,15 @@ private:
     [[nodiscard]] bool steadyAfterCrossing() noexcept
     {
         // A width change has already invalidated the pitch in setPulseWidth().
-        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]
+        if (phaseInc_ != steadyInc_) [[unlikely]]
         {
             steadyInc_ = phaseInc_;
             // The first crossing after a change cannot finish the run.
             // Work out its length only if a second one agrees.
             steadyCrossings_ = 1;
             steadyNeed_ = 0;
+            tableLeft_ = 0;
+            pitchSpecial_ = watchTablePitch();
             return false;
         }
         if (steadyNeed_ == 0) steadyNeed_ = steadyCount(false);
@@ -5505,7 +5548,7 @@ private:
         harm_->buf[static_cast<size_t>(kHarmonicGroup - 1)] = static_cast<T>(tri_.last) * triNorm_;
         clearCorrections();
         harmonic_ = true;
-        special_ = true;
+        pitchSpecial_ = true;
         refreshBlockPath();
     }
 
@@ -5606,7 +5649,7 @@ private:
     DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept
     {
         harmonic_ = false;
-        special_ = syncOn_;
+        pitchSpecial_ = syncOn_;
         refreshBlockPath();
         if (waveform_ == Waveform::Triangle && !lineShape_ && harm_)
         {
@@ -5776,7 +5819,6 @@ private:
         stepInc_ = held;
         stepPending_ = true;
         stepWatch_ = false;
-        special_ = true;
         blockPath_ = kPathOther;
         samplePath_ = kSampleSpecial;
     }
@@ -6103,7 +6145,8 @@ private:
      */
     [[nodiscard]] DSPARK_OSC_INLINE T lineTableSample() noexcept
     {
-        const T pending = takeCorrection<false>();
+        observeTableStep();
+        const T pending = takeCorrection();
         const Phase old = phase_;
         const Phase inc = phaseInc_;
         const Phase next = old + inc;
@@ -6383,7 +6426,7 @@ private:
     DSPARK_NOINLINE void dropHarmonic() noexcept
     {
         harmonic_ = false;
-        special_ = syncOn_;
+        pitchSpecial_ = syncOn_;
         refreshBlockPath();
         if (!syncOn_) primeMinBlep();
         markPrimed();
@@ -7268,16 +7311,9 @@ private:
 
     /** @brief The correction pending for the sample being emitted (0 when
      *         none is), moving on to the next sample's. */
-    template <bool Observed>
     [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept
     {
         if (corrEnd_ == 0) return T(0);
-        // Each pitch that can enter the sum of harmonics wraps within
-        // one correction. Priming and every crossing leave a full tail.
-        // If such a pitch changed, the first different step therefore
-        // still read the store. A later empty read has nothing to mark.
-        static_assert(kCorrLen * kHarmonicEnd > 2 * kMaxHarmonics + 1);
-        if constexpr (!Observed) observeTableStep();
         // Each read advances without writing. Clear or slide once the
         // last slot or the end of the first half has been reached.
         const auto slot = static_cast<size_t>(corrHead_);
@@ -7520,7 +7556,7 @@ private:
         // what ends with the pitch (sync that is no longer asked for, the
         // sum of harmonics of the pitch held so far).
         if (syncRatio_ > T(1.001)) updateSync();
-        else if (special_) [[unlikely]] endSpecial(held);
+        else if (pitchSpecial_) [[unlikely]] endSpecial(held);
         // The next sample may lie past an edge the last step crossed: its
         // residual then takes that step's increment (see holdStep()).
         if (stepWatch_ && phaseInc_ != held) watchStep(held);
@@ -7555,10 +7591,8 @@ private:
         crossTriangleSingle(held, antiAliasing_);
     }
 
-    /** @brief updatePhaseInc() without sync asked for, while the samples
-     *         come from nextSpecialSample(): sync ends, and so does the sum
-     *         of harmonics when the increment is no longer the one it held
-     *         (@p held). */
+    /** @brief At a pitch change outside sync, leave the old voice or
+     *         remember where the first different table step would fall. */
     DSPARK_NOINLINE void endSpecial(Phase held) noexcept
     {
         if (syncOn_)
@@ -7566,7 +7600,7 @@ private:
             syncOn_ = false;
             // The slave left its own corrections in the store.
             steadyInc_ = -1.0;
-            special_ = false;
+            pitchSpecial_ = false;
             refreshBlockPath();
             refreshSyncPath();
             // The synced triangle steps its integrator one sample at a time.
@@ -7574,10 +7608,11 @@ private:
             // The history the linear triangle reads late held the slave's.
             if (lineOn()) seedLinePast(phaseInc_);
         }
-        else if (harmonic_ && phaseInc_ != held)
+        else if (harmonic_)
         {
-            leaveHarmonic(held);
+            if (phaseInc_ != held) leaveHarmonic(held);
         }
+        else requestTablePitch();
     }
 
     /**
@@ -7615,7 +7650,7 @@ private:
         const bool wasOn = syncOn_;
         syncOn_ = phaseInc_ > 0.0;
         if (wasOn && !syncOn_) steadyInc_ = -1.0;
-        special_ = syncOn_;
+        pitchSpecial_ = syncOn_ || (!wasOn && pitchSpecial_);
         refreshBlockPath();
         refreshSyncPath();
         // Clamp the slave below Nyquist like any oscillator frequency.
@@ -7881,7 +7916,7 @@ private:
     std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit), in the last byte of that padding.
     Waveform waveform_   = Waveform::Sine;
     AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;
-    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().
+    bool     pitchSpecial_ = false;    ///< Watch a table pitch, hard sync or a sum of harmonics.
     std::uint8_t blockPath_ = kPathOther;   ///< Which way processBlock() goes (see refreshBlockPath()).
     std::uint8_t samplePath_ = kSamplePlain;   ///< Which way getNextSample() goes (see refreshBlockPath()).
     bool     syncOn_     = false;
@@ -7943,7 +7978,8 @@ private:
     int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
     int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
     Phase    steadyInc_  = -1.0;     ///< The increment the crossings were counted for.
-    [[maybe_unused]] T steadyPad_ = T(-1);
+    std::uint8_t tableLeft_ = 0; ///< Correction samples left when a different pitch was requested.
+    [[maybe_unused]] std::array<std::uint8_t, sizeof(T) - 1> tablePad_{};
     T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.
     detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.
 

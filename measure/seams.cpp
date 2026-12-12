@@ -168,6 +168,97 @@ bool drains(std::FILE* file)
     return wrong == 0;
 }
 
+// A control can leave and return before the next audio call. A stopped
+// pitch can consume many samples without moving the phase. Exercise
+// both cases before returning via each of the three public interfaces.
+template <typename T>
+bool requests(std::FILE* file)
+{
+    using O = dspark::Oscillator<T>;
+    using W = typename O::Waveform;
+    constexpr W waves[] = { W::Saw, W::Square, W::Square, W::Triangle, W::Triangle };
+    constexpr double anchors[] = { 512.0, 819.19, 819.21, 1536.0, 3000.0, 8192.0, 16384.0, 32768.0 };
+    constexpr size_t waits[] = { 0, 1, 2, 17, 79, 80, 127, 128, 129, 255 };
+    constexpr size_t returns[] = { 1, 17, 64, 128, 512 };
+    const bool dispatch = dspark::simd::isRuntimeDispatchActive();
+    std::array<T, 512> y{}, hz{};
+    size_t read = 0, wrong = 0;
+    for (int set = 0; set <= static_cast<int>(dispatch); ++set)
+    {
+        dspark::simd::setRuntimeDispatch(set != 0);
+        for (size_t w = 0; w < 5; ++w)
+            for (double anchor : anchors)
+                for (size_t wait : waits)
+                    for (int way = 0; way < 3; ++way)
+                    {
+                        O direct, mixed;
+                        O* const all[] = { &direct, &mixed };
+                        const T f = static_cast<T>(anchor);
+                        const T away = (wait & 1) ? T(0) : T(768);
+                        for (auto* osc : all)
+                        {
+                            osc->prepare(65536.0);
+                            osc->setAntiAliasing(O::AntiAliasing::MinBLEP);
+                            osc->setWaveform(waves[w]);
+                            if (w == 2) osc->setPulseWidth(T(0.0625));
+                            if (w == 4) osc->setTriangleShape(O::TriangleShape::Linear);
+                            osc->setFrequency(f);
+                            osc->setPhase(T(0.03125));
+                            osc->setFrequency(T(32));
+                            osc->setFrequency(T(4096));
+                            osc->setFrequency(f);
+                            osc->setFrequency(away);
+                        }
+                        T dummy = T(7);
+                        mixed.processBlock(&dummy, 0, hz.data());
+                        mixed.processBlock(&dummy, 0);
+                        if (dummy != T(7)) ++wrong;
+                        const auto compare = [&](size_t n, T step, int path)
+                        {
+                            direct.setFrequency(step);
+                            if (path == 2)
+                            {
+                                hz.fill(step);
+                                mixed.processBlock(y.data(), n, hz.data());
+                            }
+                            else
+                            {
+                                mixed.setFrequency(step);
+                                if (path == 0)
+                                    for (size_t j = 0; j < n; ++j) y[j] = mixed.getNextSample();
+                                else
+                                    mixed.processBlock(y.data(), n);
+                            }
+                            for (size_t j = 0; j < n; ++j)
+                            {
+                                const T v = direct.getNextSample();
+                                if (!std::isfinite(v) || std::memcmp(&v, &y[j], sizeof(T)) != 0)
+                                {
+                                    if (wrong < 3)
+                                        std::printf("REQUEST %zu %zu %.8g %zu %d %d %zu %.16g %.16g\n", sizeof(T),
+                                                    w, anchor, wait, way, path, j, double(v), double(y[j]));
+                                    ++wrong;
+                                }
+                            }
+                            if (std::fwrite(y.data(), sizeof(T), n, file) != n ||
+                                direct.getPhase() != mixed.getPhase() || direct.getFrequency() != mixed.getFrequency())
+                                ++wrong;
+                            read += n;
+                        };
+                        if (away == T(0) && way == 0)
+                            for (auto* osc : all) osc->setSyncRatio(T(2.375));
+                        compare(wait, away, 0);
+                        if (away == T(0) && way == 0)
+                            for (auto* osc : all) osc->setSyncRatio(T(0));
+                        for (size_t n : returns) compare(n, f, way);
+                        for (int i = 0; i < 8; ++i) compare(512, f, (way + i) % 3);
+                    }
+    }
+    dspark::simd::setRuntimeDispatch(dispatch);
+    std::printf("REQUESTS %zu %zu %zu\n", sizeof(T), read, wrong);
+    return wrong == 0;
+}
+
 } // namespace seams
 
 int main()
@@ -178,5 +269,7 @@ int main()
     const bool dual = seams::check<double>(f);
     const bool shortPitch = seams::drains<float>(f);
     const bool longPitch = seams::drains<double>(f);
-    return std::fclose(f) == 0 && single && dual && shortPitch && longPitch ? 0 : 1;
+    const bool narrow = seams::requests<float>(f);
+    const bool precise = seams::requests<double>(f);
+    return std::fclose(f) == 0 && single && dual && shortPitch && longPitch && narrow && precise ? 0 : 1;
 }

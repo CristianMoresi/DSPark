@@ -1,6 +1,24 @@
 {
   "cold": [
     [
+      "        return !lineOn() && phaseInc_ > 1.0 / 80.0;",
+      "        return phaseInc_ > 1.0 / 80.0;"
+    ],
+    [
+      "    {\n        observeTableStep();",
+      "    {"
+    ],
+    [
+      "    DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept\n    {",
+      "    DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept\n    {\n        if (n != 0) beginTablePitches();"
+    ],
+    [
+      "                else\n                {\n                    takeFrequency<Waveform::Square>(f[k]);",
+      "                else\n                {\n                    takeFrequency<Waveform::Square>(f[k]);\n                    observeTableStep();"
+    ]
+  ],
+  "gate": [
+    [
       "                const int stop = std::min(count, k + (std::min(corrEnd_, kCorrHeadEnd) - head));",
       "                const int stop = std::min(count, k + (static_cast<int>(corrStop_) - head));"
     ],
@@ -45,12 +63,8 @@
       "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
     ],
     [
-      "        if (corrEnd_ == 0) return T(0);",
-      "        if (corrStop_ == 0) return T(0);"
-    ],
-    [
-      "        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
-      "        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+      "        if (corrEnd_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        if (corrStop_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
     ],
     [
       "        corrHead_ += count;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
@@ -71,28 +85,6 @@
     [
       "    static constexpr int kCorrHeadEnd = kCorrLen;",
       "    static constexpr int kCorrHeadEnd = kCorrLen;\n    static_assert(kCorrHeadEnd <= 255);"
-    ]
-  ],
-  "gate": [
-    [
-      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);",
-      "        const bool counted = !(sameTablePitch() && steadyNeed_ == kNeverSteady);"
-    ],
-    [
-      "    {\n        steadyInc_ = phaseInc_;",
-      "    {\n        steadyInc_ = phaseInc_;\n        steadyChanges_ = 0;"
-    ],
-    [
-      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);",
-      "     *         Collect every bit which differs from the original step.\n     *         The value is only read as bits, never as a floating-point\n     *         number: even the lowest bit can indicate a change. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n#if defined(DSPARK_SIMD_SSE2)\n        const __m128d changed = _mm_xor_pd(_mm_load_sd(&steadyInc_), _mm_load_sd(&phaseInc_));\n        const __m128d history = _mm_load_sd(&steadyChanges_);\n        _mm_store_sd(&steadyChanges_, _mm_or_pd(history, changed));\n#elif defined(DSPARK_SIMD_NEON) && (defined(__aarch64__) || defined(_M_ARM64))\n        const uint64x1_t key = vreinterpret_u64_f64(vld1_f64(&steadyInc_));\n        const uint64x1_t step = vreinterpret_u64_f64(vld1_f64(&phaseInc_));\n        const uint64x1_t history = vreinterpret_u64_f64(vld1_f64(&steadyChanges_));\n        vst1_f64(&steadyChanges_, vreinterpret_f64_u64(vorr_u64(history, veor_u64(key, step))));\n#else\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ = std::bit_cast<Phase>(std::bit_cast<std::uint64_t>(steadyChanges_) | (key ^ step));\n#endif\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && std::bit_cast<std::uint64_t>(steadyChanges_) == 0;"
-    ],
-    [
-      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;",
-      "        if (!sameTablePitch()) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyChanges_ = 0;"
-    ],
-    [
-      "    [[maybe_unused]] T steadyPad_ = T(-1);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);",
-      "    Phase steadyChanges_ = 0; ///< Bits which changed on any rendered step.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf."
     ]
   ],
   "whole": [
@@ -109,10 +101,6 @@
       "                const size_t span = std::min(n - i, static_cast<size_t>(static_cast<int>(corrStop_) - head));"
     ],
     [
-      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);",
-      "        const bool counted = !(sameTablePitch() && steadyNeed_ == kNeverSteady);"
-    ],
-    [
       "            corrEnd_ = slot + kCorrLen;",
       "            corrEnd_ = slot + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
     ],
@@ -121,16 +109,12 @@
       "            corrEnd_ = corrHead_ + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
     ],
     [
-      "    {\n        steadyInc_ = phaseInc_;",
-      "    {\n        steadyInc_ = phaseInc_;\n        steadyChanges_ = 0;"
+      "        return !lineOn() && phaseInc_ > 1.0 / 80.0;",
+      "        return phaseInc_ > 1.0 / 80.0;"
     ],
     [
-      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);",
-      "     *         Collect every bit which differs from the original step.\n     *         The value is only read as bits, never as a floating-point\n     *         number: even the lowest bit can indicate a change. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n#if defined(DSPARK_SIMD_SSE2)\n        const __m128d changed = _mm_xor_pd(_mm_load_sd(&steadyInc_), _mm_load_sd(&phaseInc_));\n        const __m128d history = _mm_load_sd(&steadyChanges_);\n        _mm_store_sd(&steadyChanges_, _mm_or_pd(history, changed));\n#elif defined(DSPARK_SIMD_NEON) && (defined(__aarch64__) || defined(_M_ARM64))\n        const uint64x1_t key = vreinterpret_u64_f64(vld1_f64(&steadyInc_));\n        const uint64x1_t step = vreinterpret_u64_f64(vld1_f64(&phaseInc_));\n        const uint64x1_t history = vreinterpret_u64_f64(vld1_f64(&steadyChanges_));\n        vst1_f64(&steadyChanges_, vreinterpret_f64_u64(vorr_u64(history, veor_u64(key, step))));\n#else\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ = std::bit_cast<Phase>(std::bit_cast<std::uint64_t>(steadyChanges_) | (key ^ step));\n#endif\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && std::bit_cast<std::uint64_t>(steadyChanges_) == 0;"
-    ],
-    [
-      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;",
-      "        if (!sameTablePitch()) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyChanges_ = 0;"
+      "    {\n        observeTableStep();",
+      "    {"
     ],
     [
       "        }\n        corrEnd_ = corrHead_ + kCorrLen;",
@@ -139,6 +123,14 @@
     [
       "        if (pending) m = std::min(m, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - corrHead_));",
       "        if (pending) m = std::min(m, static_cast<size_t>(static_cast<int>(corrStop_) - corrHead_));"
+    ],
+    [
+      "    DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept\n    {",
+      "    DSPARK_NOINLINE void renderMovingLine(T* out, size_t n, const T* frequencies) noexcept\n    {\n        if (n != 0) beginTablePitches();"
+    ],
+    [
+      "                else\n                {\n                    takeFrequency<Waveform::Square>(f[k]);",
+      "                else\n                {\n                    takeFrequency<Waveform::Square>(f[k]);\n                    observeTableStep();"
     ],
     [
       "        corrHead_ = s.head;\n        corrEnd_ = s.end;",
@@ -157,12 +149,8 @@
       "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
     ],
     [
-      "        if (corrEnd_ == 0) return T(0);",
-      "        if (corrStop_ == 0) return T(0);"
-    ],
-    [
-      "        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
-      "        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+      "        if (corrEnd_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        if (corrStop_ == 0) return T(0);\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
     ],
     [
       "        corrHead_ += count;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
@@ -181,42 +169,78 @@
       "    std::uint8_t corrStop_ = 0;      ///< First slot the reader cannot consume before settling the store."
     ],
     [
-      "    [[maybe_unused]] T steadyPad_ = T(-1);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);",
-      "    Phase steadyChanges_ = 0; ///< Bits which changed on any rendered step.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf."
-    ],
-    [
       "    static constexpr int kCorrHeadEnd = kCorrLen;",
       "    static constexpr int kCorrHeadEnd = kCorrLen;\n    static_assert(kCorrHeadEnd <= 255);"
     ]
   ],
   "prior": [
     [
-      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);",
-      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady);"
+      "            case kSampleTable + 1: return tableSample<Waveform::Saw, true>();\n            case kSampleTable + 2: return tableSample<Waveform::Square, true>();\n            case kSampleTable + 3: return tableSample<Waveform::Triangle, true>();",
+      "            case kSampleTable + 1: return tableSample<Waveform::Saw>();\n            case kSampleTable + 2: return tableSample<Waveform::Square>();\n            case kSampleTable + 3: return tableSample<Waveform::Triangle>();"
     ],
     [
-      "    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {",
-      "    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {\n        if constexpr (!Observed) observeTableStep();"
+      "        else if (samplePath_ != kSampleSpecial) renderSine(buffer, numSamples);",
+      "        else if (!special_) renderSine(buffer, numSamples);"
     ],
     [
-      "        const T pending = takeCorrection<Observed>();",
-      "        const T pending = takeCorrection();"
+      "        // The special path also covers the line and a held step.",
+      "        // samplePath_ is the special path's while special_ holds."
     ],
     [
-      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);",
-      "     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;"
+      "    {\n        if (n != 0) beginTablePitches();",
+      "    {"
     ],
     [
-      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]",
-      "        if (phaseInc_ != steadyInc_) [[unlikely]]"
+      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (harmonic_) [[unlikely]]",
+      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (special_) [[unlikely]]"
     ],
     [
-      "        const T pending = takeCorrection<false>();",
-      "        observeTableStep();\n        const T pending = takeCorrection();"
+      "            if (harmonic_) [[unlikely]] return k + 1;",
+      "            if (special_) [[unlikely]] return k + 1;"
     ],
     [
-      "    template <bool Observed>\n    [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept\n    {\n        if (corrEnd_ == 0) return T(0);\n        // Each pitch that can enter the sum of harmonics wraps within\n        // one correction. Priming and every crossing leave a full tail.\n        // If such a pitch changed, the first different step therefore\n        // still read the store. A later empty read has nothing to mark.\n        static_assert(kCorrLen * kHarmonicEnd > 2 * kMaxHarmonics + 1);\n        if constexpr (!Observed) observeTableStep();\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];",
-      "    [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept\n    {\n        if (corrEnd_ == 0) return T(0);\n        // The slot is zeroed as it is read, so a store read this way alone\n        // needs no clearing at its end (see settleCorrections()).\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corr_[slot] = T(0);"
+      "            if (harmonic_) [[unlikely]] return k;",
+      "            if (special_) [[unlikely]] return k;"
+    ],
+    [
+      "     *         change of the waveform, the correction or the playing mode. */",
+      "     *         change of the waveform, the correction or special_. */"
+    ],
+    [
+      "        const bool extra = !plain || lineOn();\n        if (extra || waveform_ == Waveform::Sine) blockPath_ = kPathOther;",
+      "        special_ = !plain || lineOn();\n        if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;"
+    ],
+    [
+      "        if (extra) samplePath_ = kSampleSpecial;",
+      "        if (special_) samplePath_ = kSampleSpecial;"
+    ],
+    [
+      "        steadyNeed_ = steadyCount(true);\n        tableLeft_ = 0;\n        pitchSpecial_ = syncOn_ || harmonic_ ||\n            (antiAliasing_ == AntiAliasing::MinBLEP && waveform_ != Waveform::Sine && watchTablePitch());\n    }\n\n    // A pitch eligible for the harmonic sum must wrap in fewer than\n    // 80 samples. Its first different step always starts within a\n    // correction left by priming or the preceding crossing.\n    [[nodiscard]] bool watchTablePitch() const noexcept\n    {\n        static_assert(80 * kHarmonicEnd > 2 * kMaxHarmonics + 1);\n        static_assert(kCorrLen >= 80 && kCorrLen < 256);\n        return !lineOn() && phaseInc_ > 1.0 / 80.0;\n    }\n\n    // Only the number left matters. Sliding the store preserves it.\n    // The next crossing sets a new key even if an entire turn was made.\n    void requestTablePitch() noexcept\n    {\n        const int remaining = corrEnd_ - corrHead_;\n        if (tableLeft_ != 0 && tableLeft_ != remaining)\n        {\n            steadyInc_ = -1.0;\n            pitchSpecial_ = false;\n            tableLeft_ = 0;\n        }\n        else\n        {\n            tableLeft_ = static_cast<std::uint8_t>(phaseInc_ == steadyInc_ ? 0 : remaining);\n        }\n    }\n\n    // Moving blocks can replace the pitch without a setter. Account\n    // for the preceding samples before inspecting the block's steps.\n    void beginTablePitches() noexcept\n    {\n        if (tableLeft_ != 0)\n        {\n            if (tableLeft_ != corrEnd_ - corrHead_) steadyInc_ = -1.0;\n            tableLeft_ = 0;\n        }",
+      "        steadyNeed_ = steadyCount(true);"
+    ],
+    [
+      "            steadyNeed_ = 0;\n            tableLeft_ = 0;\n            pitchSpecial_ = watchTablePitch();",
+      "            steadyNeed_ = 0;"
+    ],
+    [
+      "        pitchSpecial_ = true;",
+      "        special_ = true;"
+    ],
+    [
+      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;",
+      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;"
+    ],
+    [
+      "        stepWatch_ = false;",
+      "        stepWatch_ = false;\n        special_ = true;"
+    ],
+    [
+      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;",
+      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;"
+    ],
+    [
+      "        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];",
+      "        // The slot is zeroed as it is read, so a store read this way alone\n        // needs no clearing at its end (see settleCorrections()).\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corr_[slot] = T(0);"
     ],
     [
       "    DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept\n    {",
@@ -231,8 +255,32 @@
       "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));\n        storeRead_ = false;"
     ],
     [
-      "    [[maybe_unused]] bool storePad_ = false;",
-      "    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection())."
+      "        else if (pitchSpecial_) [[unlikely]] endSpecial(held);",
+      "        else if (special_) [[unlikely]] endSpecial(held);"
+    ],
+    [
+      "    /** @brief At a pitch change outside sync, leave the old voice or\n     *         remember where the first different table step would fall. */",
+      "    /** @brief updatePhaseInc() without sync asked for, while the samples\n     *         come from nextSpecialSample(): sync ends, and so does the sum\n     *         of harmonics when the increment is no longer the one it held\n     *         (@p held). */"
+    ],
+    [
+      "            // The slave left its own corrections in the store.\n            steadyInc_ = -1.0;\n            pitchSpecial_ = false;",
+      "            // The slave left its own corrections in the store.\n            steadyInc_ = -1.0;\n            special_ = false;"
+    ],
+    [
+      "        else if (harmonic_)\n        {\n            if (phaseInc_ != held) leaveHarmonic(held);\n        }\n        else requestTablePitch();",
+      "        else if (harmonic_ && phaseInc_ != held)\n        {\n            leaveHarmonic(held);\n        }"
+    ],
+    [
+      "        pitchSpecial_ = syncOn_ || (!wasOn && pitchSpecial_);",
+      "        special_ = syncOn_;"
+    ],
+    [
+      "    [[maybe_unused]] bool storePad_ = false;\n    bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).\n    std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).\n    std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit), in the last byte of that padding.\n    Waveform waveform_   = Waveform::Sine;\n    AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;\n    bool     pitchSpecial_ = false;    ///< Watch a table pitch, hard sync or a sum of harmonics.",
+      "    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).\n    bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).\n    std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).\n    std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit), in the last byte of that padding.\n    Waveform waveform_   = Waveform::Sine;\n    AntiAliasing antiAliasing_ = AntiAliasing::MinBLEP;\n    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample()."
+    ],
+    [
+      "    std::uint8_t tableLeft_ = 0; ///< Correction samples left when a different pitch was requested.\n    [[maybe_unused]] std::array<std::uint8_t, sizeof(T) - 1> tablePad_{};",
+      "    [[maybe_unused]] T steadyPad_ = T(-1);"
     ]
   ]
 }

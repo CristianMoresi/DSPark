@@ -1,4 +1,4 @@
-"""Compare the head limit and history for a read with no tail."""
+"""Compare recording a request with observing each table sample."""
 import json
 from pathlib import Path
 import shutil

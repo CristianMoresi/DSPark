@@ -30,5 +30,5 @@ for label, arc, series in (("ab", 1, 3), ("ad", 3, 8)):
     source = (target / "Oscillator.h").read_text()
     values = (arc, series, 0, 0, 1, 1, 0)
     prefix = "".join(f"#define DSPARK_{name} {value}\n" for name, value in zip(names, values))
-    (target / "Oscillator.h").write_text(prefix + source)
+    (target / "Oscillator.h").write_text("#define PRIOR_INTERVALS 1\n" + prefix + source)
     print("prepared", label, *values)

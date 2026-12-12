@@ -422,7 +422,10 @@ namespace frequency_test {
 using Curve = dspark::detail::TriangleCurve;
 using U = std::uint64_t;
 bool check() {
-    U comparisons = 0, differences = 0, samples = 0, shared = 0, same = 0;
+    U comparisons = 0, differences = 0;
+#ifndef PRIOR_INTERVALS
+    U samples = 0, shared = 0, same = 0;
+#endif
     for (U j = 0; j < 65536; ++j) {
         const double rate = j < 4 ? (j == 0 ? 40000.0 : j == 1 ? 44100.0 : j == 2 ? 48000.0 : 96000.0)
                                   : 32000.0 + static_cast<double>(j) * 13.193417;
@@ -445,6 +448,7 @@ bool check() {
             differences += Curve::triangleCurveAt<true>(d) != Curve::gridAt<true>(step, d);
             comparisons += 2;
         }
+#ifndef PRIOR_INTERVALS
         // Sample both sides of a candidate interval and its interior.
         // Include the odd-harmonic thresholds and the weight table ends.
         const U top = U(1) << 51;
@@ -480,10 +484,13 @@ bool check() {
                 }
             }
         }
+#endif
     }
+#ifndef PRIOR_INTERVALS
     std::printf("SHARED samples %llu blend %llu pitch %llu\n", static_cast<unsigned long long>(samples),
                 static_cast<unsigned long long>(shared), static_cast<unsigned long long>(same));
     if (shared == 0 || same == 0 || samples != 13107200) return false;
+#endif
     std::printf("BOUNDARY %llu differences %llu\n", static_cast<unsigned long long>(comparisons),
                 static_cast<unsigned long long>(differences));
     return differences == 0;

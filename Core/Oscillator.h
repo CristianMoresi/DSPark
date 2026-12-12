@@ -5410,7 +5410,7 @@ private:
             // of 2 * dcDelay * f0 / fs. The term is kept ready (sawDelay_),
             // one value for this path and for processBlock().
             const T out = (rampOf(u) + pending) - sawDelay_;
-            if (next >= kCycleUnits) [[unlikely]] crossEdges(u);
+            if (next >= kCycleUnits) [[unlikely]] tableEvent<W>(u);
             return out;
         }
         else if constexpr (W == Waveform::Square)
@@ -5420,7 +5420,7 @@ private:
             const std::uint64_t reach = high ? edge : kCycleUnits;
             // AC-coupled pulse (pulseDc_ is zero at the 0.5 default).
             const T out = ((high ? T(1) : T(-1)) + pending) - pulseDc_;
-            if (next >= reach) [[unlikely]] crossEdges(u);
+            if (next >= reach) [[unlikely]] tableEvent<W>(u);
             return out;
         }
         else
@@ -5432,7 +5432,7 @@ private:
             const T raw = (high ? T(1) : T(-1)) + pending;
             const double inc = phaseInc_;
             const T out = static_cast<T>(tri_.step(inc, 1.0 - inc, static_cast<double>(raw))) * triNorm_;
-            if (next >= reach) [[unlikely]] crossEdges(u);
+            if (next >= reach) [[unlikely]] tableEvent<W>(u);
             return out;
         }
     }
@@ -5496,7 +5496,7 @@ private:
         // register to the next, and the sample after this one waits for
         // nothing else.
         const int slot = corrHead_;
-        const Phase perCycle = samplesPerCycle();
+        const Phase perCycle = crossingPeriod();
         if (waveform_ == Waveform::Saw)
         {
             addMinBlepAt<-1>(slot, (next - 1.0) * perCycle);
@@ -5525,6 +5525,65 @@ private:
     {
         scheduleCrossings(phaseOf(old), phaseNow());
         if (phaseUnits_ >= kCycleUnits) phaseUnits_ -= kCycleUnits;
+        if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
+    }
+
+    /// Specialize isolated crossings and defer the period cache and
+    /// the steady threshold until the pitch repeats.
+#if defined(DSPARK_OSC_APPLE_KERNELS) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)) || \
+    (defined(__GNUC__) && !defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__)))
+    static constexpr bool kFastTable = true;
+#else
+    static constexpr bool kFastTable = false;
+#endif
+
+    /// A changing pitch needs just the reciprocal for this crossing.
+    /// The full cache includes the eight lane offsets of the block path.
+    [[nodiscard]] DSPARK_OSC_INLINE Phase crossingPeriod() noexcept
+    {
+        if constexpr (kFastTable)
+            if (phaseInc_ != steadyInc_) return phaseInc_ > 0.0 ? 1.0 / phaseInc_ : 0.0;
+        return samplesPerCycle();
+    }
+
+    /// Finish the crossing scheduled by tableSample() and wrap the phase.
+    template <Waveform W>
+    DSPARK_OSC_INLINE void tableEvent(std::uint64_t old) noexcept
+    {
+        if constexpr (kFastTable)
+            crossFixedEdge<W>(old);
+        else
+            crossEdges(old);
+    }
+
+    /// One edge in this interval. A pulse away from half width may cross
+    /// twice and keeps the general calculation.
+    template <Waveform W>
+    DSPARK_NOINLINE void crossFixedEdge([[maybe_unused]] std::uint64_t old) noexcept
+    {
+        if constexpr (W == Waveform::Square)
+        {
+            if (pulseWidth_ != T(0.5)) [[unlikely]]
+            {
+                crossEdges(old);
+                return;
+            }
+        }
+        const std::uint64_t next = phaseUnits_;
+        const std::uint64_t wrapped = wrapUnits(next);
+        const std::uint64_t past = W == Waveform::Saw ? wrapped : withinHalf(wrapped);
+        phaseUnits_ = wrapped;
+        const Phase frac = phaseOf(past) * crossingPeriod();
+        const int slot = corrHead_;
+        const auto& table = MinBlepTable<T>::instance();
+        constexpr bool exact = W == Waveform::Triangle;
+        if constexpr (W == Waveform::Saw)
+            table.template addEdgeAt<-1>(corrBase(), slot, frac, exact);
+        else if (pastCycle(next))
+            table.template addEdgeAt<1>(corrBase(), slot, frac, exact);
+        else
+            table.template addEdgeAt<-1>(corrBase(), slot, frac, exact);
+        corrEnd_ = slot + kCorrLen;
         if (steadyAfterCrossing()) [[unlikely]] enterHarmonic();
     }
 
@@ -5704,9 +5763,22 @@ private:
         {
             steadyInc_ = phaseInc_;
             steadyWidth_ = pulseWidth_;
-            steadyCrossings_ = 0;
-            steadyNeed_ = steadyCount(false);
+            if constexpr (kFastTable)
+            {
+                // A fresh run needs at least two crossings. Work out its
+                // threshold only if another crossing has the same pitch.
+                steadyCrossings_ = 1;
+                steadyNeed_ = 0;
+                return false;
+            }
+            else
+            {
+                steadyCrossings_ = 0;
+                steadyNeed_ = steadyCount(false);
+            }
         }
+        if constexpr (kFastTable)
+            if (steadyNeed_ == 0) steadyNeed_ = steadyCount(false);
         if (steadyNeed_ == kNeverSteady) return false;
         return ++steadyCrossings_ >= steadyNeed_;
     }
@@ -6553,7 +6625,7 @@ private:
         const auto& table = MinBlepTable<T>::instance();
         const Phase next = phaseNow();   // below two cycles: exact
         const Phase inc = phaseInc_;
-        const Phase perCycle = samplesPerCycle();
+        const Phase perCycle = crossingPeriod();
         if (old < 0.5)
         {
             table.addDelayedRampAt(corrBase(), corrHead_, static_cast<T>(-8.0 * inc), (next - 0.5) * perCycle);
@@ -8289,7 +8361,7 @@ private:
     std::uint8_t harmFastSlots_ = 0; ///< Harmonics of the plain recurrence (its slots in use).
     int      harmPos_    = 0;        ///< Next sample of harm_->buf (kHarmonicGroup: none left).
     int      steadyCrossings_ = 0;   ///< Samples with a discontinuity since the pitch and width last changed.
-    int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
+    int      steadyNeed_ = kNeverSteady; ///< Required crossings, or zero until the second crossing.
     int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
     Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.
     T        steadyWidth_ = T(-1);

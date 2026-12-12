@@ -1,4 +1,8 @@
 // Check all pitches and block lengths on the signals in the timed census.
+#ifdef TRACE
+#define _CRT_SECURE_NO_WARNINGS
+inline int steadyTrialEntries = 0;
+#endif
 #include "Core/Oscillator.h"
 
 #include <algorithm>
@@ -110,6 +114,10 @@ int main()
 {
     using namespace profiles;
     bool ok = true;
+#ifdef TRACE
+    std::FILE* rampFile = std::fopen("ramp.bin", "wb");
+    if (!rampFile) return 1;
+#endif
     std::vector<float> hz(kCostN), held(kCostN), whole(kCostN), steps(kCostN);
     constexpr int kChunk = 1 << 12;
     const int blocks[4] = { 16, 64, 512, 1 };
@@ -145,15 +153,41 @@ int main()
             for (int b = 0; b < 4; ++b)
             {
                 const int block = blocks[b];
+#ifdef TRACE
+                if (mode != 1 || way != 2 || block != 16 ||
+                    !((wave == 1 && f == 3000) || ((wave == 2 || wave == 4) && f == 1500))) continue;
+#endif
                 const Lines& ln = lines[b < 3 ? b : 0];
                 const int w = b < 3 ? way : (way == 0 ? 3 : 4);
                 Osc o;
                 setUp(o, f, wave, mode != 0);
+#ifdef TRACE
+                steadyTrialEntries = 0;
+#endif
                 std::feclearexcept(FE_ALL_EXCEPT);
                 for (int i = 0; i < kCostN; i += kChunk)
                     render(o, whole.data() + i, freq + i, ln, kChunk, block, w);
                 const int flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
                 const auto hash = hashOf(whole.data(), kCostN);
+#ifdef TRACE
+                const int entries = steadyTrialEntries;
+                const int mask = FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW;
+                setUp(o, f, wave, true);
+                steadyTrialEntries = 0;
+                int at = -1;
+                std::feclearexcept(FE_ALL_EXCEPT);
+                for (int i = 0; i < kCostN; ++i)
+                {
+                    const int j = (i / 16) & 15;
+                    o.setFrequency(static_cast<float>(ln.start[j] + ln.step[j] * (1 + (i & 15))));
+                    if (o.getNextSample() != whole[static_cast<std::size_t>(i)]) ok = false;
+                    if (at < 0 && steadyTrialEntries) at = i;
+                }
+                std::printf("RAMP %d %.0f %016llx %d %d %d %d\n", wave, f,
+                    static_cast<unsigned long long>(hash), entries, steadyTrialEntries, at, flags);
+                if (std::fetestexcept(mask) || entries != steadyTrialEntries) ok = false;
+                if (std::fwrite(whole.data(), sizeof(float), whole.size(), rampFile) != whole.size()) return 1;
+#endif
                 if (b == 0) first = hash;
                 if (flags != 0 || (way != 2 && hash != first)) ok = false;
                 for (float val : whole) if (!std::isfinite(val)) ok = false;
@@ -162,5 +196,8 @@ int main()
             }
         }
     }
+#ifdef TRACE
+    if (std::fclose(rampFile) != 0) return 1;
+#endif
     return ok ? 0 : 1;
 }

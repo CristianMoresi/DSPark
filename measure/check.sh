@@ -14,6 +14,7 @@ if [ ! -d old ]; then
   git archive bdd4bdc4c205945bd39d9ce4c041fa110597983e Core | tar -x -C old
 fi
 cp -R tests old/
+bash measure/trace.sh
 for f in old . vcold vgate vwhole; do
   echo "Mode $f"
   if [ "$CXX" = cl ]; then
@@ -56,6 +57,8 @@ for f in old . vcold vgate vwhole; do
     if [ "$f" = old ]; then
       cp "$unit.txt" "old-$unit.txt"
       if [ "$unit" = edge ]; then cp held.bin original.bin; fi
+    elif [ "$unit" = profiles ]; then
+      "$py" measure/proof.py "$f"
     elif [ "$unit" = watch ]; then
       if [ "$f" = . ]; then cp watch.txt first-watch.txt; fi
       diff -u first-watch.txt watch.txt

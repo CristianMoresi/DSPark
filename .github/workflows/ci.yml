@@ -182,6 +182,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           "$py" measure/forms.py
+      - name: Trace the changes against an uninterrupted table
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          set -eu
+          export CXX=g++
+          export FLAGS="${MARCH:-}"
+          if [ "$RUNNER_OS" = Windows ]; then export CXX=cl; fi
+          if [ "$RUNNER_OS" = macOS ]; then export CXX=clang++; fi
+          bash measure/trace.sh
       - name: Compare storage and setup
         timeout-minutes: 18
         shell: bash
@@ -231,6 +241,7 @@ jobs:
           path: |
             rows.txt
             poles.txt
+            changes.json
             order-census/
 
   census-msvc:
@@ -295,6 +306,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           "$py" measure/forms.py
+      - name: Trace the changes against an uninterrupted table
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          set -eu
+          export CXX=g++
+          export FLAGS="${MARCH:-}"
+          if [ "$RUNNER_OS" = Windows ]; then export CXX=cl; fi
+          if [ "$RUNNER_OS" = macOS ]; then export CXX=clang++; fi
+          bash measure/trace.sh
       - name: Compare storage and setup
         timeout-minutes: 18
         shell: bash
@@ -344,6 +365,7 @@ jobs:
           path: |
             rows.txt
             poles.txt
+            changes.json
             order-census/
 
   census-arm:
@@ -404,6 +426,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           "$py" measure/forms.py
+      - name: Trace the changes against an uninterrupted table
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          set -eu
+          export CXX=g++
+          export FLAGS="${MARCH:-}"
+          if [ "$RUNNER_OS" = Windows ]; then export CXX=cl; fi
+          if [ "$RUNNER_OS" = macOS ]; then export CXX=clang++; fi
+          bash measure/trace.sh
       - name: Compare storage and setup
         timeout-minutes: 18
         shell: bash
@@ -453,6 +485,7 @@ jobs:
           path: |
             rows.txt
             poles.txt
+            changes.json
             order-census/
 
   both-mac:
@@ -513,6 +546,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           "$py" measure/forms.py
+      - name: Trace the changes against an uninterrupted table
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          set -eu
+          export CXX=g++
+          export FLAGS="${MARCH:-}"
+          if [ "$RUNNER_OS" = Windows ]; then export CXX=cl; fi
+          if [ "$RUNNER_OS" = macOS ]; then export CXX=clang++; fi
+          bash measure/trace.sh
       - name: Compare storage and setup
         timeout-minutes: 18
         shell: bash
@@ -562,6 +605,7 @@ jobs:
           path: |
             rows.txt
             poles.txt
+            changes.json
             order-census/
 
       - name: Check all transition paths

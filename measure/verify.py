@@ -1,5 +1,6 @@
 """Check every pass, including the fixed control, before using any timing."""
 from collections import Counter
+import json
 import math
 from pathlib import Path
 import sys
@@ -53,12 +54,21 @@ assert len(end) == 10 * len(expected) and set(end.values()) == {passes}
 assert len(rows) == count * len(expected) and set(rows.values()) == {passes}
 assert len(hashes) == count
 changes = Counter()
+proof = json.loads(Path('changes.json').read_text())
 for key, stream in hashes.items():
     assert set(stream) == set(families)
     assert stream["main"] == stream["mainc"], key
-    assert len({tuple(v) for v in stream.values()}) == 1, (key, stream)
+    claim = {"saw": "1", "sq": "2", "lin": "4"}.get(key[1], "") + " " + str(int(float(key[3])))
+    expected = list(stream["main"])
+    if key[0] == "table" and key[2] == "ramp" and claim in proof:
+        pair = proof.pop(claim)
+        assert expected[0] == pair[0] and pair[0] != pair[1], (key, pair, expected)
+        expected[0] = pair[1]
+        changes[claim] += 1
+    assert all(stream[f] == expected for f in families[2:]), (key, stream, expected)
     if key[2] == "moving1":
         assert stream == hashes[(key[0], key[1], "moving", key[3])]
+assert not proof, proof
 print("verified", kind, sum(rows.values()), "rows", count, "profiles", size)
 print("changes", dict(changes))
 

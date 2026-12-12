@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -3666,6 +3667,73 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
                 for (int i = 0; i < 2000; ++i)
                     if (sampleBits(moved.getNextSample()) != sampleBits(direct.getNextSample())) ++bad;
             }
+    EXPECT_EQ(bad, 0L);
+}
+
+namespace {
+// A stopped linear triangle can still have an incoming corner. The
+// block must handle it as the single-sample path does, then stay put.
+// The reciprocal used to find the next corner is undefined at rest.
+template <typename T>
+long stoppedLineErrors()
+{
+    using O = Oscillator<T>;
+    O single, block;
+    O* const pair[] = { &single, &block };
+    constexpr std::array<size_t, 6> lengths{ 1, 3, 16, 33, 64, 512 };
+    std::array<T, 512> out{};
+    long bad = 0;
+    for (auto* osc : pair)
+    {
+        osc->prepare(48000.0);
+        osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+        osc->setWaveform(O::Waveform::Triangle);
+        osc->setTriangleShape(O::TriangleShape::Linear);
+    }
+    for (T phase : { T(0), T(0.25), T(0.5), T(0.75), T(0.9375) })
+        for (const size_t n : lengths)
+        {
+            for (auto* osc : pair)
+            {
+                osc->setFrequency(T(3000));
+                osc->setPhase(phase);
+                (void) osc->getNextSample();
+                osc->setFrequency(T(0));
+            }
+            const auto held = single.getPhase();
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+            std::fenv_t saved{};
+            if (std::feholdexcept(&saved) != 0) return 1;
+#endif
+            block.processBlock(out.data(), n);
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+            const int flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+            if (std::fesetenv(&saved) != 0) return 1;
+            if (flags != 0) ++bad;
+#endif
+            if (block.getPhase() != held) ++bad;
+            for (size_t i = 0; i < n; ++i)
+                if (!std::isfinite(out[i]) || sampleBits(single.getNextSample()) != sampleBits(out[i])) ++bad;
+            for (auto* osc : pair) osc->setFrequency(T(750));
+            for (size_t i = 0; i < 16; ++i)
+                if (sampleBits(single.getNextSample()) != sampleBits(block.getNextSample())) ++bad;
+        }
+    return bad;
+}
+} // namespace
+
+DSPARK_TEST(Oscillator_stopped_linear_triangle_avoids_division_by_zero)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        bad += stoppedLineErrors<float>();
+        bad += stoppedLineErrors<double>();
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::printf("  stopped linear triangle, %ld errors or flags\n", bad);
     EXPECT_EQ(bad, 0L);
 }
 

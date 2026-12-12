@@ -1,0 +1,20 @@
+{
+  "cold": [
+    [
+      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
+      "        if (du == 0)\n        {\n            std::fill_n(out, n, static_cast<T>(lineNaive(phaseOf(u))));\n            return;\n        }\n        const Phase perUnit = 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du));"
+    ]
+  ],
+  "gate": [
+    [
+      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
+      "        Phase perUnit = 0.0;\n        if (du != 0)\n        {\n            Phase divisor = static_cast<Phase>(static_cast<std::int64_t>(du));\n            DSPARK_OSC_ROUNDED(divisor);\n            perUnit = 1.0 / divisor;\n        }"
+    ]
+  ],
+  "whole": [
+    [
+      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
+      "        const Phase perUnit = 1.0 / std::max(1.0, static_cast<Phase>(static_cast<std::int64_t>(du)));"
+    ]
+  ]
+}

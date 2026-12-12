@@ -6207,7 +6207,10 @@ private:
         }
         // The windows' reach in units (none where polyBlep() corrects none).
         const std::uint64_t reach = (du >= kLeastWhole) ? du : 0;
-        const Phase perUnit = (du != 0) ? 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du)) : 0.0;
+        // The increment is already on the grid. At rest the quotient
+        // is unused, but an unconditional division still needs a divisor.
+        constexpr Phase unit = 1.0 / kGridUnits;
+        const Phase perUnit = unit / std::max(unit, inc);
         size_t i = 0;
         while (i < n)
         {

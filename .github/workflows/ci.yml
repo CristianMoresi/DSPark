@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 
-# Check correction reads through a pitch change or a return from hard sync.
+# Check every step between table crossings, with both correction readers.
 # Every timed job includes the published build and a separate control.
 # All timings run serially after the builds finish.
 
@@ -173,7 +173,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -236,7 +236,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: qcost-census-gcc-x64-${{ matrix.march }}
+          name: xorc-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -297,7 +297,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           cl -nologo -std:c++20 -EHsc -O2 -D_USE_MATH_DEFINES -I rc -c second.cpp -Fosecond.obj > second.log 2>&1
           cl -nologo -std:c++20 -EHsc -O2 measure/poles.cpp adapt.obj second.obj -Fepoles.exe > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -360,7 +360,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: qcost-census-msvc-x64
+          name: xorc-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -417,7 +417,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -480,7 +480,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: qcost-census-gcc-arm64
+          name: xorc-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -537,7 +537,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           clang++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           clang++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -600,7 +600,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: qcost-census-clang-macos
+          name: xorc-census-clang-macos
           retention-days: 7
           path: |
             rows.txt

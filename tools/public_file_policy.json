@@ -20,9 +20,9 @@
   },
   "counts": {
     "binary_exact": 184,
-    "first_party_ascii_text": 343,
+    "first_party_ascii_text": 344,
     "third_party_utf8_exact": 84,
-    "total": 611
+    "total": 612
   },
   "gitattributes_required_lines": [
     "* text=auto",
@@ -526,6 +526,10 @@
     {
       "kind": "first_party_ascii_text",
       "path": "Core/detail/PolyBlepKernels.inl"
+    },
+    {
+      "kind": "first_party_ascii_text",
+      "path": "Core/detail/TriangleCurve.inl"
     },
     {
       "kind": "first_party_ascii_text",

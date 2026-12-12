@@ -51,13 +51,13 @@
  *   written as the sum of them: the samples the corrections give, to their
  *   stopband, for less than they cost at those pitches and with no aliasing
  *   left. It goes back to the corrections at the first change.
- * - Pitch can change every sample: setFrequency() is cheap for every
- *   waveform (the triangle's normalization follows its increment by a
- *   first-order update, re-solved exactly beyond 0.1% of change).
+ * - Pitch can change every sample. The analog triangle uses the peak
+ *   for that sample's increment, independent of preceding pitches.
  * - Zero allocations after prepare(); the shared minBLEP table builds once there.
  *
  * Dependencies: DspMath.h, AudioSpec.h, AudioBuffer.h, MinBlepTable.h
- * (and through it SimdOps.h and detail/BlepKernels.inl).
+ * (and through it SimdOps.h and detail/BlepKernels.inl),
+ * detail/TriangleCurve.inl.
  */
 
 #include "DspMath.h"
@@ -502,6 +502,8 @@ inline int movingBlepRun(Out* out, int n, const F* f, const MovingBlepSetup& s, 
 #endif
 }
 
+#include "detail/TriangleCurve.inl"
+
 } // namespace detail
 
 /**
@@ -591,11 +593,7 @@ public:
         // to it (see HarmonicBank). Without it the waveform stays on the
         // correction table.
         if (antiAliasing_ == AntiAliasing::MinBLEP) (void) harm_.make();
-        // The PolyBLEP triangle's kernel depends on the rate (see
-        // triangleBlendAt()): its anchor is solved again, and its decay and
-        // weight worked out again.
-        triAnchorInc_ = -1.0;
-        triDecayInc_ = -1.0;
+        // The triangle's kernel depends on the sample rate.
         triNormInc_ = -1.0;
         triKept_ = false;
         setFrequency(frequency_);
@@ -774,7 +772,7 @@ public:
      * kernel too below about 4 kHz, where its worst inharmonic line lies
      * within 0.15 dB of the line's at 44.1 and 48 kHz, and above it by that
      * kernel mixed with the triangular one so that the loudest alias falls
-     * on the mixture's zero (see triangleBlendAt()). Only the Triangle is
+     * on the mixture's zero (see detail::TriangleCurve::triangleBlendAt()). Only the Triangle is
      * affected; a held note on the table goes on to the sum of its
      * harmonics in either shape.
      *
@@ -1469,7 +1467,7 @@ private:
      *        -ln(1 - inc) / inc of the integrator's leak 1 - inc (see
      *        triEll_), @p blend the weight of the triangular kernel
      *        1 - |t| beside the parabolic one 3/4 (1 - t^2) in the kernel
-     *        (see triangleBlendAt()).
+     *        (see detail::TriangleCurve::triangleBlendAt()).
      *
      * The curve is the leaky integral of the square of 1 and -1, two
      * exponential arcs a cycle. Smoothed, it is the integrator @p tri driven
@@ -1562,8 +1560,8 @@ private:
      *   doubled in the kernel: the integrator then holds the smoothed curve
      *   on every later sample clear of an edge.
      *
-     * phi_j(x) is the sum of x^i / (i + j)! (phi4 to its fifth term, and
-     * phi1 = 1 + x / 2 + x^2 / 6 + x^3 phi4 from it), and with
+     * phi_j(x) is the sum of x^i / (i + j)!. From the interpolant of
+     * phi4 we get phi1 = 1 + x / 2 + x^2 / 6 + x^3 phi4. With
      * phi3(x) = 1/6 + x phi4(x) a corner is s^3 ((3 - b) lam / 6 + s phi4 B)
      * with B the kernel's factor past or before the edge: every sample stays
      * within 1e-7 of the exact smoothing up to 13 kHz at 44.1 kHz. Both
@@ -1607,7 +1605,7 @@ private:
             const Phase q = 1.0 - past;
             const Phase x = kn.lam * q;
             const Phase x2 = x * x;
-            const Phase p4 = trianglePhi4(x, x2);
+            const Phase p4 = trianglePhi4<true>(x, x2);
             // phi1 (the product by a half is exact).
             const Phase p1Low = 1.0 + 0.5 * x;
             const Phase p1Mid = p1Low + x2 * (1.0 / 6.0);
@@ -1628,19 +1626,23 @@ private:
             DSPARK_OSC_ROUNDED(d);
             carry = d;
             const Phase x = -(kn.lam * d);
-            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4(x, x * x));
+            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4<false>(x, x * x));
         }
         shape = level * corner;
     }
 
-    /** @brief phi4(x) = 1/4! + x/5! + x^2/6! + x^3/7! + x^4/8! from x and
-     *         @p x2 = x^2, two terms at a time (see triangleCorners()). */
+    /// Interpolate phi4 on each side of the corner separately at
+    /// the Chebyshev roots on [-ln 2, 0] and [0, ln 2]. The polynomial
+    /// on the positive side also gives phi1 for the integrator drive.
+    template <bool After>
     static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2) noexcept
     {
-        const Phase low = (1.0 / 24.0) + x * (1.0 / 120.0);
-        const Phase mid = (1.0 / 720.0) + x * (1.0 / 5040.0);
-        const Phase high = mid + x2 * (1.0 / 40320.0);
-        return low + x2 * high;
+        constexpr Phase c0 = After ? 0x1.555555e27a5d0p-5 : 0x1.555554f1896fcp-5;
+        constexpr Phase c1 = After ? 0x1.11107232e2ae1p-7 : 0x1.1110a06d5a770p-7;
+        constexpr Phase c2 = After ? 0x1.6c4fa50c658c8p-10 : 0x1.6bedd44272e79p-10;
+        constexpr Phase c3 = After ? 0x1.990895725e128p-13 : 0x1.9ad9bdc0de519p-13;
+        constexpr Phase c4 = After ? 0x1.fa10973d80f2fp-16 : 0x1.584b4fdbe7659p-16;
+        return c0 + x * c1 + x2 * (c2 + x * c3 + x2 * c4);
     }
 
     /** @brief s^3 (@p lead + s @p p4 @p factor), rounded on its own: the
@@ -1656,20 +1658,18 @@ private:
     }
 
     /**
-     * @brief The smoothing kernel's moment against the exponential at
-     *        lam^2 = @p lam2, for the weight @p blend of the triangular
-     *        kernel (see triangleCorners()): the integral of K(t) e^(lam t)
-     *        over the kernel, less 1, over lam^2, to its third term.
+     * @brief The kernel integral of exp(lambda t), less one and
+     *        divided by lambda squared.
      *
-     * The parabolic kernel's is 1/10 + lam^2 / 280 + lam^4 / 15120, the
-     * triangular one's 1/12 + lam^2 / 360 + lam^4 / 20160, and the mixture's
-     * the sum of both weighted. Every sum takes one product.
+     * Interpolate the parabolic moment and its difference from the
+     * triangular moment as functions of lambda squared up to (ln 2)^2.
+     * Blend the coefficients before evaluating the polynomial.
      */
     static DSPARK_OSC_INLINE Phase triangleMoment(Phase lam2, Phase blend) noexcept
     {
-        const Phase m0 = 0.1 - blend * (1.0 / 60.0);
-        const Phase m1 = (1.0 / 280.0) - blend * (1.0 / 1260.0);
-        const Phase m2 = (1.0 / 15120.0) - blend * (1.0 / 60480.0);
+        const Phase m0 = 0x1.99999a4d97e1fp-4 - blend * 0x1.111111d11a955p-6;
+        const Phase m1 = 0x1.d419f7140f3b2p-9 - blend * 0x1.a0167e7def761p-11;
+        const Phase m2 = 0x1.17aeac4c3b7a3p-14 - blend * 0x1.17d5b6e88a101p-16;
         return m0 + lam2 * (m1 + lam2 * m2);
     }
 
@@ -2914,11 +2914,11 @@ private:
     /**
      * @brief processBlock() with frequencies for the minBLEP waveform W.
      *
-     * Each piece of up to kMovingPiece samples that movingPiece() takes (the
-     * triangle's normalization anchored on the grid too) goes by
-     * movingTablePiece(); any other through takeFrequency() and
-     * tableSample() sample by sample. A steady note that reaches the sum of
-     * harmonics within the block leaves the rest to renderMovingSamples().
+     * Each piece of up to kMovingPiece samples that movingPiece()
+     * accepts goes through movingTablePiece(). The rest goes through
+     * takeFrequency() and tableSample() sample by sample. A steady
+     * note that reaches the sum of harmonics within the block leaves
+     * the rest to renderMovingSamples().
      */
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingTable(T* out, size_t n, const T* frequencies) noexcept
@@ -2930,12 +2930,8 @@ private:
             const size_t m = std::min(kMovingPiece, n - i);
             const int count = static_cast<int>(m);
             const T* f = frequencies + i;
-            bool anchored = true;
-            if constexpr (W == Waveform::Triangle)
-                anchored = triAnchorInc_ > 0.0 && triAnchorInc_ < 1.0
-                           && phaseOf(unitsOnGrid(triAnchorInc_)) == triAnchorInc_;
             MovingRange range;
-            const int done = (anchored && movingPiece(f, count, scale, range, du) && range.low != 0)
+            const int done = (movingPiece(f, count, scale, range, du) && range.low != 0)
                                  ? movingTablePiece<W>(out + i, count, f, du)
                                  : movingTableSamples<W>(out + i, count, f);
             if (special_) [[unlikely]]
@@ -3063,57 +3059,6 @@ private:
         }
     }
 
-    /// The normalization's anchor as processBlock() with frequencies reads it
-    /// (see updateTriNormAt()): its increment in units of the grid, its cell
-    /// of the lattice, and the normalization there and its change per unit.
-    struct MovingNorm
-    {
-        std::uint64_t anchor = 0;
-        std::uint64_t key = 0;
-        T base = T(4);
-        T slope = T(0);
-    };
-
-    [[nodiscard]] MovingNorm movingNorm() const noexcept
-    {
-        MovingNorm nr;
-        nr.anchor = unitsOnGrid(triAnchorInc_);
-        nr.key = triangleAnchorKey(triAnchorInc_);
-        nr.base = triAnchorNorm_;
-        nr.slope = triNormSlope_;
-        return nr;
-    }
-
-    /// MovingNorm for the PolyBLEP triangle: the decay and the kernel's
-    /// weight at the anchor, the change of each per unit and half its second
-    /// derivative per unit squared (see anchorTriDecay()).
-    struct MovingCurve : MovingNorm
-    {
-        bool decayed = false;   ///< The values below stand for the anchor (see anchorTriDecay()).
-        Phase ell = 1.0;
-        Phase ellSlope = 0.0;
-        Phase ellCurve = 0.0;
-        Phase blend = 0.0;
-        float blendSlope = 0.0f;
-        float blendCurve = 0.0f;
-        bool blendExact = false;
-    };
-
-    [[nodiscard]] MovingCurve movingCurve() const noexcept
-    {
-        MovingCurve nr;
-        static_cast<MovingNorm&>(nr) = movingNorm();
-        nr.decayed = triDecayInc_ == triAnchorInc_;
-        nr.ell = triAnchorEll_;
-        nr.ellSlope = static_cast<Phase>(triEllSlope_);
-        nr.ellCurve = static_cast<Phase>(triEllCurve_);
-        nr.blend = triAnchorBlend_;
-        nr.blendSlope = triBlendSlope_;
-        nr.blendCurve = triBlendCurve_;
-        nr.blendExact = triBlendExact_;
-        return nr;
-    }
-
     /**
      * @brief n samples of the PolyBLEP triangle at the units du from @p u on,
      *        as setFrequency() and getNextSample() make them: every increment
@@ -3125,15 +3070,12 @@ private:
      * the step into it (@p lag the units of the first's) takes the phase
      * over the edge, they are triangleCorners(), the sample after an edge
      * placed by the step into it (see stepUnits_). The normalization and
-     * the decay move with each increment as updateTriNormAt() moves them:
-     * the offset from the anchor in units is its offset in the per-sample
-     * formula (exact on the grid), and an increment in another cell of the
-     * lattice solves that cell's anchor. Returns the units after the n
-     * samples, @p norm the last normalization.
+     * the decay follow the exact increment of each sample. Returns the units
+     * after the n samples, @p norm the last normalization.
      */
     template <bool Single, class Tri>
     DSPARK_OSC_INLINE std::uint64_t movingTriangleRun(T* out, int n, std::uint64_t u, std::uint64_t lag,
-                                                      const std::uint64_t* du, Tri& tri, MovingCurve& nr,
+                                                      const std::uint64_t* du, Tri& tri,
                                                       T& norm) noexcept
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
@@ -3149,14 +3091,7 @@ private:
             run += d;
             const std::uint64_t next = run & kMask;
             const Phase inc = phaseOf(d);
-            const std::uint64_t key = triangleAnchorKey(inc);
-            if (key != nr.key) [[unlikely]]
-            {
-                solveTriangleAnchor(key);
-                nr = movingCurve();
-            }
-            const auto off = static_cast<std::int64_t>(d - nr.anchor);
-            norm = triNormNear(nr.base, nr.slope, static_cast<T>(off));
+            norm = static_cast<T>(detail::TriangleCurve::triangleCurveAt<false>(inc));
             // Next to the wrap or to the half cycle (where two increments
             // are at most a sixteenth of a cycle, both by the phase within a
             // half).
@@ -3167,16 +3102,10 @@ private:
             Phase shape = 0.0;
             if (nearEdge) [[unlikely]]
             {
-                if (!nr.decayed) [[unlikely]]
-                {
-                    anchorTriDecay();
-                    nr = movingCurve();
-                }
-                const auto at = static_cast<Phase>(off);
+                const Phase ell = detail::TriangleCurve::triangleCurveAt<true>(inc);
+                const Phase weight = detail::TriangleCurve::triangleBlendAt(inc, 1.0 / invSampleRate_);
                 triangleCorners<false>(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
-                                       triangleKernel(inc, triEllNear(nr.ell, nr.ellSlope, nr.ellCurve, at),
-                                                      triBlendNear(inc, at, nr.blend, nr.blendSlope, nr.blendCurve,
-                                                                   nr.blendExact)),
+                                       triangleKernel(inc, ell, weight),
                                        level, carry, raw, shape);
             }
             else
@@ -3207,7 +3136,7 @@ private:
     template <Waveform W, bool Pending, class Tri>
     DSPARK_OSC_INLINE int movingTableStretch(T* out, int k, int stop, std::uint64_t& u, std::uint64_t limit,
                                              const std::uint64_t* du, const T* slots, int lead, Tri& tri,
-                                             MovingNorm& nr, T& norm) noexcept
+                                             T& norm) noexcept
     {
         std::uint64_t run = u;
         int e = k;
@@ -3215,7 +3144,6 @@ private:
         {
             (void) lead;
             (void) tri;
-            (void) nr;
             (void) norm;
             const double delayScale = blepDelay_ * 0x1p-51;
             for (; e < stop; ++e)
@@ -3235,7 +3163,6 @@ private:
         else if constexpr (W == Waveform::Square)
         {
             (void) tri;
-            (void) nr;
             (void) norm;
             while (e < stop && run + du[e] < limit)
             {
@@ -3261,14 +3188,7 @@ private:
                 const std::uint64_t next = run + d;
                 if (next >= limit) break;
                 const Phase inc = phaseOf(d);
-                const std::uint64_t key = triangleAnchorKey(inc);
-                if (key != nr.key) [[unlikely]]
-                {
-                    solveTriangleAnchor(key);
-                    nr = movingNorm();
-                }
-                const auto off = static_cast<std::int64_t>(d - nr.anchor);
-                norm = triNormNear(nr.base, nr.slope, static_cast<T>(off));
+                norm = static_cast<T>(detail::TriangleCurve::triangleCurveAt<false>(inc));
                 T raw = level;
                 if constexpr (Pending) raw = level + slots[e - k];
                 out[e] = static_cast<T>(tri.step(inc, 1.0 - inc, static_cast<double>(raw))) * norm;
@@ -3299,7 +3219,6 @@ private:
         constexpr int kGroup = detail::kBlepGroup<T>;
         std::uint64_t u = phaseUnits_;
         TriangleRun tri(tri_);
-        MovingNorm nr = movingNorm();
         T norm = triNorm_;
         // Whether a sample here has queued corrections: what follows reads
         // the store in its own groups (see levelOverBlepStore()).
@@ -3314,7 +3233,7 @@ private:
                 const int head = corrHead_;
                 const int stop = std::min(count, k + (std::min(corrEnd_, kCorrHeadEnd) - head));
                 e = movingTableStretch<W, true>(out, k, stop, u, limit, du, corrBase() + head,
-                                                written ? head & (kGroup - 1) : 0, tri, nr, norm);
+                                                written ? head & (kGroup - 1) : 0, tri, norm);
                 if (e > k) advanceCorrections(e - k);
                 // The head reached where takeCorrection() settles the store:
                 // on from there. (A store with no slot left before it, which
@@ -3328,7 +3247,7 @@ private:
             }
             else
             {
-                e = movingTableStretch<W, false>(out, k, count, u, limit, du, nullptr, 0, tri, nr, norm);
+                e = movingTableStretch<W, false>(out, k, count, u, limit, du, nullptr, 0, tri, norm);
                 if (e == count) break;
             }
             if constexpr (W == Waveform::Triangle)
@@ -3346,7 +3265,6 @@ private:
             if constexpr (W == Waveform::Triangle)
             {
                 tri = TriangleRun(tri_);
-                nr = movingNorm();
                 norm = triNorm_;
             }
         }
@@ -3375,8 +3293,7 @@ private:
     /**
      * @brief processBlock() with frequencies for the PolyBLEP triangle.
      *
-     * A piece that movingPiece() takes, with a normalization anchored on the
-     * grid, goes by movingTriangleRun() where its increments all lie on one
+     * A piece goes by movingTriangleRun() where its increments all lie on one
      * side of kTriangleSingleInc (and the integrator is not to be aligned on
      * the way in); the others go through movingTriangleSamples().
      */
@@ -3391,9 +3308,7 @@ private:
             const int count = static_cast<int>(m);
             const T* f = frequencies + i;
             MovingRange range;
-            const bool anchored = triAnchorInc_ > 0.0 && triAnchorInc_ < 1.0
-                                  && phaseOf(unitsOnGrid(triAnchorInc_)) == triAnchorInc_;
-            if (!anchored || !movingPiece(f, count, scale, range, du) || range.low == 0) [[unlikely]]
+            if (!movingPiece(f, count, scale, range, du) || range.low == 0) [[unlikely]]
             {
                 movingTriangleSamples(out + i, m, f);
                 continue;
@@ -3405,13 +3320,12 @@ private:
                 continue;
             }
             TriangleRun tri(tri_);
-            MovingCurve nr = movingCurve();
             T norm = triNorm_;
             std::uint64_t u = phaseUnits_;
             // The step into the first sample (see stepUnits_).
             const std::uint64_t lag = stepUnits_;
-            u = single ? movingTriangleRun<true>(out + i, count, u, lag, du, tri, nr, norm)
-                       : movingTriangleRun<false>(out + i, count, u, lag, du, tri, nr, norm);
+            u = single ? movingTriangleRun<true>(out + i, count, u, lag, du, tri, norm)
+                       : movingTriangleRun<false>(out + i, count, u, lag, du, tri, norm);
             tri_.take(tri);
             phaseUnits_ = u;
             takeMovingLast(f[m - 1], du[m - 1]);
@@ -8232,22 +8146,6 @@ private:
      * over a half period of n samples starting at -p, the state reaches
      * p = q*(-p) + (1 - q) with q = leak^n, so p = (1 - q) / (1 + q).
      * (Using just 1 - q under-normalised the triangle by ~4 dB.)
-     *
-     * A pitch modulated every sample (vibrato, glide, a synthesizer voice)
-     * moves the increment every sample, and the exact form costs a std::exp
-     * each time. The increments are cut into cells of a fixed lattice, 512
-     * to an octave (see triangleAnchorKey()), and the peak is solved exactly
-     * at the middle of the cell an increment lies in, its anchor: within a
-     * cell, at most 0.098 % from the anchor, the first-order expansion of
-     * the normalization itself around it is used, in units of the grid. Its
-     * error is below 7e-8 of the value (the expansion of the peak, then
-     * divided, came to 2.4e-7), and it takes no division. The decay moves
-     * by its second-order expansion around the same anchor, within 2.2e-10
-     * of its value (the first order came to 2.8e-7 at half the rate), and
-     * the kernel's weight by the parabola anchorTriBlend() fits across the
-     * cell. The anchor depends on the increment alone, so the
-     * normalization, the decay and the weight at an increment are the same
-     * whatever pitches came before it.
      */
     DSPARK_OSC_INLINE void updateTriNormAt(Phase inc, bool decay) noexcept
     {
@@ -8257,10 +8155,7 @@ private:
         if (decay) triKept_ = false;
         if (inc > 0.0 && inc < 1.0)
         {
-            const std::uint64_t key = triangleAnchorKey(inc);
-            if (key != triangleAnchorKey(triAnchorInc_)) [[unlikely]] solveTriangleAnchor(key);
-            triNorm_ = triNormNear(triAnchorNorm_, triNormSlope_,
-                                   static_cast<T>((inc - triAnchorInc_) * kGridUnits));
+            triNorm_ = static_cast<T>(detail::TriangleCurve::triangleCurveAt<false>(inc));
         }
         else
         {
@@ -8268,50 +8163,26 @@ private:
         }
     }
 
-    /// The cell of the anchors' lattice an increment lies in: its sign,
-    /// exponent and first nine bits of mantissa, 512 cells to an octave
-    /// (see updateTriNormAt()).
-    static constexpr int kTriAnchorShift = 43;
-    /** @brief The cell of the lattice the increment @p inc lies in. */
-    [[nodiscard]] static DSPARK_OSC_INLINE std::uint64_t triangleAnchorKey(Phase inc) noexcept
-    {
-        return std::bit_cast<std::uint64_t>(inc) >> kTriAnchorShift;
-    }
-
-    /** @brief The anchor of the cell @p key: its middle (on the phase grid
-     *         for every increment above 2^-42). */
-    [[nodiscard]] static Phase triangleAnchorAt(std::uint64_t key) noexcept
-    {
-        return std::bit_cast<Phase>((key << kTriAnchorShift) | (std::uint64_t(1) << (kTriAnchorShift - 1)));
-    }
-
-    /** @brief What updateTriNormAt(@p inc, false) leaves, after a block that
-     *         moved the normalization along the anchor to @p norm at that
-     *         increment (within the anchor's cell). */
+    /// Keep a block's last increment and normalization.
     void keepTriNorm(Phase inc, T norm) noexcept
     {
         triNormInc_ = inc;
         triNorm_ = norm;
     }
 
-    /** @brief The PolyBLEP triangle's decay and its kernel's weight at the
-     *         increment the normalization stands for (triNormInc_, within
-     *         the anchor's cell), what the kernel takes (see
-     *         freshTriDecay()). */
+    /// Update the kernel for the latest pitch at the first corner that needs it.
     DSPARK_NOINLINE void updateTriDecay() noexcept
     {
         const Phase inc = triNormInc_;
         if (inc > 0.0 && inc < 1.0)
         {
-            if (triDecayInc_ != triAnchorInc_) anchorTriDecay();
-            const Phase off = (inc - triAnchorInc_) * kGridUnits;
-            triEll_ = triEllNear(triAnchorEll_, static_cast<Phase>(triEllSlope_), static_cast<Phase>(triEllCurve_),
-                                 off);
-            triBlend_ = triBlendNear(inc, off, triAnchorBlend_, triBlendSlope_, triBlendCurve_, triBlendExact_);
+            triEll_ = detail::TriangleCurve::triangleCurveAt<true>(inc);
+            triBlend_ = detail::TriangleCurve::triangleBlendAt(inc, 1.0 / invSampleRate_);
         }
         else
         {
             triEll_ = 1.0;
+            triBlend_ = 0.0;
         }
     }
 
@@ -8325,41 +8196,6 @@ private:
         if (!triKept_) [[unlikely]] updateTriDecay();
     }
 
-    /** @brief The kernel's weight at the increment @p inc, @p off units of
-     *         the grid from the anchor: @p base there moved on by @p slope a
-     *         unit and @p curve a unit squared (see triEllNear()), or, where
-     *         the weight is not smooth across the anchor's cell (@p exact,
-     *         see anchorTriBlend()), triangleBlendAt() itself. */
-    [[nodiscard]] Phase triBlendNear(Phase inc, Phase off, Phase base, float slope, float curve,
-                                     bool exact) const noexcept
-    {
-        if (exact) [[unlikely]]
-            return triangleBlendAt(inc, 1.0 / invSampleRate_);
-        return triEllNear(base, static_cast<Phase>(slope), static_cast<Phase>(curve), off);
-    }
-
-    /** @brief The normalization @p base at the anchor moved on by @p off
-     *         units of the grid at @p slope a unit, the product rounded on
-     *         its own (one formula for every path). */
-    static DSPARK_OSC_INLINE T triNormNear(T base, T slope, T off) noexcept
-    {
-        T change = slope * off;
-        DSPARK_OSC_ROUNDED(change);
-        return base + change;
-    }
-
-    /** @brief triNormNear() for the decay, to second order: @p base at the
-     *         anchor moved on by @p off units at @p slope a unit and
-     *         @p curve a unit squared, each product rounded on its own. */
-    static DSPARK_OSC_INLINE Phase triEllNear(Phase base, Phase slope, Phase curve, Phase off) noexcept
-    {
-        Phase bend = curve * off;
-        DSPARK_OSC_ROUNDED(bend);
-        Phase change = off * (slope + bend);
-        DSPARK_OSC_ROUNDED(change);
-        return base + change;
-    }
-
     /** @brief The integrator's exact steady-state peak at the increment the
      *         normalization was last worked out for (the seed of
      *         seedTriangle()). */
@@ -8369,167 +8205,6 @@ private:
         if (!(inc > 0.0 && inc < 1.0)) return 0.25;
         const Phase q = std::exp(0.5 * std::log1p(-inc) / inc);
         return (1.0 - q) / (1.0 + q);
-    }
-
-    /**
-     * @brief The weight of the triangular kernel 1 - |t| beside the parabolic
-     *        one 3/4 (1 - t^2) in the PolyBLEP triangle's smoothing at the
-     *        increment @p inc and the rate @p sampleRate (see
-     *        triangleCorners()).
-     *
-     * The harmonics above half the rate fold back, and the lowest one that
-     * lands at or below 20 kHz is the loudest line between the harmonics.
-     * At f times the rate the parabolic kernel passes
-     * P = 3 (sin x - x cos x) / x^3 of a harmonic (x = 2 pi f), below zero
-     * from f = 0.715 to 1.229, and the triangular one T = sinc^2 f, never
-     * below zero: where that harmonic lies in between, the weight
-     * P / (P - T) puts the mixture's zero on it, and elsewhere the parabolic
-     * kernel alone passes less. From 6.5 to 18.5 kHz at 44.1 and 48 kHz this
-     * lowers the worst line by up to 42 dB against the parabolic kernel
-     * alone. The weight jumps where a harmonic's alias crosses 20 kHz.
-     */
-    [[nodiscard]] static Phase triangleBlendAt(Phase inc, double sampleRate) noexcept
-    {
-        if (!(inc > 0.0 && inc < 0.5)) return 0.0;
-        const Phase low = std::max(0.5, 1.0 - 20000.0 / sampleRate);
-        const Phase k = triangleBlendHarmonic(inc, sampleRate);
-        const Phase f = k * inc;
-        // Past 2 - low the next harmonic in the band lies past f = 1.5.
-        if (!(f > 0.7 && f <= 2.0 - low)) return 0.0;
-        const Phase half = pi<Phase> * f;
-        const Phase s = std::sin(half), c = std::cos(half);
-        const Phase x = 2.0 * half;
-        const Phase par = 3.0 * (2.0 * s * c - x * (1.0 - 2.0 * s * s)) / (x * x * x);
-        if (!(par < 0.0)) return 0.0;
-        const Phase sincF = s / half;
-        return par / (par - sincF * sincF);
-    }
-
-    /** @brief The harmonic whose alias triangleBlendAt() puts the
-     *         mixture's zero on at the increment @p inc (in (0, 0.5)) and
-     *         the rate @p sampleRate: the lowest odd one from f = low on,
-     *         which folds back to 20 kHz or below from there to 2 - low (to
-     *         the whole band under 40 kHz). */
-    [[nodiscard]] static Phase triangleBlendHarmonic(Phase inc, double sampleRate) noexcept
-    {
-        const Phase low = std::max(0.5, 1.0 - 20000.0 / sampleRate);
-        Phase k = std::ceil(low / inc);
-        if (std::fmod(k, 2.0) == 0.0) k += 1.0;   // the triangle's harmonics are odd
-        return k;
-    }
-
-    /// For the leak 1 - inc of a sample: lnQ, the logarithm of what it
-    /// leaves of the state over half a cycle, ln(1 - inc) / (2 inc), and
-    /// dLnQ, its derivative with respect to the increment.
-    struct LeakLogs
-    {
-        Phase lnQ = 0.0;
-        Phase dLnQ = 0.0;
-    };
-
-    [[nodiscard]] static LeakLogs triangleLeakLogs(Phase inc) noexcept
-    {
-        LeakLogs logs;
-        logs.lnQ = 0.5 * std::log1p(-inc) / inc;
-        logs.dLnQ = 0.5 * (-inc / (1.0 - inc) - std::log1p(-inc)) / (inc * inc);
-        return logs;
-    }
-
-    /** @brief The integrator's exact steady-state peak at the anchor of the
-     *         cell @p key, which becomes the anchor of updateTriNorm()'s
-     *         update: the normalization there and its change per unit of the
-     *         grid. The curve's decay and its kernel's weight there are
-     *         worked out when a sample next to a corner first needs them (see
-     *         anchorTriDecay()): a glide crosses many cells between two
-     *         corners. */
-    DSPARK_NOINLINE void solveTriangleAnchor(std::uint64_t key) noexcept
-    {
-        const Phase inc = triangleAnchorAt(key);
-        const LeakLogs logs = triangleLeakLogs(inc);
-        const Phase lnQ = logs.lnQ, dLnQ = logs.dLnQ;
-        const Phase q = std::exp(lnQ);
-        const Phase expectedPeak = (1.0 - q) / (1.0 + q);
-        triAnchorInc_ = inc;
-        // dp/dinc = dp/dq * q * dlnQ/dinc
-        const Phase peakSlope = -2.0 / ((1.0 + q) * (1.0 + q)) * q * dLnQ;
-        // d(1/p)/dinc = -(dp/dinc) / p^2, per unit of the grid.
-        const bool held = expectedPeak > 0.001;
-        triAnchorNorm_ = held ? static_cast<T>(1.0 / expectedPeak) : T(4);
-        triNormSlope_ = held ? static_cast<T>(-peakSlope / (expectedPeak * expectedPeak) * (1.0 / kGridUnits))
-                             : T(0);
-    }
-
-    /**
-     * @brief The PolyBLEP triangle's decay -ln(1 - inc) / inc at the anchor
-     *        (triAnchorInc_), its change per unit of the grid and half its
-     *        second derivative per unit squared, and its kernel's weight
-     *        there (see anchorTriBlend()): out of line, once a cell, for the
-     *        first sample next to a corner in it (see updateTriDecay()).
-     *
-     * The change and the curvature are kept in single precision: their
-     * rounding moves the decay by 2.1e-11 of its value at most, under the
-     * 2e-10 of the expansion itself (see Oscillator_instances_stay_small).
-     */
-    DSPARK_NOINLINE void anchorTriDecay() noexcept
-    {
-        const Phase inc = triAnchorInc_;
-        const LeakLogs logs = triangleLeakLogs(inc);
-        const Phase lnQ = logs.lnQ, dLnQ = logs.dLnQ;
-        triDecayInc_ = inc;
-        // ell = -2 ln q (exactly the quotient -ln(1 - inc) / inc), and its
-        // derivative -2 dlnQ.
-        triAnchorEll_ = -2.0 * lnQ;
-        triEllSlope_ = static_cast<float>(-2.0 * dLnQ * (1.0 / kGridUnits));
-        // inc ell = -ln(1 - inc) gives ell' = (1 / (1 - inc) - ell) / inc and
-        // ell'' = (1 / (1 - inc)^2 - 2 ell') / inc.
-        const Phase leak = 1.0 - inc;
-        triEllCurve_ = static_cast<float>(0.5 * (1.0 / (leak * leak) + 4.0 * dLnQ) / (inc * kGridUnits * kGridUnits));
-        anchorTriBlend(inc);
-    }
-
-    /**
-     * @brief The kernel's weight (triangleBlendAt()) at the anchor @p mid of
-     *        its cell, and its change per unit of the grid and half its
-     *        second derivative per unit squared there: the parabola through
-     *        its values at the cell's ends and middle (see triBlendNear()).
-     *
-     * The weight puts the mixture's zero on one harmonic's alias, and jumps
-     * where that harmonic changes; where it changes inside the cell, or
-     * where the weight is zero at one or two of the three points (an edge
-     * of the band where it applies), each increment of the cell works the
-     * weight out itself (9 to 17 cells of some 1700
-     * from 2 to 20 kHz at 44.1, 48 and 96 kHz). Elsewhere the parabola lies
-     * within 8.8e-9 of the weight at every increment of the cell there, and
-     * moves the loudest line between the harmonics by under 2e-6 dB; the
-     * weight of the anchor itself at every increment of the cell (as a
-     * moving pitch took it before, from an anchor up to 0.1 % away) raised
-     * that line by up to 14 dB.
-     */
-    void anchorTriBlend(Phase mid) noexcept
-    {
-        const double rate = 1.0 / invSampleRate_;
-        const std::uint64_t key = triangleAnchorKey(mid);
-        const Phase lo = std::bit_cast<Phase>(key << kTriAnchorShift);
-        const Phase hi = std::bit_cast<Phase>((key + 1) << kTriAnchorShift) - 1.0 / kGridUnits;
-        const Phase low = triangleBlendAt(lo, rate);
-        const Phase here = triangleBlendAt(mid, rate);
-        const Phase high = triangleBlendAt(hi, rate);
-        triAnchorBlend_ = here;
-        const int zeros = (low == 0.0 ? 1 : 0) + (here == 0.0 ? 1 : 0) + (high == 0.0 ? 1 : 0);
-        // The harmonic falls as the increment rises: equal at both ends, it
-        // holds across the cell.
-        triBlendExact_ = triangleBlendHarmonic(lo, rate) != triangleBlendHarmonic(hi, rate)
-                         || (zeros != 0 && zeros != 3);
-        if (triBlendExact_)
-        {
-            triBlendSlope_ = 0.0f;
-            triBlendCurve_ = 0.0f;
-            return;
-        }
-        // Half the cell in units (the last point lies one unit short of it).
-        const Phase units = (mid - lo) * kGridUnits;
-        triBlendSlope_ = static_cast<float>((high - low) / (2.0 * units));
-        triBlendCurve_ = static_cast<float>((high - 2.0 * here + low) / (2.0 * units * units));
     }
 
     // Read or written on every sample: together at the front of the object,
@@ -8594,17 +8269,7 @@ private:
     double   invSampleRate_ = 1.0 / 48000.0;
     T        nyquist_    = T(24000);
     T        frequency_  = T(440);
-    T        triAnchorNorm_ = T(4);  ///< The normalization at triAnchorInc_.
-    T        triNormSlope_ = T(0);   ///< Its change per unit of the grid.
     Phase    triNormInc_ = -1.0;     ///< Increment the tri norm was computed for (cache key).
-    Phase    triAnchorInc_ = -1.0;   ///< Increment the peak was last solved exactly at: the middle of its cell (see triangleAnchorKey()).
-    Phase    triAnchorEll_ = 1.0;    ///< The PolyBLEP triangle's decay at triAnchorInc_ (see anchorTriDecay()).
-    float    triEllSlope_ = 0.0f;    ///< Its change per unit of the grid.
-    float    triEllCurve_ = 0.0f;    ///< Half its second derivative per unit squared.
-    Phase    triDecayInc_ = -1.0;    ///< The anchor triAnchorEll_ to triBlendCurve_ stand for (see anchorTriDecay()).
-    Phase    triAnchorBlend_ = 0.0;  ///< triangleBlendAt() at triAnchorInc_ (see anchorTriBlend()).
-    float    triBlendSlope_ = 0.0f;  ///< Its change per unit of the grid.
-    float    triBlendCurve_ = 0.0f;  ///< Half its second derivative per unit squared.
     Phase    blepDelay_  = 0.0;      ///< MinBlepTable::dcDelay(), cached by prepare().
     Phase    perCycleInc_ = -1.0;    ///< Increment perCycle_ was computed for (cache key).
     Phase    perCycle_   = 0.0;      ///< 1 / increment (see samplesPerCycle()).
@@ -8619,7 +8284,6 @@ private:
     bool     harmOdd_    = false;    ///< The harmonics summed are the odd ones (see harmonicOdd()).
     bool     harmSlowPass_ = false;  ///< Some harmonic is kept in the kernel's second form.
     bool     lineShape_  = false;    ///< The Triangle is drawn as straight segments (see setTriangleShape()).
-    bool     triBlendExact_ = false; ///< Each increment of the anchor's cell works the weight out itself (see anchorTriBlend()).
     bool     syncOn_     = false;    ///< Hard sync is on (see setSyncRatio()).
     std::uint8_t harmCount_ = 0;     ///< Terms summed.
     std::uint8_t harmFastSlots_ = 0; ///< Harmonics of the plain recurrence (its slots in use).

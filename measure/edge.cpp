@@ -422,7 +422,7 @@ namespace frequency_test {
 using Curve = dspark::detail::TriangleCurve;
 using U = std::uint64_t;
 bool check() {
-    U comparisons = 0, differences = 0;
+    U comparisons = 0, differences = 0, samples = 0, shared = 0, same = 0;
     for (U j = 0; j < 65536; ++j) {
         const double rate = j < 4 ? (j == 0 ? 40000.0 : j == 1 ? 44100.0 : j == 2 ? 48000.0 : 96000.0)
                                   : 32000.0 + static_cast<double>(j) * 13.193417;
@@ -445,7 +445,45 @@ bool check() {
             differences += Curve::triangleCurveAt<true>(d) != Curve::gridAt<true>(step, d);
             comparisons += 2;
         }
+        // Sample both sides of a candidate interval and its interior.
+        // Include the odd-harmonic thresholds and the weight table ends.
+        const U top = U(1) << 51;
+        const auto onGrid = [](double d) noexcept {
+            return static_cast<U>(d * 0x1p52);
+        };
+        for (const U center : { random, top, U(1), U(j % 256) << 43,
+                                onGrid(band.low / 3.0), onGrid(band.low / 5.0), onGrid(band.low / 11.0),
+                                onGrid(0.7 / 3.0), onGrid(1.25 / 3.0), onGrid((2.0 - band.low) / 3.0) })
+        {
+            for (const U delta : { U(0), U(1), U(9), random >> 9 })
+            {
+                const U start = center > delta ? center - delta : U(0);
+                const U stop = std::min(top, center + delta);
+                const auto phase = [](U v) noexcept { return static_cast<double>(v) * 0x1p-52; };
+                Curve::Interval span;
+                const bool valid = Curve::share(span, phase(start), phase(stop), band);
+                const bool pitch = Curve::rowFor(start) == Curve::rowFor(stop);
+                for (const U position : {start, start + (stop-start)/4, (stop+start)/2,
+                                         stop - (stop-start)/4, stop})
+                {
+                    const double value = phase(position);
+                    if (valid)
+                        differences += Curve::weightIn(value, span) != Curve::triangleBlendAt(value, band);
+                    if (pitch)
+                    {
+                        differences += Curve::inRow<false>(Curve::rowFor(start), value) != Curve::triangleCurveAt<false>(value);
+                        differences += Curve::inRow<true>(Curve::rowFor(start), value) != Curve::triangleCurveAt<true>(value);
+                    }
+                    samples += 1;
+                    shared += valid;
+                    same += pitch;
+                }
+            }
+        }
     }
+    std::printf("SHARED samples %llu blend %llu pitch %llu\n", static_cast<unsigned long long>(samples),
+                static_cast<unsigned long long>(shared), static_cast<unsigned long long>(same));
+    if (shared == 0 || same == 0 || samples != 13107200) return false;
     std::printf("BOUNDARY %llu differences %llu\n", static_cast<unsigned long long>(comparisons),
                 static_cast<unsigned long long>(differences));
     return differences == 0;

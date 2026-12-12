@@ -1260,7 +1260,8 @@ private:
      * which works the kernel out whole, and not in a sample that needs one
      * of the two sums. */
     template <bool MayStop = false>
-    [[nodiscard]] static DSPARK_OSC_INLINE TriangleKernel triangleKernel(Phase inc, Phase ell, Phase blend) noexcept
+    [[nodiscard]] static DSPARK_OSC_INLINE TriangleKernel triangleKernel(Phase inc, Phase ell, Phase blend,
+                                                                          [[maybe_unused]] int row = -1) noexcept
     {
         TriangleKernel kn;
         const Phase lam = ell * inc;
@@ -1271,7 +1272,12 @@ private:
         DSPARK_OSC_ROUNDED(first);
         Phase square = lead * lam;
         DSPARK_OSC_ROUNDED(square);
+#if DSPARK_DRIVE
+        if (row < 0) row = std::min(static_cast<int>(inc * 64.0), 31);
+        Phase k0 = detail::TriangleCurve::driveAt(row, inc, blend);
+#else
         Phase k0 = ell * (1.0 - inc) * lam * triangleMoment(lam * lam, blend);
+#endif
         DSPARK_OSC_ROUNDED(k0);
         kn.lam = lam;
         kn.lead = first;
@@ -1302,7 +1308,12 @@ private:
         DSPARK_OSC_ROUNDED(tail);
         Phase square = lead * lam;
         DSPARK_OSC_ROUNDED(square);
+#if DSPARK_DRIVE
+        const int row = std::min(static_cast<int>(inc * 64.0), 31);
+        Phase k0 = detail::TriangleCurve::driveAt(row, inc, blend);
+#else
         Phase k0 = ell * (1.0 - inc) * lam * triangleMoment(lam * lam, blend);
+#endif
         DSPARK_OSC_ROUNDED(k0);
         kept.after = square - tail;
         kept.before = -(square + tail);
@@ -3098,10 +3109,11 @@ private:
      * the decay follow the exact increment of each sample. Returns the units
      * after the n samples, @p norm the last normalization.
      */
-    template <bool Single, class Tri>
+    template <bool Single, bool Shared, class Tri>
     DSPARK_OSC_INLINE std::uint64_t movingTriangleRun(T* out, int n, std::uint64_t u, std::uint64_t lag,
                                                       const std::uint64_t* du, Tri& tri,
-                                                      T& norm) noexcept
+                                                      T& norm, [[maybe_unused]] int common,
+                                                      [[maybe_unused]] const detail::TriangleCurve::Interval& mix) noexcept
     {
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         constexpr std::uint64_t kHalf = kCycleUnits / 2;
@@ -3116,11 +3128,8 @@ private:
             run += d;
             const std::uint64_t next = run & kMask;
             const Phase inc = phaseOf(d);
-#if DSPARK_STEP_KEY
-            norm = static_cast<T>(detail::TriangleCurve::gridAt<false>(d, inc));
-#else
-            norm = static_cast<T>(detail::TriangleCurve::triangleCurveAt<false>(inc));
-#endif
+            const int row = Shared ? common : detail::TriangleCurve::rowFor(d);
+            norm = static_cast<T>(detail::TriangleCurve::inRow<false>(row, inc));
             // Next to the wrap or to the half cycle (where two increments
             // are at most a sixteenth of a cycle, both by the phase within a
             // half).
@@ -3131,18 +3140,11 @@ private:
             Phase shape = 0.0;
             if (nearEdge) [[unlikely]]
             {
-#if DSPARK_STEP_KEY
-                const Phase ell = detail::TriangleCurve::gridAt<true>(d, inc);
-#else
-                const Phase ell = detail::TriangleCurve::triangleCurveAt<true>(inc);
-#endif
-#if DSPARK_FOLD
-                const Phase weight = detail::TriangleCurve::triangleBlendAt(inc, triBand_);
-#else
-                const Phase weight = detail::TriangleCurve::triangleBlendAt(inc, 1.0 / invSampleRate_);
-#endif
+                const Phase ell = detail::TriangleCurve::inRow<true>(row, inc);
+                const Phase weight = Shared && DSPARK_PIECE == 2 ? detail::TriangleCurve::weightIn(inc, mix)
+                                                               : detail::TriangleCurve::triangleBlendAt(inc, triBand_);
                 triangleCorners<false>(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
-                                       triangleKernel(inc, ell, weight),
+                                       triangleKernel(inc, ell, weight, row),
                                        level, carry, raw, shape);
             }
             else
@@ -3365,8 +3367,18 @@ private:
             std::uint64_t u = phaseUnits_;
             // The step into the first sample (see stepUnits_).
             const std::uint64_t lag = stepUnits_;
-            u = single ? movingTriangleRun<true>(out + i, count, u, lag, du, tri, norm)
-                       : movingTriangleRun<false>(out + i, count, u, lag, du, tri, norm);
+            detail::TriangleCurve::Interval mix;
+#if DSPARK_PIECE
+            const int row = detail::TriangleCurve::rowFor(range.low);
+            if (row == detail::TriangleCurve::rowFor(range.high)
+                && (DSPARK_PIECE != 2 || detail::TriangleCurve::share(mix, phaseOf(range.low),
+                                                                      phaseOf(range.high), triBand_)))
+                u = single ? movingTriangleRun<true, true>(out + i, count, u, lag, du, tri, norm, row, mix)
+                           : movingTriangleRun<false, true>(out + i, count, u, lag, du, tri, norm, row, mix);
+            else
+#endif
+                u = single ? movingTriangleRun<true, false>(out + i, count, u, lag, du, tri, norm, 0, mix)
+                           : movingTriangleRun<false, false>(out + i, count, u, lag, du, tri, norm, 0, mix);
             tri_.take(tri);
             phaseUnits_ = u;
             takeMovingLast(f[m - 1], du[m - 1]);

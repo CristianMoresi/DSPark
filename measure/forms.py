@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and vary the incoming pulse step."""
+"""Check the width calculation and the pulse reader independently."""
 import json
 from pathlib import Path
 import shutil

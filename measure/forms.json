@@ -1,120 +1,92 @@
 {
   "cold": [
     [
-      "            case Waveform::Square:\n                if (n != 0) stepInc_ = phaseInc_;\n                renderPolyOf<Waveform::Square>(out, n);\n                break;",
-      "            case Waveform::Square:   renderPolyOf<Waveform::Square>(out, n); break;"
-    ],
-    [
-      "                q = polyZone(fallingEdge(), level);\n                stepInc_ = inc;",
-      "                q = polyZone(fallingEdge(), level);"
-    ],
-    [
-      "        if (path == kPathPoly)\n        {",
-      "        if (path == kPathPoly)\n        {\n            if (numSamples != 0) stepInc_ = phaseInc_;"
+      "        refreshEdgeUnits();\n        // The fall can now be within a step of the phase, even when\n        // neither old edge was. Use the actual step into this sample.\n        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);",
+      "        // A clamped float width lies on the phase grid. Only the\n        // waveform sets the quiet reach and it has not changed.\n        if constexpr (std::is_same_v<T, float>) edgeUnits_ = unitsOnGrid(static_cast<Phase>(w));\n        else edgeUnits_ = fallingEdgeUnits();\n        // The fall can now be within a step of the phase, even when\n        // neither old edge was. Use the actual step into this sample.\n        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);\n        if (!syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) return;"
     ]
   ],
   "gate": [
     [
-      "        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);",
-      "        if (stepWatch_ && steadyInc_ != phaseInc_) watchStep(steadyInc_);"
+      "        refreshEdgeUnits();\n        // The fall can now be within a step of the phase, even when\n        // neither old edge was. Use the actual step into this sample.\n        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);",
+      "        refreshEdgeUnits();"
     ],
     [
       "        if constexpr (W == Waveform::Square) stepInc_ = inc;",
-      "        if constexpr (W == Waveform::Square) steadyInc_ = inc;"
+      "        if constexpr (W == Waveform::Square)\n        {\n            const Phase in = stepInc_;\n            stepInc_ = inc;\n            return stepValue<W>(ph, inc, in, pulseWidth_, pulseDc_);\n        }"
     ],
     [
       "                if (n != 0) stepInc_ = phaseInc_;",
-      "                if (n != 0) steadyInc_ = phaseInc_;"
+      "                if (n == 0) return;\n                if (stepInc_ != phaseInc_)\n                {\n                    out[0] = plainSample<Waveform::Square>();\n                    if (n == 1) return;\n                    ++out;\n                    --n;\n                }"
     ],
     [
       "                q = polyZone(fallingEdge(), level);\n                stepInc_ = inc;",
-      "                q = polyZone(fallingEdge(), level);\n                steadyInc_ = inc;"
+      "                if (stepInc_ != inc) return 0;\n                q = polyZone(fallingEdge(), level);"
     ],
     [
-      "        if constexpr (W == Waveform::Square)\n            if (n != 0) stepInc_ = phaseInc_;",
-      "        if constexpr (W == Waveform::Square)\n            if (n != 0) steadyInc_ = phaseInc_;"
+      "                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }",
+      "                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }\n            else if constexpr (W == Waveform::Square)\n            {\n                // A NaN keeps the requested pitch. The incoming step\n                // can still belong to an earlier one on the first sample.\n                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }"
     ],
     [
-      "    {\n        if (!syncOn_) stepInc_ = phaseInc_;",
-      "    {"
+      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {",
+      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {\n        if constexpr (W == Waveform::Square)\n            if (n == 0) return;"
+    ],
+    [
+      "    {\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = phaseInc_;",
+      "    {\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = W == Waveform::Square ? stepInc_ : phaseInc_;"
+    ],
+    [
+      "        // it, and the pulse on Apple's cores ran up to a third slower).\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = phaseInc_;",
+      "        // it, and the pulse on Apple's cores ran up to a third slower).\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = W == Waveform::Square ? stepInc_ : phaseInc_;"
+    ],
+    [
+      "        stepWatch_ = poly && plain;",
+      "        // The pulse carries its last step into the reader at every width.\n        stepWatch_ = poly && plain && waveform_ != Waveform::Square;"
     ],
     [
       "        if (waveform_ != Waveform::Square) stepInc_ = held;",
-      "        stepInc_ = waveform_ == Waveform::Square ? steadyInc_ : held;"
-    ],
-    [
-      "            case Waveform::Square:\n                stepInc_ = inc;",
-      "            case Waveform::Square:\n                steadyInc_ = inc;"
-    ],
-    [
-      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
-      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
-    ],
-    [
-      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
-      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
-    ],
-    [
-      "    /// within its size). In the free PolyBLEP pulse every sample keeps\n    /// its own step, since a width change can put the edge anywhere.\n    /// For other free waves holdStep() writes it only while needed.\n    /// Under hard sync with PolyBLEP this slot holds the correction",
-      "    /// within its size): the increment of the last step while stepPending_\n    /// (see holdStep()), which only stands without hard sync and is written\n    /// before it is read; and under hard sync and its PolyBLEP the correction"
-    ],
-    [
-      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.",
-      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.\n    // The free PolyBLEP pulse needs no crossing count. It keeps the\n    // last step here for a fall repositioned by the width control."
+      "        stepInc_ = held;"
     ]
   ],
   "whole": [
     [
-      "        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);",
-      "        if (stepWatch_ && steadyInc_ != phaseInc_) watchStep(steadyInc_);"
+      "        refreshEdgeUnits();\n        // The fall can now be within a step of the phase, even when\n        // neither old edge was. Use the actual step into this sample.\n        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);",
+      "        // A clamped float width lies on the phase grid. Only the\n        // waveform sets the quiet reach and it has not changed.\n        if constexpr (std::is_same_v<T, float>) edgeUnits_ = unitsOnGrid(static_cast<Phase>(w));\n        else edgeUnits_ = fallingEdgeUnits();\n        if (!syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) return;"
     ],
     [
       "        if constexpr (W == Waveform::Square) stepInc_ = inc;",
-      "        if constexpr (W == Waveform::Square) steadyInc_ = inc;"
+      "        if constexpr (W == Waveform::Square)\n        {\n            const Phase in = stepInc_;\n            stepInc_ = inc;\n            return stepValue<W>(ph, inc, in, pulseWidth_, pulseDc_);\n        }"
     ],
     [
-      "            case Waveform::Square:\n                if (n != 0) stepInc_ = phaseInc_;\n                renderPolyOf<Waveform::Square>(out, n);\n                break;",
-      "            case Waveform::Square:   renderPolyOf<Waveform::Square>(out, n); break;"
+      "                if (n != 0) stepInc_ = phaseInc_;",
+      "                if (n == 0) return;\n                if (stepInc_ != phaseInc_)\n                {\n                    out[0] = plainSample<Waveform::Square>();\n                    if (n == 1) return;\n                    ++out;\n                    --n;\n                }"
     ],
     [
       "                q = polyZone(fallingEdge(), level);\n                stepInc_ = inc;",
-      "                q = polyZone(fallingEdge(), level);"
+      "                if (stepInc_ != inc) return 0;\n                q = polyZone(fallingEdge(), level);"
     ],
     [
-      "        if (path == kPathPoly)\n        {",
-      "        if (path == kPathPoly)\n        {\n            if (numSamples != 0) steadyInc_ = phaseInc_;"
+      "                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }",
+      "                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }\n            else if constexpr (W == Waveform::Square)\n            {\n                // A NaN keeps the requested pitch. The incoming step\n                // can still belong to an earlier one on the first sample.\n                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }"
     ],
     [
-      "        if constexpr (W == Waveform::Square)\n            if (n != 0) stepInc_ = phaseInc_;",
-      "        if constexpr (W == Waveform::Square)\n            if (n != 0) steadyInc_ = phaseInc_;"
+      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {",
+      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {\n        if constexpr (W == Waveform::Square)\n            if (n == 0) return;"
     ],
     [
-      "    {\n        if (!syncOn_) stepInc_ = phaseInc_;",
-      "    {"
+      "    {\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = phaseInc_;",
+      "    {\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = W == Waveform::Square ? stepInc_ : phaseInc_;"
+    ],
+    [
+      "        // it, and the pulse on Apple's cores ran up to a third slower).\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = phaseInc_;",
+      "        // it, and the pulse on Apple's cores ran up to a third slower).\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = W == Waveform::Square ? stepInc_ : phaseInc_;"
+    ],
+    [
+      "        stepWatch_ = poly && plain;",
+      "        // The pulse carries its last step into the reader at every width.\n        stepWatch_ = poly && plain && waveform_ != Waveform::Square;"
     ],
     [
       "        if (waveform_ != Waveform::Square) stepInc_ = held;",
-      "        stepInc_ = waveform_ == Waveform::Square ? steadyInc_ : held;"
-    ],
-    [
-      "            case Waveform::Square:\n                stepInc_ = inc;",
-      "            case Waveform::Square:\n                steadyInc_ = inc;"
-    ],
-    [
-      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
-      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
-    ],
-    [
-      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
-      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
-    ],
-    [
-      "    /// within its size). In the free PolyBLEP pulse every sample keeps\n    /// its own step, since a width change can put the edge anywhere.\n    /// For other free waves holdStep() writes it only while needed.\n    /// Under hard sync with PolyBLEP this slot holds the correction",
-      "    /// within its size): the increment of the last step while stepPending_\n    /// (see holdStep()), which only stands without hard sync and is written\n    /// before it is read; and under hard sync and its PolyBLEP the correction"
-    ],
-    [
-      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.",
-      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.\n    // The free PolyBLEP pulse needs no crossing count. It keeps the\n    // last step here for a fall repositioned by the width control."
+      "        stepInc_ = held;"
     ]
   ]
 }

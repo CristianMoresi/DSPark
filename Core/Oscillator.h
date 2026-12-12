@@ -1623,7 +1623,7 @@ private:
             const Phase q = 1.0 - past;
             const Phase x = kn.lam * q;
             const Phase x2 = x * x;
-            const Phase p4 = trianglePhi4<true>(x, x2);
+            const Phase p4 = trianglePhi4<true>(x, x2, inc);
             // phi1 (the product by a half is exact).
             const Phase p1Low = 1.0 + 0.5 * x;
             const Phase p1Mid = p1Low + x2 * (1.0 / 6.0);
@@ -1644,16 +1644,17 @@ private:
             DSPARK_OSC_ROUNDED(d);
             carry = d;
             const Phase x = -(kn.lam * d);
-            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4<false>(x, x * x));
+            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4<false>(x, x * x, inc));
         }
         shape = level * corner;
     }
 
+#if DSPARK_EDGES == 0
     /// Interpolate phi4 on each side of the corner separately at
     /// the Chebyshev roots on [-ln 2, 0] and [0, ln 2]. The polynomial
     /// on the positive side also gives phi1 for the integrator drive.
     template <bool After>
-    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2) noexcept
+    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2, Phase) noexcept
     {
 #if DSPARK_ARC_MODE == 1
         constexpr Phase c0 = After ? 0x1.555555e27a5d0p-5 : 0x1.555554f1896fcp-5;
@@ -1672,6 +1673,13 @@ private:
         return c0 + x * c1 + x2 * (c2 + x * c3 + x2 * (c4 + x * c5));
 #endif
     }
+#else
+    template <bool After>
+    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2, Phase inc) noexcept
+    {
+        return detail::TriangleCurve::phi4<After>(x, x2, inc);
+    }
+#endif
 
     /** @brief s^3 (@p lead + s @p p4 @p factor), rounded on its own: the
      *         output's correction of a corner reached by @p s (see

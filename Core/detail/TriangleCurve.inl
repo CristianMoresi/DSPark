@@ -515,4 +515,158 @@ struct TriangleCurve
     {
         return x.odd == 0.0 ? 0.0 : weightAt(x.row, inc * x.odd);
     }
+
+#if DSPARK_EDGES != 0
+    // In x = +/- lambda s the error enters the two corners weighted
+    // by s^4. The positive half also supplies the integrator drive.
+    // These are power coefficients after weighted exchange on the
+    // two half intervals. First the positive side, then the negative.
+#if DSPARK_EDGES == 1
+    static constexpr int cornerBands = 1;
+    static constexpr int cornerTerms = 5;
+    static constexpr Phase corner[cornerBands][2 * cornerTerms] = {
+        { 0x1.55555c16af137p-5, 0x1.110eda9dba968p-7, 0x1.6c8d0d74067a2p-10, 0x1.957f3c3cdf533p-13, 0x1.05daef381b736p-15,
+          0x1.55554fbfbeddcp-5, 0x1.110f5d7e1370fp-7, 0x1.6bbecd866d37bp-10, 0x1.983467dd54372p-13, 0x1.4b50d09fe25cep-16 },
+    };
+#elif DSPARK_EDGES == 2
+    static constexpr int cornerBands = 4;
+    static constexpr int cornerTerms = 4;
+    static constexpr Phase corner[cornerBands][2 * cornerTerms] = {
+        { 0x1.5555550990eb7p-5, 0x1.11116834c0d87p-7, 0x1.6bd8cecfc0315p-10, 0x1.b158485f74df5p-13,
+          0x1.55555509d1547p-5, 0x1.1110bc3475af1p-7, 0x1.6bdb20c63c58dp-10, 0x1.8f7b2b688cb88p-13 },
+        { 0x1.555542a3f3ba8p-5, 0x1.11179c428034ap-7, 0x1.6a7436fd15352p-10, 0x1.cc4e8b6872561p-13,
+          0x1.5555452e51213p-5, 0x1.110b67f260367p-7, 0x1.6aa964e2fad77p-10, 0x1.785ffec6e9c20p-13 },
+        { 0x1.5554a8c39b193p-5, 0x1.1133be392cadfp-7, 0x1.6716c00188397p-10, 0x1.ee396ad4fa359p-13,
+          0x1.5554d3cc3709dp-5, 0x1.10f6b1bce971ap-7, 0x1.682f762ba2747p-10, 0x1.5f6a797796754p-13 },
+        { 0x1.555187d75e279p-5, 0x1.11918b76868f0p-7, 0x1.5fefc10d8257cp-10, 0x1.0df846fe22ea6p-12,
+          0x1.5552f8dd3994ap-5, 0x1.10bead6b23c14p-7, 0x1.63e2b92c3c050p-10, 0x1.43c2542d16d28p-13 },
+    };
+#elif DSPARK_EDGES == 3
+    static constexpr int cornerBands = 8;
+    static constexpr int cornerTerms = 4;
+    static constexpr Phase corner[cornerBands][2 * cornerTerms] = {
+        { 0x1.5555555134a3ap-5, 0x1.11111ad52cb90p-7, 0x1.6c086e70e8097p-10, 0x1.a85af2b44a7d5p-13,
+          0x1.5555555134ef7p-5, 0x1.1111076a8fccbp-7, 0x1.6c08af8fcf452p-10, 0x1.97fdcd8a3044bp-13 },
+        { 0x1.5555547a22467p-5, 0x1.1111b4ed4c91ep-7, 0x1.6bbef7b2160b5p-10, 0x1.b41ecfcc6b00ap-13,
+          0x1.555554882cad0p-5, 0x1.111077b0942fep-7, 0x1.6bc4463ab25bap-10, 0x1.8d0bb1bb3653ap-13 },
+        { 0x1.55554f1feea8bp-5, 0x1.1113e167e9035p-7, 0x1.6b2b7a3b88cbep-10, 0x1.c0f3b5f339ef9p-13,
+          0x1.55554fd80f16cp-5, 0x1.110e9127c54fdp-7, 0x1.6b43875a2b4d7p-10, 0x1.81dc30fb86c5bp-13 },
+        { 0x1.55553c0f39985p-5, 0x1.11192673b4f18p-7, 0x1.6a39726db87fap-10, 0x1.cf20511ee5ef4p-13,
+          0x1.55554047eccdfp-5, 0x1.110a44f8de8a4p-7, 0x1.6a7e569f5502dp-10, 0x1.76529a8bee3e4p-13 },
+        { 0x1.5555076ed1d57p-5, 0x1.1123f40428045p-7, 0x1.68c9b57c2529ep-10, 0x1.df0e41be7d283p-13,
+          0x1.55551878ed7cdp-5, 0x1.1102191653297p-7, 0x1.69683c472de25p-10, 0x1.6a478f77c2fd7p-13 },
+        { 0x1.555489a7c024ap-5, 0x1.113820a535784p-7, 0x1.66b1afbbc5ae0p-10, 0x1.f128aaa9180aap-13,
+          0x1.5554c0da75a9ap-5, 0x1.10f408732a5a4p-7, 0x1.67f254c7210e2p-10, 0x1.5da5974813d72p-13 },
+        { 0x1.55537429b8cf2p-5, 0x1.115c0363cb29ep-7, 0x1.63b1793a22f5ap-10, 0x1.03062922195e3p-12,
+          0x1.5554107ab239ep-5, 0x1.10dd2e456f538p-7, 0x1.66085cf0ecb2fp-10, 0x1.504e594d0b347p-13 },
+        { 0x1.5551157670a8bp-5, 0x1.119c5768dfc74p-7, 0x1.5f48b87ebf4c2p-10, 0x1.0f9991f817fbbp-12,
+          0x1.5552bf9649b33p-5, 0x1.10b93bf8eef9cp-7, 0x1.638dfd044ef46p-10, 0x1.42188cd080cc0p-13 },
+    };
+#elif DSPARK_EDGES == 4
+    static constexpr int cornerBands = 32;
+    static constexpr int cornerTerms = 4;
+    static constexpr Phase corner[cornerBands][2 * cornerTerms] = {
+        { 0x1.5555555551967p-5, 0x1.1111113539eb2p-7, 0x1.6c15e88fb8e4ap-10, 0x1.a21a2c80ba015p-13,
+          0x1.5555555551965p-5, 0x1.111110ed01b9cp-7, 0x1.6c15e97d15fe5p-10, 0x1.9e1c0193a7cadp-13 },
+        { 0x1.55555554a3556p-5, 0x1.1111133d5c71fp-7, 0x1.6c11e02f9ef86p-10, 0x1.a4c96f30dafe3p-13,
+          0x1.55555554a614fp-5, 0x1.11110eed62f45p-7, 0x1.6c11f27ee3d2dp-10, 0x1.9b78886aebf1ap-13 },
+        { 0x1.55555550ee085p-5, 0x1.111119ac16860p-7, 0x1.6c0a9a7bae1b2p-10, 0x1.a77b5b796bae8p-13,
+          0x1.555555510d6abp-5, 0x1.111108b132303p-7, 0x1.6c0ae6d4d6a18p-10, 0x1.98dc6b1ae9827p-13 },
+        { 0x1.55555545d249ep-5, 0x1.1111272829619p-7, 0x1.6bfffd89b3b3cp-10, 0x1.aa349db320b51p-13,
+          0x1.55555546708eap-5, 0x1.1110fbd06650fp-7, 0x1.6c00c51a1acd0p-10, 0x1.964308e69284fp-13 },
+        { 0x1.5555552c91e8cp-5, 0x1.11113ea8d08a7p-7, 0x1.6bf1d61b1e92cp-10, 0x1.acfab9ac9422cp-13,
+          0x1.5555552eabaeap-5, 0x1.1110e5b2986a3p-7, 0x1.6bf37475283b2p-10, 0x1.93a73d9e2a0b6p-13 },
+        { 0x1.555554fbe7e10p-5, 0x1.111163537583cp-7, 0x1.6bdffb3537f85p-10, 0x1.afce2b18f042cp-13,
+          0x1.555555018d48ep-5, 0x1.1110c3b5840ccp-7, 0x1.6be2e86b0aa21p-10, 0x1.9108f989845a8p-13 },
+        { 0x1.555554a6e8263p-5, 0x1.111198f79c433p-7, 0x1.6bca1e8392199p-10, 0x1.b2b301769e745p-13,
+          0x1.555554b3f1a62p-5, 0x1.111092bca50e8p-7, 0x1.6bcef3abe567dp-10, 0x1.8e64dbcaeae22p-13 },
+        { 0x1.5555541cd8e7fp-5, 0x1.1111e3bb53227p-7, 0x1.6baffbc84fa97p-10, 0x1.b5aa505bd2ab0p-13,
+          0x1.55555437d69acp-5, 0x1.11104f87598c8p-7, 0x1.6bb77593cc470p-10, 0x1.8bba6bba8c739p-13 },
+        { 0x1.5555534865b5bp-5, 0x1.111248421a5bfp-7, 0x1.6b914996c9813p-10, 0x1.b8b513f197361p-13,
+          0x1.5555537bdd6fep-5, 0x1.110ff693176c2p-7, 0x1.6b9c4bdc36d11p-10, 0x1.89095220682a5p-13 },
+        { 0x1.5555520ed10f6p-5, 0x1.1112cbbbeda76p-7, 0x1.6b6db8c3c2c03p-10, 0x1.bbd44582ecf60p-13,
+          0x1.5555526ada9a9p-5, 0x1.110f841592d77p-7, 0x1.6b7d526c672dfp-10, 0x1.865145b9d9dbfp-13 },
+        { 0x1.5555504f035b3p-5, 0x1.111373f64b99cp-7, 0x1.6b44f3d0014c7p-10, 0x1.bf08e4b10cf84p-13,
+          0x1.555550eb56c8dp-5, 0x1.110ef3f649b1fp-7, 0x1.6b5a632fb1adep-10, 0x1.839203136b560p-13 },
+        { 0x1.55554de07120bp-5, 0x1.1114476f8976dp-7, 0x1.6b169e45a498dp-10, 0x1.c253fc77fa085p-13,
+          0x1.55554edeff2abp-5, 0x1.110e41c75ff55p-7, 0x1.6b3355ebe65c0p-10, 0x1.80cb48a597451p-13 },
+        { 0x1.55554a91d1422p-5, 0x1.11154d6ccced4p-7, 0x1.6ae2540445256p-10, 0x1.c5b6a67ab57b2p-13,
+          0x1.55554c2202880p-5, 0x1.110d68bdb6894p-7, 0x1.6b0800158d4acp-10, 0x1.7dfcd4c14dd7bp-13 },
+        { 0x1.555546279a7d4p-5, 0x1.11168e13163f9p-7, 0x1.6aa7a87847b49p-10, 0x1.c9320d9985c16p-13,
+          0x1.5555488a584b4p-5, 0x1.110c63a822631p-7, 0x1.6ad834a09d3e8p-10, 0x1.7b266451f24d0p-13 },
+        { 0x1.5555405a3dc1dp-5, 0x1.11181283d7944p-7, 0x1.6a6625b9fd276p-10, 0x1.ccc7704427f5ap-13,
+          0x1.555543e6ee33dp-5, 0x1.110b2ce5a771fp-7, 0x1.6aa3c3cd056fap-10, 0x1.7847b20b68ee7p-13 },
+        { 0x1.555538d410dc0p-5, 0x1.1119e4fdaa420p-7, 0x1.6a1d4b9126fd7p-10, 0x1.d07822bdb879cp-13,
+          0x1.55553dfeb8cfdp-5, 0x1.1109be5a94e23p-7, 0x1.6a6a7aee2afc9p-10, 0x1.756075cdd8376p-13 },
+        { 0x1.55552f2eda4c6p-5, 0x1.111c1101d27cep-7, 0x1.69cc8e582e50ep-10, 0x1.d4459179f1bb5p-13,
+          0x1.5555368fa23eap-5, 0x1.110811645e19bp-7, 0x1.6a2c242cf595cp-10, 0x1.7270642886a27p-13 },
+        { 0x1.555522f0ec15fp-5, 0x1.111ea37f5ce44p-7, 0x1.697355ba937aap-10, 0x1.d83143a3dee50p-13,
+          0x1.55552d4d51d49p-5, 0x1.11061ecbfed3ep-7, 0x1.69e88642f655ep-10, 0x1.6f772de4ef37cp-13 },
+        { 0x1.55551389b758fp-5, 0x1.1121ab04ccdc1p-7, 0x1.6910fb489ae67p-10, 0x1.dc3cdde27cab3p-13,
+          0x1.555521dfc66ccp-5, 0x1.1103deb6bb0f5p-7, 0x1.699f642e8bb09p-10, 0x1.6c747f9adb5c9p-13 },
+        { 0x1.5555004dbdcc9p-5, 0x1.112537f980ebdp-7, 0x1.68a4c8d980d69p-10, 0x1.e06a2569ddf8bp-13,
+          0x1.555513e1bbf3bp-5, 0x1.11014894fb666p-7, 0x1.69507cde9ea85p-10, 0x1.69680142b8b2ap-13 },
+        { 0x1.5554e871c038ep-5, 0x1.11295ce02c6a5p-7, 0x1.682df6b447b4fp-10, 0x1.e4bb0367a0425p-13,
+          0x1.555502ded3597p-5, 0x1.10fe530efe7f6p-7, 0x1.68fb8ad4db63dp-10, 0x1.665155c2eae68p-13 },
+        { 0x1.5554cb0501980p-5, 0x1.112e2ea410ee7p-7, 0x1.67aba97553db3p-10, 0x1.e93188de1d9c4p-13,
+          0x1.5554ee517271bp-5, 0x1.10faf3ef0c016p-7, 0x1.68a043bd13877p-10, 0x1.63301a752482ep-13 },
+        { 0x1.5554a6eaaf466p-5, 0x1.1133c4e94498ep-7, 0x1.671cf08faa7dap-10, 0x1.edcfebe2f730bp-13,
+          0x1.5554d5a07f39bp-5, 0x1.10f7200fd8618p-7, 0x1.683e58a32cadap-10, 0x1.6003ebd4b02bfp-13 },
+        { 0x1.55547ad76179fp-5, 0x1.113a39ad0e8e8p-7, 0x1.6680d538dd83dp-10, 0x1.f2980c1581052p-13,
+          0x1.5554b820b1eb8p-5, 0x1.10f2cbd371e1fp-7, 0x1.67d58268392c1p-10, 0x1.5cccc3436386fp-13 },
+        { 0x1.55544540abbd6p-5, 0x1.1141aad5e582ep-7, 0x1.65d63aff6c7e5p-10, 0x1.f78c605501e75p-13,
+          0x1.5554950bf94e4p-5, 0x1.10edea282892bp-7, 0x1.67656b150cb74p-10, 0x1.598a4226a9701p-13 },
+        { 0x1.5554044c58806p-5, 0x1.114a3b541029ep-7, 0x1.651bd2b28f704p-10, 0x1.fcb025588c396p-13,
+          0x1.55546b7887ee3p-5, 0x1.10e86bce2ac3bp-7, 0x1.66eda308f1547p-10, 0x1.563b80589bfa8p-13 },
+        { 0x1.5553b5c4604c0p-5, 0x1.115413550c46ap-7, 0x1.645023c6411ebp-10, 0x1.0103770182f4fp-12,
+          0x1.55543a5c0fed1p-5, 0x1.10e2404dbf9afp-7, 0x1.666dbac888493p-10, 0x1.52dfd28502c3ep-13 },
+        { 0x1.5553570d4ebbep-5, 0x1.115f60155b1dap-7, 0x1.63719ae043fcep-10, 0x1.03ca188347523p-12,
+          0x1.55540086692f8p-5, 0x1.10db55b51c50ap-7, 0x1.65e53f16a7bdbp-10, 0x1.4f76a776cc9d6p-13 },
+        { 0x1.5552e4d33d7d4p-5, 0x1.116c5bcfb5cc5p-7, 0x1.627e010f42613p-10, 0x1.06af389708074p-12,
+          0x1.5553bc99dc0d0p-5, 0x1.10d3982b05504p-7, 0x1.6553b329111bcp-10, 0x1.4bff63587ddebp-13 },
+        { 0x1.555259f30ff51p-5, 0x1.117b682c903d5p-7, 0x1.6170d57d3f465p-10, 0x1.09bbedab93c00p-12,
+          0x1.55536d03d1eebp-5, 0x1.10caf1aee8ffap-7, 0x1.64b88f92d7721p-10, 0x1.48795e9351e08p-13 },
+        { 0x1.5551b53823bd7p-5, 0x1.118c708806edbp-7, 0x1.604e1e14e359ep-10, 0x1.0ce085faa766cp-12,
+          0x1.55530ff42c1ddp-5, 0x1.10c149ceb1df0p-7, 0x1.64134106c33aep-10, 0x1.44e3e48a3caa4p-13 },
+        { 0x1.5550efbdc3b51p-5, 0x1.119ff18f282dap-7, 0x1.5f10214bc9b0cp-10, 0x1.10292d71dbbc0p-12,
+          0x1.5552a352f6872p-5, 0x1.10b68550555d2p-7, 0x1.636326eac5832p-10, 0x1.413e322b3fcfcp-13 },
+    };
+#elif DSPARK_EDGES == 5
+    static constexpr int cornerBands = 8;
+    static constexpr int cornerTerms = 5;
+    static constexpr Phase corner[cornerBands][2 * cornerTerms] = {
+        { 0x1.55555a976966ep-5, 0x1.11094c4d7d17ep-7, 0x1.729605df84a67p-10, 0x0.0p+0, 0x0.0p+0,
+          0x1.555550156a2e9p-5, 0x1.11096582d3d0ap-7, 0x1.65b08852f2aa6p-10, 0x0.0p+0, 0x0.0p+0 },
+        { 0x1.5555af6ec03b8p-5, 0x1.10e1fa9960e23p-7, 0x1.7bac5a0920a7bp-10, 0x0.0p+0, 0x0.0p+0,
+          0x1.55550052792a6p-5, 0x1.10e48d3baa201p-7, 0x1.5d31c06eb69e7p-10, 0x0.0p+0, 0x0.0p+0 },
+        { 0x1.55554f1feea8bp-5, 0x1.1113e167e9035p-7, 0x1.6b2b7a3b88cbep-10, 0x1.c0f3b5f339ef9p-13, 0x0.0p+0,
+          0x1.55554fd80f16cp-5, 0x1.110e9127c54fdp-7, 0x1.6b43875a2b4d7p-10, 0x1.81dc30fb86c5bp-13, 0x0.0p+0 },
+        { 0x1.55553c0f39985p-5, 0x1.11192673b4f18p-7, 0x1.6a39726db87fap-10, 0x1.cf20511ee5ef4p-13, 0x0.0p+0,
+          0x1.55554047eccdfp-5, 0x1.110a44f8de8a4p-7, 0x1.6a7e569f5502dp-10, 0x1.76529a8bee3e4p-13, 0x0.0p+0 },
+        { 0x1.5555076ed1d57p-5, 0x1.1123f40428045p-7, 0x1.68c9b57c2529ep-10, 0x1.df0e41be7d283p-13, 0x0.0p+0,
+          0x1.55551878ed7cdp-5, 0x1.1102191653297p-7, 0x1.69683c472de25p-10, 0x1.6a478f77c2fd7p-13, 0x0.0p+0 },
+        { 0x1.555489a7c024ap-5, 0x1.113820a535784p-7, 0x1.66b1afbbc5ae0p-10, 0x1.f128aaa9180aap-13, 0x0.0p+0,
+          0x1.5554c0da75a9ap-5, 0x1.10f408732a5a4p-7, 0x1.67f254c7210e2p-10, 0x1.5da5974813d72p-13, 0x0.0p+0 },
+        { 0x1.55537429b8cf2p-5, 0x1.115c0363cb29ep-7, 0x1.63b1793a22f5ap-10, 0x1.03062922195e3p-12, 0x0.0p+0,
+          0x1.5554107ab239ep-5, 0x1.10dd2e456f538p-7, 0x1.66085cf0ecb2fp-10, 0x1.504e594d0b347p-13, 0x0.0p+0 },
+        { 0x1.555583e84d9fcp-5, 0x1.1108f52b2c259p-7, 0x1.6d2b3bbbd0dc0p-10, 0x1.8e77c23bb24dap-13, 0x1.1448aad957928p-15,
+          0x1.55553a1978442p-5, 0x1.110c3357d9e45p-7, 0x1.6b6acddd94fc1p-10, 0x1.9480ef1c8f9e4p-13, 0x1.3c3952bc07c4dp-16 },
+    };
+#else
+  #error "Unknown edge approximation"
+#endif
+    template <bool After>
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase phi4(Phase x, Phase x2, Phase inc) noexcept
+    {
+        const int row = std::min(static_cast<int>(inc * (2 * cornerBands)), cornerBands - 1);
+        const Phase* c = corner[row] + (After ? 0 : cornerTerms);
+        const Phase low = c[0] + x * c[1];
+#if DSPARK_EDGES == 5
+        if (row < 2) return low + x2 * c[2];
+        if (row != 7) return low + x2 * (c[2] + x * c[3]);
+#endif
+        if constexpr (cornerTerms == 4) return low + x2 * (c[2] + x * c[3]);
+        else return low + x2 * (c[2] + x * c[3] + x2 * c[4]);
+    }
+#endif
 };

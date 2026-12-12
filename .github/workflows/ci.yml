@@ -15,7 +15,7 @@ permissions:
 jobs:
   trial:
     if: inputs.part == 'trial'
-    name: Triangle moments and interval checks (${{ matrix.target }})
+    name: Weighted triangle corners and direct drive checks (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -49,21 +49,25 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             case "$variant" in
-              old) inc=old; arc=0; series=3; drive=0; piece=0 ;;
-              1) inc=.; arc=1; series=3; drive=0; piece=0 ;;
-              2) inc=.; arc=1; series=3; drive=0; piece=2 ;;
-              3) inc=.; arc=1; series=3; drive=1; piece=0 ;;
-              4) inc=.; arc=1; series=3; drive=1; piece=1 ;;
-              5) inc=.; arc=1; series=3; drive=1; piece=2 ;;
-              6) inc=.; arc=3; series=8; drive=0; piece=0 ;;
-              7) inc=.; arc=3; series=8; drive=0; piece=2 ;;
-              8) inc=.; arc=3; series=8; drive=1; piece=0 ;;
-              9) inc=.; arc=3; series=8; drive=1; piece=1 ;;
-              10) inc=.; arc=3; series=8; drive=1; piece=2 ;;
+              old) inc=old; arc=0; series=3; drive=0; piece=0; edges=0 ;;
+              1) inc=.; arc=1; series=3; drive=1; piece=2; edges=1 ;;
+              2) inc=.; arc=1; series=3; drive=1; piece=2; edges=2 ;;
+              3) inc=.; arc=1; series=3; drive=1; piece=2; edges=3 ;;
+              4) inc=.; arc=1; series=3; drive=1; piece=2; edges=4 ;;
+              5) inc=.; arc=1; series=3; drive=1; piece=2; edges=5 ;;
+              6) inc=.; arc=3; series=8; drive=1; piece=2; edges=1 ;;
+              7) inc=.; arc=3; series=8; drive=1; piece=2; edges=2 ;;
+              8) inc=.; arc=3; series=8; drive=1; piece=2; edges=3 ;;
+              9) inc=.; arc=3; series=8; drive=1; piece=2; edges=4 ;;
+              10) inc=.; arc=3; series=8; drive=1; piece=2; edges=5 ;;
+              11) inc=.; arc=1; series=3; drive=1; piece=2; edges=0 ;;
+              12) inc=.; arc=3; series=8; drive=1; piece=2; edges=0 ;;
+              13) inc=.; arc=1; series=3; drive=1; piece=0; edges=3 ;;
+              14) inc=.; arc=3; series=8; drive=1; piece=0; edges=5 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
+            args="-DDSPARK_EDGES=$edges -DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -78,7 +82,7 @@ jobs:
         run: |
           set -eu
           status=0
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Mode $variant"
             ./check"$variant".exe > "raw$variant.txt" || status=1
             tr -d '\r' < "raw$variant.txt" > "rows$variant.txt"
@@ -90,10 +94,8 @@ jobs:
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
             awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
             case "$variant" in
-              2) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
-              4|5) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
-              7) diff -u signals6.txt "signals$variant.txt" || status=1 ;;
-              9|10) diff -u signals8.txt "signals$variant.txt" || status=1 ;;
+              13) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
+              14) diff -u signals10.txt "signals$variant.txt" || status=1 ;;
             esac
           done
           exit "$status"
@@ -108,7 +110,7 @@ jobs:
           set -eu
           status=0
           cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Cases $variant"
             args=$(cat "args$variant.txt")
             inc=.
@@ -132,7 +134,7 @@ jobs:
           exit "$status"
   baseline:
     if: inputs.part == 'baseline'
-    name: Triangle moments and interval checks (${{ matrix.target }})
+    name: Weighted triangle corners and direct drive checks (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -166,21 +168,25 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             case "$variant" in
-              old) inc=old; arc=0; series=3; drive=0; piece=0 ;;
-              1) inc=.; arc=1; series=3; drive=0; piece=0 ;;
-              2) inc=.; arc=1; series=3; drive=0; piece=2 ;;
-              3) inc=.; arc=1; series=3; drive=1; piece=0 ;;
-              4) inc=.; arc=1; series=3; drive=1; piece=1 ;;
-              5) inc=.; arc=1; series=3; drive=1; piece=2 ;;
-              6) inc=.; arc=3; series=8; drive=0; piece=0 ;;
-              7) inc=.; arc=3; series=8; drive=0; piece=2 ;;
-              8) inc=.; arc=3; series=8; drive=1; piece=0 ;;
-              9) inc=.; arc=3; series=8; drive=1; piece=1 ;;
-              10) inc=.; arc=3; series=8; drive=1; piece=2 ;;
+              old) inc=old; arc=0; series=3; drive=0; piece=0; edges=0 ;;
+              1) inc=.; arc=1; series=3; drive=1; piece=2; edges=1 ;;
+              2) inc=.; arc=1; series=3; drive=1; piece=2; edges=2 ;;
+              3) inc=.; arc=1; series=3; drive=1; piece=2; edges=3 ;;
+              4) inc=.; arc=1; series=3; drive=1; piece=2; edges=4 ;;
+              5) inc=.; arc=1; series=3; drive=1; piece=2; edges=5 ;;
+              6) inc=.; arc=3; series=8; drive=1; piece=2; edges=1 ;;
+              7) inc=.; arc=3; series=8; drive=1; piece=2; edges=2 ;;
+              8) inc=.; arc=3; series=8; drive=1; piece=2; edges=3 ;;
+              9) inc=.; arc=3; series=8; drive=1; piece=2; edges=4 ;;
+              10) inc=.; arc=3; series=8; drive=1; piece=2; edges=5 ;;
+              11) inc=.; arc=1; series=3; drive=1; piece=2; edges=0 ;;
+              12) inc=.; arc=3; series=8; drive=1; piece=2; edges=0 ;;
+              13) inc=.; arc=1; series=3; drive=1; piece=0; edges=3 ;;
+              14) inc=.; arc=3; series=8; drive=1; piece=0; edges=5 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
+            args="-DDSPARK_EDGES=$edges -DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -195,7 +201,7 @@ jobs:
         run: |
           set -eu
           status=0
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Mode $variant"
             ./check"$variant".exe > "raw$variant.txt" || status=1
             tr -d '\r' < "raw$variant.txt" > "rows$variant.txt"
@@ -207,10 +213,8 @@ jobs:
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
             awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
             case "$variant" in
-              2) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
-              4|5) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
-              7) diff -u signals6.txt "signals$variant.txt" || status=1 ;;
-              9|10) diff -u signals8.txt "signals$variant.txt" || status=1 ;;
+              13) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
+              14) diff -u signals10.txt "signals$variant.txt" || status=1 ;;
             esac
           done
           exit "$status"
@@ -225,7 +229,7 @@ jobs:
           set -eu
           status=0
           cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Cases $variant"
             args=$(cat "args$variant.txt")
             inc=.
@@ -249,7 +253,7 @@ jobs:
           exit "$status"
   portable:
     if: inputs.part == 'portable'
-    name: Triangle moments and interval checks (${{ matrix.target }})
+    name: Weighted triangle corners and direct drive checks (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -284,21 +288,25 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             case "$variant" in
-              old) inc=old; arc=0; series=3; drive=0; piece=0 ;;
-              1) inc=.; arc=1; series=3; drive=0; piece=0 ;;
-              2) inc=.; arc=1; series=3; drive=0; piece=2 ;;
-              3) inc=.; arc=1; series=3; drive=1; piece=0 ;;
-              4) inc=.; arc=1; series=3; drive=1; piece=1 ;;
-              5) inc=.; arc=1; series=3; drive=1; piece=2 ;;
-              6) inc=.; arc=3; series=8; drive=0; piece=0 ;;
-              7) inc=.; arc=3; series=8; drive=0; piece=2 ;;
-              8) inc=.; arc=3; series=8; drive=1; piece=0 ;;
-              9) inc=.; arc=3; series=8; drive=1; piece=1 ;;
-              10) inc=.; arc=3; series=8; drive=1; piece=2 ;;
+              old) inc=old; arc=0; series=3; drive=0; piece=0; edges=0 ;;
+              1) inc=.; arc=1; series=3; drive=1; piece=2; edges=1 ;;
+              2) inc=.; arc=1; series=3; drive=1; piece=2; edges=2 ;;
+              3) inc=.; arc=1; series=3; drive=1; piece=2; edges=3 ;;
+              4) inc=.; arc=1; series=3; drive=1; piece=2; edges=4 ;;
+              5) inc=.; arc=1; series=3; drive=1; piece=2; edges=5 ;;
+              6) inc=.; arc=3; series=8; drive=1; piece=2; edges=1 ;;
+              7) inc=.; arc=3; series=8; drive=1; piece=2; edges=2 ;;
+              8) inc=.; arc=3; series=8; drive=1; piece=2; edges=3 ;;
+              9) inc=.; arc=3; series=8; drive=1; piece=2; edges=4 ;;
+              10) inc=.; arc=3; series=8; drive=1; piece=2; edges=5 ;;
+              11) inc=.; arc=1; series=3; drive=1; piece=2; edges=0 ;;
+              12) inc=.; arc=3; series=8; drive=1; piece=2; edges=0 ;;
+              13) inc=.; arc=1; series=3; drive=1; piece=0; edges=3 ;;
+              14) inc=.; arc=3; series=8; drive=1; piece=0; edges=5 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
+            args="-DDSPARK_EDGES=$edges -DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -313,7 +321,7 @@ jobs:
         run: |
           set -eu
           status=0
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Mode $variant"
             ./check"$variant".exe > "raw$variant.txt" || status=1
             tr -d '\r' < "raw$variant.txt" > "rows$variant.txt"
@@ -325,10 +333,8 @@ jobs:
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
             awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
             case "$variant" in
-              2) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
-              4|5) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
-              7) diff -u signals6.txt "signals$variant.txt" || status=1 ;;
-              9|10) diff -u signals8.txt "signals$variant.txt" || status=1 ;;
+              13) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
+              14) diff -u signals10.txt "signals$variant.txt" || status=1 ;;
             esac
           done
           exit "$status"
@@ -343,7 +349,7 @@ jobs:
           set -eu
           status=0
           cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Cases $variant"
             args=$(cat "args$variant.txt")
             inc=.
@@ -367,7 +373,7 @@ jobs:
           exit "$status"
   mac:
     if: inputs.part == 'mac'
-    name: Triangle moments and interval checks (${{ matrix.target }})
+    name: Weighted triangle corners and direct drive checks (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -400,21 +406,25 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             case "$variant" in
-              old) inc=old; arc=0; series=3; drive=0; piece=0 ;;
-              1) inc=.; arc=1; series=3; drive=0; piece=0 ;;
-              2) inc=.; arc=1; series=3; drive=0; piece=2 ;;
-              3) inc=.; arc=1; series=3; drive=1; piece=0 ;;
-              4) inc=.; arc=1; series=3; drive=1; piece=1 ;;
-              5) inc=.; arc=1; series=3; drive=1; piece=2 ;;
-              6) inc=.; arc=3; series=8; drive=0; piece=0 ;;
-              7) inc=.; arc=3; series=8; drive=0; piece=2 ;;
-              8) inc=.; arc=3; series=8; drive=1; piece=0 ;;
-              9) inc=.; arc=3; series=8; drive=1; piece=1 ;;
-              10) inc=.; arc=3; series=8; drive=1; piece=2 ;;
+              old) inc=old; arc=0; series=3; drive=0; piece=0; edges=0 ;;
+              1) inc=.; arc=1; series=3; drive=1; piece=2; edges=1 ;;
+              2) inc=.; arc=1; series=3; drive=1; piece=2; edges=2 ;;
+              3) inc=.; arc=1; series=3; drive=1; piece=2; edges=3 ;;
+              4) inc=.; arc=1; series=3; drive=1; piece=2; edges=4 ;;
+              5) inc=.; arc=1; series=3; drive=1; piece=2; edges=5 ;;
+              6) inc=.; arc=3; series=8; drive=1; piece=2; edges=1 ;;
+              7) inc=.; arc=3; series=8; drive=1; piece=2; edges=2 ;;
+              8) inc=.; arc=3; series=8; drive=1; piece=2; edges=3 ;;
+              9) inc=.; arc=3; series=8; drive=1; piece=2; edges=4 ;;
+              10) inc=.; arc=3; series=8; drive=1; piece=2; edges=5 ;;
+              11) inc=.; arc=1; series=3; drive=1; piece=2; edges=0 ;;
+              12) inc=.; arc=3; series=8; drive=1; piece=2; edges=0 ;;
+              13) inc=.; arc=1; series=3; drive=1; piece=0; edges=3 ;;
+              14) inc=.; arc=3; series=8; drive=1; piece=0; edges=5 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
+            args="-DDSPARK_EDGES=$edges -DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_DRIVE=$drive -DDSPARK_PIECE=$piece -DDSPARK_STEP_KEY=1 -DDSPARK_FOLD=1 -DDSPARK_ANCHOR=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -429,7 +439,7 @@ jobs:
         run: |
           set -eu
           status=0
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Mode $variant"
             ./check"$variant".exe > "raw$variant.txt" || status=1
             tr -d '\r' < "raw$variant.txt" > "rows$variant.txt"
@@ -441,10 +451,8 @@ jobs:
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
             awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
             case "$variant" in
-              2) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
-              4|5) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
-              7) diff -u signals6.txt "signals$variant.txt" || status=1 ;;
-              9|10) diff -u signals8.txt "signals$variant.txt" || status=1 ;;
+              13) diff -u signals3.txt "signals$variant.txt" || status=1 ;;
+              14) diff -u signals10.txt "signals$variant.txt" || status=1 ;;
             esac
           done
           exit "$status"
@@ -459,7 +467,7 @@ jobs:
           set -eu
           status=0
           cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          for variant in old 1 2 3 4 5 6 7 8 9 10; do
+          for variant in old 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             echo "Cases $variant"
             args=$(cat "args$variant.txt")
             inc=.

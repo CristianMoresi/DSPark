@@ -1,4 +1,4 @@
-"""Compare two bounds for the windows of the linear triangle."""
+"""Compare two ways of computing the moving linear triangle."""
 import json
 from pathlib import Path
 import shutil

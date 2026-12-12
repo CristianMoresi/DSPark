@@ -6311,12 +6311,12 @@ private:
         const Phase center = triAnchorInc_;
         if ((phaseOf(range.high) - center) * kGridUnits <= triWindow_ &&
             (center - phaseOf(range.low)) * kGridUnits <= triWindow_) return;
-        followLineWindows(steps, count);
+        followLineWindows(steps, count, range);
     }
 
     /** @brief Once a step moves the window, its center is on the grid
      *         even if the previous one came from a sync ratio. */
-    DSPARK_NOINLINE void followLineWindows(const std::uint64_t* steps, size_t count) noexcept
+    DSPARK_NOINLINE void followLineWindows(const std::uint64_t* steps, size_t count, MovingRange range) noexcept
     {
         for (size_t i = 0; i < count; ++i)
         {
@@ -6324,14 +6324,22 @@ private:
             const Phase offset = (phaseOf(steps[i]) - triAnchorInc_) * kGridUnits;
             if (std::abs(offset) <= triWindow_) continue;
             std::uint64_t center = steps[i];
-            auto reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));
-            for (++i; i < count; ++i)
+            // Any new center covers the rest if the whole span fits
+            // inside a thousandth of the smallest positive increment.
+            if (range.high - range.low > (range.low >> 10))
             {
-                const std::uint64_t step = steps[i];
-                // An unsigned difference below the lower limit wraps.
-                if (step - (center - reach) <= 2 * reach || step == 0) continue;
-                center = step;
-                reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));
+                // The product is below 2^42. Its absolute rounding error,
+                // including that of 0.001, is below half a grid thousandth.
+                // At a multiple of 1000 the product rounds to the integer.
+                static_assert(kCycleUnits == (std::uint64_t{1} << 52));
+                for (++i; i < count; ++i)
+                {
+                    const std::uint64_t step = steps[i];
+                    // An unsigned difference below the lower limit wraps.
+                    const std::uint64_t reach = center / 1000;
+                    if (step - (center - reach) <= 2 * reach || step == 0) continue;
+                    center = step;
+                }
             }
             triAnchorInc_ = phaseOf(center);
             triWindow_ = 1e-3 * triAnchorInc_ * kGridUnits;

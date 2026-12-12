@@ -23,14 +23,14 @@ on:
 permissions:
   contents: read
 
-# Check the stopped block, pitch changes and the return to a curved triangle.
+# Check both corners on a changing pitch and the return to a curved triangle.
 # Every timed job includes the published build and a separate control.
 # All timings run serially after the builds finish.
 
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Triangle window crossings (${{ matrix.target }})
+    name: Triangle corner units (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -63,7 +63,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Triangle window crossings (${{ matrix.target }})
+    name: Triangle corner units (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -95,7 +95,7 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Triangle window crossings (${{ matrix.target }})
+    name: Triangle corner units (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -234,7 +234,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: zone-census-gcc-x64-${{ matrix.march }}
+          name: unit-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -348,7 +348,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: zone-census-msvc-x64
+          name: unit-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -458,7 +458,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: zone-census-gcc-arm64
+          name: unit-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -568,7 +568,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: zone-census-clang-macos
+          name: unit-census-clang-macos
           retention-days: 7
           path: |
             rows.txt
@@ -693,7 +693,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: zone-census-clang-x64-${{ matrix.march }}
+          name: unit-census-clang-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt

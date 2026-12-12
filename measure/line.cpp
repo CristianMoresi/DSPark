@@ -430,6 +430,58 @@ void lineHistory(bool wide)
                 sizeof(T), int(wide), count, bad, states, flags,
                 static_cast<unsigned long long>(hash));
 }
+// Every phase and every positive incoming step of the 8-bit grid,
+// then two consecutive corners, an exact zero, and near ties on the
+// oscillator's own grid. The last sample starts a second piece.
+template<class T>
+void linePairs(bool wide)
+{
+    using O = dspark::Oscillator<T>;
+    O a, b;
+    O* const pair[] = {&a, &b};
+    std::array<T, 65> y{}, hz{};
+    std::size_t count = 0, states = 0, bad = 0, flags = 0;
+    std::uint64_t hash = 1469598103934665603ull;
+    for (auto* p : pair)
+    {
+        p->prepare(65536.0);
+        p->setWaveform(O::Waveform::Triangle);
+        p->setTriangleShape(O::TriangleShape::Linear);
+        p->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+    }
+    for (int position = 0; position < 256; ++position)
+    for (int d = 1; d <= 128; ++d)
+    {
+        std::feclearexcept(FE_ALL_EXCEPT);
+        for (auto* p : pair)
+        {
+            p->setFrequency(T(d * 256));
+            p->setPhase(T(position * 0x1p-8));
+        }
+        for (std::size_t k = 0; k < hz.size(); ++k)
+        {
+            const int index = static_cast<int>(k);
+            const int next = 1 + ((111 * index + 29 * d + position) & 127);
+            const double nudge = (index % 3 - 1) * (65536.0 * unit);
+            hz[k] = (k < 2) ? T(32768) : (k == 2 ? T(16384) :
+                T(std::min(32768.0, next * 256.0 + nudge)));
+        }
+        b.processBlock(y.data(), y.size(), hz.data());
+        for (std::size_t k = 0; k < y.size(); ++k)
+        {
+            a.setFrequency(hz[k]);
+            const T value = a.getNextSample();
+            if (!equal(value, y[k]) || !std::isfinite(value)) ++bad;
+            hash = (hash ^ std::bit_cast<Bits<T>>(y[k])) * 1099511628211ull;
+            ++count;
+        }
+        if (!equal(a.getPhase(), b.getPhase()) || !equal(a.getFrequency(), b.getFrequency())) ++states;
+        if (std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW)) ++flags;
+    }
+    std::printf("PAIRS %zu %d count %zu differences %zu states %zu flagged %zu hash %llu\n",
+                sizeof(T), int(wide), count, bad, states, flags,
+                static_cast<unsigned long long>(hash));
+}
 } // namespace edges
 
 int main()
@@ -446,6 +498,8 @@ int main()
         edges::movingLine<double>(set != 0);
         edges::lineHistory<float>(set != 0);
         edges::lineHistory<double>(set != 0);
+        edges::linePairs<float>(set != 0);
+        edges::linePairs<double>(set != 0);
         edges::returnToCurve<float>(set != 0);
         edges::returnToCurve<double>(set != 0);
     }

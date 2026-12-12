@@ -837,6 +837,9 @@ public:
         pulseDc_ = T(2) * w - T(1);
         if (waveform_ != Waveform::Square) return;
         refreshEdgeUnits();
+        // The fall can now be within a step of the phase, even when
+        // neither old edge was. Use the actual step into this sample.
+        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);
 
         // The falling edge moved across the current phase: the naive value
         // flips at this very sample. Queue that flip as a minBLEP edge whose
@@ -951,6 +954,7 @@ private:
         Phase next = ph + inc;
         if (next >= 1.0) [[unlikely]] next -= 1.0;
         phase_ = next;
+        if constexpr (W == Waveform::Square) stepInc_ = inc;
         // The triangle's formula takes its integrator, its decay and its
         // kernel besides (see triangleValue()): the other waveforms' stays
         // clear of them, in what it is handed too.
@@ -2323,7 +2327,10 @@ private:
         switch (waveform_)
         {
             case Waveform::Saw:      renderPolyOf<Waveform::Saw>(out, n); break;
-            case Waveform::Square:   renderPolyOf<Waveform::Square>(out, n); break;
+            case Waveform::Square:
+                if (n != 0) stepInc_ = phaseInc_;
+                renderPolyOf<Waveform::Square>(out, n);
+                break;
 #if DSPARK_OSC_TRIANGLE_APART
             case Waveform::Triangle: renderPolyTriangle(out, n); break;
 #else
@@ -2449,6 +2456,7 @@ private:
             {
                 Phase level = 0.0;
                 q = polyZone(fallingEdge(), level);
+                stepInc_ = inc;
                 // Short runs at any pitch worth a block: written in place,
                 // with no kernel to call.
                 std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
@@ -3727,6 +3735,8 @@ private:
             renderMovingPolySteps<W>(out, n, frequencies);
         else
             renderMovingPolyBlocks<W>(out, n, frequencies);
+        if constexpr (W == Waveform::Square)
+            if (n != 0) stepInc_ = phaseInc_;
     }
 
     /** @brief renderMovingPoly() on the vector kernels
@@ -5273,6 +5283,7 @@ private:
      *         store as the steady stream would have it. */
     void markPrimed() noexcept
     {
+        if (!syncOn_) stepInc_ = phaseInc_;
         steadyInc_ = phaseInc_;
         steadyWidth_ = pulseWidth_;
         steadyCrossings_ = 0;
@@ -5726,7 +5737,7 @@ private:
         // itself), so with the step pending refreshBlockPath() would come to
         // this and leave the rest as it is; nextStepSample() refreshes all
         // of it. A pitch moved every sample reaches here at every edge.
-        stepInc_ = held;
+        if (waveform_ != Waveform::Square) stepInc_ = held;
         stepPending_ = true;
         stepWatch_ = false;
         special_ = true;
@@ -5760,7 +5771,9 @@ private:
         switch (waveform_)
         {
             case Waveform::Saw:    return stepValue<Waveform::Saw>(ph, inc, in, pulseWidth_, pulseDc_);
-            case Waveform::Square: return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
+            case Waveform::Square:
+                stepInc_ = inc;
+                return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
             case Waveform::Triangle:
                 if (lineShape_) [[unlikely]] return lineStepValue(ph, inc, in);
                 // Placed by the step into it, with the decay and the kernel
@@ -7462,7 +7475,7 @@ private:
         // pitch that changes every sample pays for none of that. Likewise
         // what ends with the pitch (sync that is no longer asked for, the
         // sum of harmonics of the pitch held so far).
-        if (syncRatio_ > T(1.001)) updateSync();
+        if (syncRatio_ > T(1.001)) updateSync(held);
         else if (special_) [[unlikely]] endSpecial(held);
         // The next sample may lie past an edge the last step crossed: its
         // residual then takes that step's increment (see holdStep()).
@@ -7508,6 +7521,7 @@ private:
         {
             syncOn_ = false;
             special_ = false;
+            if (antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;
             refreshBlockPath();
             refreshSyncPath();
             // The synced triangle steps its integrator one sample at a time.
@@ -7539,7 +7553,7 @@ private:
 
     /** @brief The slave's increment, the synced square's DC and the sync state
      *         for the current increment and ratio (see setSyncRatio()). */
-    DSPARK_NOINLINE void updateSync() noexcept
+    DSPARK_NOINLINE void updateSync(Phase held) noexcept
     {
         // Sync that goes on, its pitch or its ratio moved: the slave's
         // increment alone changes, and the square's DC, which only the
@@ -7555,6 +7569,7 @@ private:
         }
         const bool wasOn = syncOn_;
         syncOn_ = phaseInc_ > 0.0;
+        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;
         special_ = syncOn_;
         refreshBlockPath();
         refreshSyncPath();
@@ -7853,9 +7868,10 @@ private:
     std::uint64_t quietReach_ = kCycleUnits / 2;   ///< Half a stretch between discontinuities (see quietTableBlock()).
     std::array<std::uint64_t, 8> laneSteps_{};   ///< Multiples 0 .. 7 of the increment in grid units (see refreshPerCycle()).
     /// Two values never needed at once, in one place (the object stays
-    /// within its size): the increment of the last step while stepPending_
-    /// (see holdStep()), which only stands without hard sync and is written
-    /// before it is read; and under hard sync and its PolyBLEP the correction
+    /// within its size). In the free PolyBLEP pulse every sample keeps
+    /// its own step, since a width change can put the edge anywhere.
+    /// For other free waves holdStep() writes it only while needed.
+    /// Under hard sync with PolyBLEP this slot holds the correction
     /// the next sample takes from the step before it (see polySyncStep()),
     /// which the start of the sync (reseedSlave()), reset() and
     /// setSyncAntiAliasing() set to zero.

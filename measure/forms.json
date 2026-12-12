@@ -1,0 +1,120 @@
+{
+  "cold": [
+    [
+      "            case Waveform::Square:\n                if (n != 0) stepInc_ = phaseInc_;\n                renderPolyOf<Waveform::Square>(out, n);\n                break;",
+      "            case Waveform::Square:   renderPolyOf<Waveform::Square>(out, n); break;"
+    ],
+    [
+      "                q = polyZone(fallingEdge(), level);\n                stepInc_ = inc;",
+      "                q = polyZone(fallingEdge(), level);"
+    ],
+    [
+      "        if (path == kPathPoly)\n        {",
+      "        if (path == kPathPoly)\n        {\n            if (numSamples != 0) stepInc_ = phaseInc_;"
+    ]
+  ],
+  "gate": [
+    [
+      "        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);",
+      "        if (stepWatch_ && steadyInc_ != phaseInc_) watchStep(steadyInc_);"
+    ],
+    [
+      "        if constexpr (W == Waveform::Square) stepInc_ = inc;",
+      "        if constexpr (W == Waveform::Square) steadyInc_ = inc;"
+    ],
+    [
+      "                if (n != 0) stepInc_ = phaseInc_;",
+      "                if (n != 0) steadyInc_ = phaseInc_;"
+    ],
+    [
+      "                q = polyZone(fallingEdge(), level);\n                stepInc_ = inc;",
+      "                q = polyZone(fallingEdge(), level);\n                steadyInc_ = inc;"
+    ],
+    [
+      "        if constexpr (W == Waveform::Square)\n            if (n != 0) stepInc_ = phaseInc_;",
+      "        if constexpr (W == Waveform::Square)\n            if (n != 0) steadyInc_ = phaseInc_;"
+    ],
+    [
+      "    {\n        if (!syncOn_) stepInc_ = phaseInc_;",
+      "    {"
+    ],
+    [
+      "        if (waveform_ != Waveform::Square) stepInc_ = held;",
+      "        stepInc_ = waveform_ == Waveform::Square ? steadyInc_ : held;"
+    ],
+    [
+      "            case Waveform::Square:\n                stepInc_ = inc;",
+      "            case Waveform::Square:\n                steadyInc_ = inc;"
+    ],
+    [
+      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
+      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
+    ],
+    [
+      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
+      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
+    ],
+    [
+      "    /// within its size). In the free PolyBLEP pulse every sample keeps\n    /// its own step, since a width change can put the edge anywhere.\n    /// For other free waves holdStep() writes it only while needed.\n    /// Under hard sync with PolyBLEP this slot holds the correction",
+      "    /// within its size): the increment of the last step while stepPending_\n    /// (see holdStep()), which only stands without hard sync and is written\n    /// before it is read; and under hard sync and its PolyBLEP the correction"
+    ],
+    [
+      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.",
+      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.\n    // The free PolyBLEP pulse needs no crossing count. It keeps the\n    // last step here for a fall repositioned by the width control."
+    ]
+  ],
+  "whole": [
+    [
+      "        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);",
+      "        if (stepWatch_ && steadyInc_ != phaseInc_) watchStep(steadyInc_);"
+    ],
+    [
+      "        if constexpr (W == Waveform::Square) stepInc_ = inc;",
+      "        if constexpr (W == Waveform::Square) steadyInc_ = inc;"
+    ],
+    [
+      "            case Waveform::Square:\n                if (n != 0) stepInc_ = phaseInc_;\n                renderPolyOf<Waveform::Square>(out, n);\n                break;",
+      "            case Waveform::Square:   renderPolyOf<Waveform::Square>(out, n); break;"
+    ],
+    [
+      "                q = polyZone(fallingEdge(), level);\n                stepInc_ = inc;",
+      "                q = polyZone(fallingEdge(), level);"
+    ],
+    [
+      "        if (path == kPathPoly)\n        {",
+      "        if (path == kPathPoly)\n        {\n            if (numSamples != 0) steadyInc_ = phaseInc_;"
+    ],
+    [
+      "        if constexpr (W == Waveform::Square)\n            if (n != 0) stepInc_ = phaseInc_;",
+      "        if constexpr (W == Waveform::Square)\n            if (n != 0) steadyInc_ = phaseInc_;"
+    ],
+    [
+      "    {\n        if (!syncOn_) stepInc_ = phaseInc_;",
+      "    {"
+    ],
+    [
+      "        if (waveform_ != Waveform::Square) stepInc_ = held;",
+      "        stepInc_ = waveform_ == Waveform::Square ? steadyInc_ : held;"
+    ],
+    [
+      "            case Waveform::Square:\n                stepInc_ = inc;",
+      "            case Waveform::Square:\n                steadyInc_ = inc;"
+    ],
+    [
+      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
+      "            if (antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
+    ],
+    [
+      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) stepInc_ = held;",
+      "        if (wasOn && !syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) steadyInc_ = held;"
+    ],
+    [
+      "    /// within its size). In the free PolyBLEP pulse every sample keeps\n    /// its own step, since a width change can put the edge anywhere.\n    /// For other free waves holdStep() writes it only while needed.\n    /// Under hard sync with PolyBLEP this slot holds the correction",
+      "    /// within its size): the increment of the last step while stepPending_\n    /// (see holdStep()), which only stands without hard sync and is written\n    /// before it is read; and under hard sync and its PolyBLEP the correction"
+    ],
+    [
+      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.",
+      "    int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.\n    // The free PolyBLEP pulse needs no crossing count. It keeps the\n    // last step here for a fall repositioned by the width control."
+    ]
+  ]
+}

@@ -7556,6 +7556,8 @@ private:
         if (syncOn_)
         {
             syncOn_ = false;
+            // The slave left its own corrections in the store.
+            steadyInc_ = -1.0;
             special_ = false;
             refreshBlockPath();
             refreshSyncPath();
@@ -7604,6 +7606,7 @@ private:
         }
         const bool wasOn = syncOn_;
         syncOn_ = phaseInc_ > 0.0;
+        if (wasOn && !syncOn_) steadyInc_ = -1.0;
         special_ = syncOn_;
         refreshBlockPath();
         refreshSyncPath();

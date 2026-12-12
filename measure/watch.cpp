@@ -44,6 +44,7 @@ Result<T> render(int wave, int pattern, bool adjacent, int path)
     O osc;
     osc.prepare(rate);
     osc.setAntiAliasing(A::MinBLEP);
+    if (pattern >= 8) osc.setSyncAntiAliasing(pattern == 10 || pattern == 11 ? A::PolyBLEP : A::MinBLEP);
     osc.setWaveform(forms[static_cast<std::size_t>(wave)]);
     if (wave == 3) osc.setTriangleShape(S::Linear);
     osc.setFrequency(T(rate * 0.125));
@@ -78,6 +79,19 @@ Result<T> render(int wave, int pattern, bool adjacent, int path)
     for (std::size_t i = 0; i < length;)
     {
         std::size_t n = path == 0 ? 1 : std::min(length - i, blocks[block++ % blocks.size()]);
+        if (pattern >= 8)
+        {
+            const bool repeat = (pattern & 1) != 0;
+            const auto time = [repeat](std::size_t k) { return repeat ? k % 8 : k; };
+            if (time(i) == 0) osc.setSyncRatio(T(2.375));
+            if (time(i) == 3)
+            {
+                if (pattern >= 12) osc.setFrequency(T(0));
+                osc.setSyncRatio(T(0));
+            }
+            for (std::size_t k = 1; k < n; ++k)
+                if (time(i + k) == 0 || time(i + k) == 3) { n = k; break; }
+        }
         if (wave == 1)
         {
             osc.setPulseWidth(width[i]);
@@ -115,7 +129,7 @@ bool check(int wide)
 {
     bool ok = true;
     for (int wave = 0; wave < 4; ++wave)
-    for (int pattern = 0; pattern <= 7; ++pattern)
+    for (int pattern = 0; pattern <= 13; ++pattern)
     {
         if (wave != 1 && pattern >= 3 && pattern <= 5) continue;
         const auto actual = render<T>(wave, pattern, false, 0);

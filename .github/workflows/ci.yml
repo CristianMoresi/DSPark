@@ -10,11 +10,11 @@ on:
 permissions:
   contents: read
 
-# A pitch or duty excursion can disappear before an edge is reached.
+# Watch both paths out of hard sync as well as duty and pitch changes.
 jobs:
   trial:
     if: inputs.part == 'trial'
-    name: Continuity between crossings (${{ matrix.target }})
+    name: Continuity across sync releases (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 80
@@ -105,7 +105,7 @@ jobs:
           exit "$status"
   baseline:
     if: inputs.part == 'baseline'
-    name: Continuity between crossings (${{ matrix.target }})
+    name: Continuity across sync releases (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 80
@@ -198,7 +198,7 @@ jobs:
           exit "$status"
   portable:
     if: inputs.part == 'portable'
-    name: Continuity between crossings (${{ matrix.target }})
+    name: Continuity across sync releases (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 80
@@ -291,7 +291,7 @@ jobs:
           exit "$status"
   mac:
     if: inputs.part == 'mac'
-    name: Continuity between crossings (${{ matrix.target }})
+    name: Continuity across sync releases (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 80

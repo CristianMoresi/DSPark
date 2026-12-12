@@ -11,7 +11,7 @@ def read(name):
         key = tuple(map(int, p[1:5]))
         assert key not in result, key
         result[key] = p
-    assert len(result) in (46, 92), len(result)
+    assert len(result) in (94, 188), len(result)
     return result
 
 old = read("old")
@@ -38,7 +38,7 @@ for key, natural in old.items():
         assert new[5:] == probe[5:], (key, new, probe)
     else:
         assert new[18] == plain[18] and float(new[9]) <= (1.e-10 if key[0] == 8 else 1.e-5), (key, new, plain)
-        if event in (1, 3, 7):
+        if event in (1, 3, 7, 8, 10, 12):
             assert int(new[5]) == 1 and int(new[6]) >= 4096, (key, new)
         else:
             assert new[16] == plain[16] and int(new[5]) == 0, (key, new, plain)

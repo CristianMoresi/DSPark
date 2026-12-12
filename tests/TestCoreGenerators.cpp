@@ -3670,7 +3670,7 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
 }
 
 // Equal increments at two edges need not mean a steady note. Move the
-// pitch or width strictly between edges and return to it for each crossing.
+// pitch or width strictly between edges or release hard sync before one.
 // A second oscillator adds one grid unit on two crossing steps and takes
 // it back on the next two. Its pitch at the edges cannot stay constant,
 // and the perturbation must not change the sound by more than roundoff.
@@ -3689,9 +3689,10 @@ DSPARK_TEST(Oscillator_table_keeps_transients_between_equal_crossing_steps)
     {
         simd::setRuntimeDispatch(set != 0);
         for (size_t form = 0; form < 4; ++form)
-            for (int change = 0; change < 4; ++change)
+            for (int change = 0; change < 10; ++change)
             {
-                const bool width = change >= 2;
+                const bool width = change >= 2 && change < 4;
+                const bool synced = change >= 4;
                 if (width && forms[form] != W::Square) continue;
                 O sample, block, closePitch;
                 O* const all[] = { &sample, &block, &closePitch };
@@ -3699,6 +3700,9 @@ DSPARK_TEST(Oscillator_table_keeps_transients_between_equal_crossing_steps)
                 {
                     osc->prepare(rate);
                     osc->setAntiAliasing(O::AntiAliasing::MinBLEP);
+                    if (synced)
+                        osc->setSyncAntiAliasing(change == 6 || change == 7 ? O::AntiAliasing::PolyBLEP
+                                                                          : O::AntiAliasing::MinBLEP);
                     osc->setWaveform(forms[form]);
                     if (form == 3) osc->setTriangleShape(O::TriangleShape::Linear);
                     osc->setFrequency(hz);
@@ -3715,6 +3719,25 @@ DSPARK_TEST(Oscillator_table_keeps_transients_between_equal_crossing_steps)
                 {
                     const auto duty = [repeat](size_t k) { return (repeat ? k % 8 : k) == 1 ? 0.0625 : 0.5; };
                     size_t n = std::min(total - i, lengths[part++ % std::size(lengths)]);
+                    if (synced)
+                    {
+                        const auto atStep = [repeat](size_t k) { return repeat ? k % 8 : k; };
+                        for (auto* osc : all)
+                        {
+                            if (atStep(i) == 0) osc->setSyncRatio(2.375);
+                            if (atStep(i) == 3)
+                            {
+                                if (change >= 8) osc->setFrequency(0.0);
+                                osc->setSyncRatio(0.0);
+                            }
+                        }
+                        for (size_t j = 1; j < n; ++j)
+                            if (atStep(i + j) == 0 || atStep(i + j) == 3)
+                            {
+                                n = j;
+                                break;
+                            }
+                    }
                     if (width)
                     {
                         for (auto* osc : all) osc->setPulseWidth(duty(i));
@@ -3729,8 +3752,8 @@ DSPARK_TEST(Oscillator_table_keeps_transients_between_equal_crossing_steps)
                     {
                         const size_t k = repeat ? (i + j) % 8 : i + j;
                         pitch[j] = hz;
-                        if (!width && k == 0) pitch[j] += rate * 0.0625;
-                        if (!width && repeat && k == 4) pitch[j] -= rate * 0.0625;
+                        if (!synced && !width && k == 0) pitch[j] += rate * 0.0625;
+                        if (!synced && !width && repeat && k == 4) pitch[j] -= rate * 0.0625;
                     }
                     block.processBlock(y.data(), n, pitch.data());
                     for (size_t j = 0; j < n; ++j)

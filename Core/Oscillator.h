@@ -1637,12 +1637,22 @@ private:
     template <bool After>
     static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2) noexcept
     {
+#if DSPARK_ARC_MODE == 1
         constexpr Phase c0 = After ? 0x1.555555e27a5d0p-5 : 0x1.555554f1896fcp-5;
         constexpr Phase c1 = After ? 0x1.11107232e2ae1p-7 : 0x1.1110a06d5a770p-7;
         constexpr Phase c2 = After ? 0x1.6c4fa50c658c8p-10 : 0x1.6bedd44272e79p-10;
         constexpr Phase c3 = After ? 0x1.990895725e128p-13 : 0x1.9ad9bdc0de519p-13;
         constexpr Phase c4 = After ? 0x1.fa10973d80f2fp-16 : 0x1.584b4fdbe7659p-16;
         return c0 + x * c1 + x2 * (c2 + x * c3 + x2 * c4);
+#else
+        constexpr Phase c0 = After ? 0x1.5555555555555p-5 : 0x1.5555555555555p-5;
+        constexpr Phase c1 = After ? 0x1.111111489f508p-7 : 0x1.111110e887404p-7;
+        constexpr Phase c2 = After ? 0x1.6c16445801adcp-10 : 0x1.6c1665ec705fap-10;
+        constexpr Phase c3 = After ? 0x1.a046d30b8a451p-13 : 0x1.9ff8c8b413a4fp-13;
+        constexpr Phase c4 = After ? 0x1.9a867fd8b32b1p-16 : 0x1.9bd86e5cfccf4p-16;
+        constexpr Phase c5 = After ? 0x1.b911d09b316bdp-19 : 0x1.37dbd4c96d126p-19;
+        return c0 + x * c1 + x2 * (c2 + x * c3 + x2 * (c4 + x * c5));
+#endif
     }
 
     /** @brief s^3 (@p lead + s @p p4 @p factor), rounded on its own: the
@@ -1667,10 +1677,18 @@ private:
      */
     static DSPARK_OSC_INLINE Phase triangleMoment(Phase lam2, Phase blend) noexcept
     {
+#if DSPARK_ARC_MODE == 1
         const Phase m0 = 0x1.99999a4d97e1fp-4 - blend * 0x1.111111d11a955p-6;
         const Phase m1 = 0x1.d419f7140f3b2p-9 - blend * 0x1.a0167e7def761p-11;
         const Phase m2 = 0x1.17aeac4c3b7a3p-14 - blend * 0x1.17d5b6e88a101p-16;
         return m0 + lam2 * (m1 + lam2 * m2);
+#else
+        const Phase m0 = 0x1.999999999999ap-4 - blend * 0x1.1111111111111p-6;
+        const Phase m1 = 0x1.d41d42005a260p-9 - blend * 0x1.a01a01d142a89p-11;
+        const Phase m2 = 0x1.1565dc9c8cc67p-14 - blend * 0x1.1565c5921cd78p-16;
+        const Phase m3 = 0x1.95bc6b8261237p-21 - blend * 0x1.b0e2901907425p-23;
+        return m0 + lam2 * (m1 + lam2 * (m2 + lam2 * m3));
+#endif
     }
 
     /// The ways renderPoly() writes a PolyBLEP block (see polyWay()): by

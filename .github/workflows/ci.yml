@@ -1,207 +1,99 @@
 name: CI
+
 on:
   workflow_dispatch:
     inputs:
       part:
+        description: "Select a timing job with explicit function order"
         type: choice
         required: true
         default: trial
-        options: [trial, baseline, portable, mac]
+        options:
+          - trial
+          - baseline
+          - portable
+          - census-arm
+          - census-x64
+          - census-x64-v3
+          - census-msvc
+          - mac
+
 permissions:
   contents: read
 
-# Watch both paths out of hard sync as well as duty and pitch changes.
+# Check the transition from a changing note to a held one.
+# Every timed job includes the published build and a separate control.
+# All timings run serially after the builds finish.
+
 jobs:
-  trial:
+  shapes:
     if: inputs.part == 'trial'
-    name: Continuity across sync releases (${{ matrix.target }})
+    name: Runs between crossings (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
-    timeout-minutes: 80
+    timeout-minutes: 145
     strategy:
       fail-fast: false
       matrix:
         include:
           - { target: gcc-v3, os: ubuntu-latest, cxx: g++, options: -march=x86-64-v3 }
+          - { target: gcc-arm64, os: ubuntu-24.04-arm, cxx: g++, options: "" }
     steps:
       - uses: actions/checkout@v7
-        timeout-minutes: 3
+        timeout-minutes: 4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v7
-        timeout-minutes: 3
-        with:
-          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
-          path: old
-          persist-credentials: false
+          fetch-depth: 10
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
         with:
           arch: x64
-      - name: Prepare the probe and two controls
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -eu
-          git rev-parse HEAD
-          python3 measure/setup.py
-      - name: Compare samples and the exact switching instants
-        shell: bash
-        timeout-minutes: 25
-        env:
-          CXX: ${{ matrix.cxx }}
-          FLAGS: ${{ matrix.options }}
-        run: |
-          set -eu
-          status=0
-          for variant in old trace table target fixed; do
-            echo "Form $variant"
-            inc=$variant
-            argument=-DTRACE
-            if [ "$variant" = old ]; then argument=""; fi
-            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
-            fi
-            rc=0
-            ./check.exe > "$variant.txt" || rc=$?
-            cat "$variant.txt"
-            echo "Test status $rc"
-            if [ "$rc" != 0 ]; then status=1; fi
-          done
-          python3 measure/results.py
-          exit "$status"
-      - name: Reproduce the transient and check the whole generator unit
-        timeout-minutes: 35
-        if: always()
+      - name: Check tests and compare every path
+        timeout-minutes: 100
         shell: bash
         env:
           CXX: ${{ matrix.cxx }}
           FLAGS: ${{ matrix.options }}
-        run: |
-          set -eu
-          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          status=0
-          for inc in old .; do
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
-            fi
-            rc=0
-            if [ "$inc" = old ]; then
-              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
-              echo "Old status $rc"
-              if [ "$rc" != 1 ]; then status=1; fi
-            else
-              ./test.exe || rc=$?
-              echo "Fixed status $rc"
-              if [ "$rc" != 0 ]; then status=1; fi
-            fi
-          done
-          exit "$status"
+        run: bash measure/check.sh
+
   baseline:
     if: inputs.part == 'baseline'
-    name: Continuity across sync releases (${{ matrix.target }})
+    name: Runs between crossings (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
-    timeout-minutes: 80
+    timeout-minutes: 145
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: gcc-arm64, os: ubuntu-24.04-arm, cxx: g++, options: "" }
           - { target: gcc-x64, os: ubuntu-latest, cxx: g++, options: -march=x86-64 }
           - { target: msvc, os: windows-latest, cxx: cl, options: "" }
     steps:
       - uses: actions/checkout@v7
-        timeout-minutes: 3
+        timeout-minutes: 4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v7
-        timeout-minutes: 3
-        with:
-          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
-          path: old
-          persist-credentials: false
+          fetch-depth: 10
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
         with:
           arch: x64
-      - name: Prepare the probe and two controls
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -eu
-          git rev-parse HEAD
-          python3 measure/setup.py
-      - name: Compare samples and the exact switching instants
-        shell: bash
-        timeout-minutes: 25
-        env:
-          CXX: ${{ matrix.cxx }}
-          FLAGS: ${{ matrix.options }}
-        run: |
-          set -eu
-          status=0
-          for variant in old trace table target fixed; do
-            echo "Form $variant"
-            inc=$variant
-            argument=-DTRACE
-            if [ "$variant" = old ]; then argument=""; fi
-            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
-            fi
-            rc=0
-            ./check.exe > "$variant.txt" || rc=$?
-            cat "$variant.txt"
-            echo "Test status $rc"
-            if [ "$rc" != 0 ]; then status=1; fi
-          done
-          python3 measure/results.py
-          exit "$status"
-      - name: Reproduce the transient and check the whole generator unit
-        timeout-minutes: 35
-        if: always()
+      - name: Check tests and compare every path
+        timeout-minutes: 100
         shell: bash
         env:
           CXX: ${{ matrix.cxx }}
           FLAGS: ${{ matrix.options }}
-        run: |
-          set -eu
-          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          status=0
-          for inc in old .; do
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
-            fi
-            rc=0
-            if [ "$inc" = old ]; then
-              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
-              echo "Old status $rc"
-              if [ "$rc" != 1 ]; then status=1; fi
-            else
-              ./test.exe || rc=$?
-              echo "Fixed status $rc"
-              if [ "$rc" != 0 ]; then status=1; fi
-            fi
-          done
-          exit "$status"
+        run: bash measure/check.sh
+
   portable:
     if: inputs.part == 'portable'
-    name: Continuity across sync releases (${{ matrix.target }})
+    name: Runs between crossings (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
-    timeout-minutes: 80
+    timeout-minutes: 145
     strategy:
       fail-fast: false
       matrix:
@@ -211,172 +103,472 @@ jobs:
           - { target: two-lanes, os: ubuntu-24.04-arm, cxx: clang++, options: -DDSPARK_OSC_APPLE_KERNELS=1 }
     steps:
       - uses: actions/checkout@v7
-        timeout-minutes: 3
+        timeout-minutes: 4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v7
-        timeout-minutes: 3
-        with:
-          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
-          path: old
-          persist-credentials: false
+          fetch-depth: 10
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
         with:
           arch: x64
-      - name: Prepare the probe and two controls
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -eu
-          git rev-parse HEAD
-          python3 measure/setup.py
-      - name: Compare samples and the exact switching instants
-        shell: bash
-        timeout-minutes: 25
-        env:
-          CXX: ${{ matrix.cxx }}
-          FLAGS: ${{ matrix.options }}
-        run: |
-          set -eu
-          status=0
-          for variant in old trace table target fixed; do
-            echo "Form $variant"
-            inc=$variant
-            argument=-DTRACE
-            if [ "$variant" = old ]; then argument=""; fi
-            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
-            fi
-            rc=0
-            ./check.exe > "$variant.txt" || rc=$?
-            cat "$variant.txt"
-            echo "Test status $rc"
-            if [ "$rc" != 0 ]; then status=1; fi
-          done
-          python3 measure/results.py
-          exit "$status"
-      - name: Reproduce the transient and check the whole generator unit
-        timeout-minutes: 35
-        if: always()
+      - name: Check tests and compare every path
+        timeout-minutes: 100
         shell: bash
         env:
           CXX: ${{ matrix.cxx }}
           FLAGS: ${{ matrix.options }}
-        run: |
-          set -eu
-          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          status=0
-          for inc in old .; do
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
-            fi
-            rc=0
-            if [ "$inc" = old ]; then
-              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
-              echo "Old status $rc"
-              if [ "$rc" != 1 ]; then status=1; fi
-            else
-              ./test.exe || rc=$?
-              echo "Fixed status $rc"
-              if [ "$rc" != 0 ]; then status=1; fi
-            fi
-          done
-          exit "$status"
-  mac:
-    if: inputs.part == 'mac'
-    name: Continuity across sync releases (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+        run: bash measure/check.sh
+
+  census-x64:
+    name: Census (GCC x64, ${{ matrix.march }})
+    if: inputs.part == 'census-x64' || inputs.part == 'census-x64-v3'
+    runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 80
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: apple, os: macos-latest, cxx: clang++, options: "" }
+        march: ["${{ endsWith(inputs.part, '-v3') && '-march=x86-64-v3' || '-march=x86-64' }}"]
+    env:
+      RAMP_SETS: none
+      REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
+      REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
+      REF_LD: c3RtbGli
+      ADAPT: Ly8gQWRhcHRlciBmb3IgcmVmZXJlbmNlIEEncyBmcmVlLXJ1bm5pbmcgb3NjaWxsYXRvciAoYnVpbHQgaW4gdGhlIHJ1bm5lciBvbmx5KS4KI2luY2x1ZGUgPGFsZ29yaXRobT4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxuZXc+CiNpbmNsdWRlICJwbGFpdHMvZHNwL29zY2lsbGF0b3Ivb3NjaWxsYXRvci5oIgoKbmFtZXNwYWNlIHsKCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bkhlbGQoZmxvYXQgZm5vcm0sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IgbzsKICAgIG8uSW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpICs9IGJsb2NrKQogICAgICAgIG8uUmVuZGVyPFM+KGZub3JtLCBwdywgb3V0ICsgaSwgc3RhdGljX2Nhc3Q8c2l6ZV90PihzdGQ6Om1pbihibG9jaywgbiAtIGkpKSk7Cn0KCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bk1vdmluZyhjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgcGxhaXRzOjpPc2NpbGxhdG9yIG87CiAgICBvLkluaXQoKTsKICAgIGludCBrID0gMDsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgbjsgaSArPSBibG9jaykKICAgIHsKICAgICAgICBvLlJlbmRlcjxTPihmMTZba10sIHB3LCBvdXQgKyBpLCBzdGF0aWNfY2FzdDxzaXplX3Q+KHN0ZDo6bWluKGJsb2NrLCBuIC0gaSkpKTsKICAgICAgICBrID0gKGsgKyAxKSAmIDE1OwogICAgfQp9Cgp0ZW1wbGF0ZSA8cGxhaXRzOjpPc2NpbGxhdG9yU2hhcGUgUz4Kdm9pZCBydW5QZXJTYW1wbGUoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHBsYWl0czo6T3NjaWxsYXRvciBvOwogICAgby5Jbml0KCk7CiAgICBmb3IgKGludCBpID0gMDsgaSA8IG47ICsraSkgby5SZW5kZXI8Uz4oZm5baV0sIHB3LCBvdXQgKyBpLCAxKTsKfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgb2JqZWN0IGluIG1lbW9yeSB0aGUgY29tcGlsZXIgY2Fubm90IHNlZSB0aHJvdWdoLCBhcwovLyBhIGNhbGxlcidzIG9iamVjdCBpczogaXRzIHN0YXRlIGdvZXMgdG8gbWVtb3J5IGFuZCBiYWNrIGV2ZXJ5IGNhbGwuCmFsaWduYXMoNjQpIHVuc2lnbmVkIGNoYXIgZ1JlZkFyZW5hWzEgPDwgMTJdOwpwbGFpdHM6Ok9zY2lsbGF0b3IqIHZvbGF0aWxlIGdSZWZPYmplY3QgPSBudWxscHRyOwoKdGVtcGxhdGUgPHBsYWl0czo6T3NjaWxsYXRvclNoYXBlIFM+CnZvaWQgcnVuUGVyU2FtcGxlSW5NZW1vcnkoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIGdSZWZPYmplY3QgPSBuZXcgKGdSZWZBcmVuYSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IqIGNvbnN0IG8gPSBnUmVmT2JqZWN0OwogICAgby0+SW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyArK2kpIG8tPlJlbmRlcjxTPihmbltpXSwgcHcsIG91dCArIGksIDEpOwp9Cgp9IC8vIG5hbWVzcGFjZQoKLy8gc2hhcGUgMTogdGhlIHNhdzsgMjogdGhlIHRyaWFuZ2xlOyA0OiB0aGUgc3F1YXJlLiBuIHNhbXBsZXMgaW4gY2FsbHMgb2YKLy8gYGJsb2NrYCBzYW1wbGVzLCB0aGUgcGl0Y2ggaW4gY3ljbGVzIHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3JlbmRlcihpbnQgc2hhcGUsIGZsb2F0IGZub3JtLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkU+KGZub3JtLCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbm9ybSwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgIH0KfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgcGl0Y2ggbW92ZWQgYmVmb3JlIGV2ZXJ5IGNhbGw6IGYxNltrXSwgayBydW5uaW5nCi8vIHRocm91Z2ggdGhlIHNpeHRlZW4gc3RlcHMuCmV4dGVybiAiQyIgdm9pZCByZWZBX21vdmluZyhpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmMTYsIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGYxNiwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBjYXNlIDQ6IHJ1bk1vdmluZzxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZjE2LCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgfQp9CgovLyBBIHBpdGNoIG9mIGl0cyBvd24gZm9yIGV2ZXJ5IHNhbXBsZSwgZm5baV06IGNhbGxzIG9mIG9uZSBzYW1wbGUsIHRoZSBvbmx5Ci8vIHdheSB0aGUgcmVmZXJlbmNlIHRha2VzIGEgZnJlcXVlbmN5IHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZShpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmbiwgZmxvYXQgcHcsIGZsb2F0KiBvdXQsIGludCBuKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgfQp9CgovLyByZWZBX3BlcnNhbXBsZSgpIHdpdGggdGhlIG9iamVjdCBpbiBtZW1vcnkuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZV9tZW0oaW50IHNoYXBlLCBjb25zdCBmbG9hdCogZm4sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbikKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGVJbk1lbW9yeTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgIH0KfQoKZXh0ZXJuICJDIiBzdGQ6OnNpemVfdCBmaXJzdFNpemUoKSB7IHJldHVybiBzaXplb2YocGxhaXRzOjpPc2NpbGxhdG9yKTsgfQpleHRlcm4gIkMiIHZvaWQgZmlyc3RJbml0KHZvaWQqIHBsYWNlKSB7CiAgICBhdXRvKiBwID0gbmV3IChwbGFjZSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwLT5Jbml0KCk7Cn0KZXh0ZXJuICJDIiB2b2lkIGZpcnN0Q2xvc2Uodm9pZCogcGxhY2UpIHsgc3RhdGljX2Nhc3Q8cGxhaXRzOjpPc2NpbGxhdG9yKj4ocGxhY2UpLT5+T3NjaWxsYXRvcigpOyB9
+      REF_B: aHR0cHM6Ly9naXRodWIuY29tL1NpZ25hbHNtaXRoLUF1ZGlvL2VsbGlwdGljLWJsZXA=
+      ADAPT_B: Ly8gQW4gaW5kZXBlbmRlbnQgcG9sZSBiYW5rLiBUaGUgcGhhc2UgYW5kIGl0cyBzdGVwcyBhcmUgb24gdGhlIGlucHV0IGdyaWQuCiNpbmNsdWRlIDxhbGdvcml0aG0+CiNpbmNsdWRlIDxjbWF0aD4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxjc3RkaW50PgojaW5jbHVkZSA8bmV3PgojaW5jbHVkZSAiZWxsaXB0aWMtYmxlcC5oIgoKbmFtZXNwYWNlIGV4dGVybmFsIHsKdXNpbmcgQmFuayA9IHNpZ25hbHNtaXRoOjpibGVwOjpFbGxpcHRpY0JsZXA8ZmxvYXQ+Owp1c2luZyBQb2xlcyA9IEJhbms6OkNvZWZmczsKc3RydWN0IFZvaWNlIHsKICAgIEJhbmsgYmFua3s0ODAwMC4wZiwgMTI3fTsKICAgIGRvdWJsZSBwaGFzZSA9IDAuMCwgbGFzdCA9IDAuMDsKICAgIHRlbXBsYXRlPGJvb2wgTGluZSwgYm9vbCBIZWxkPgogICAgaW5saW5lIGZsb2F0IG5leHQoZG91YmxlIHN0ZXApIHsKICAgICAgICBjb25zdCBib29sIHJpc2luZyA9IHBoYXNlIDwgMC41OwogICAgICAgIGlmIGNvbnN0ZXhwciAoIUhlbGQpIHsKICAgICAgICAgICAgaWYgKHN0ZXAgIT0gbGFzdCkgewogICAgICAgICAgICAgICAgY29uc3QgZG91YmxlIGNoYW5nZSA9IChMaW5lID8gKHJpc2luZyA/IDQuMCA6IC00LjApIDogMi4wKSAqIChzdGVwIC0gbGFzdCk7CiAgICAgICAgICAgICAgICBiYW5rLmFkZChzdGF0aWNfY2FzdDxmbG9hdD4oY2hhbmdlKSwgMik7CiAgICAgICAgICAgIH0KICAgICAgICAgICAgbGFzdCA9IHN0ZXA7CiAgICAgICAgfQogICAgICAgIGNvbnN0IGRvdWJsZSByYXcgPSBMaW5lID8gKHJpc2luZyA/IDQuMCpwaGFzZSAtIDEuMCA6IDMuMCAtIDQuMCpwaGFzZSkgOiAyLjAqcGhhc2UgLSAxLjA7CiAgICAgICAgY29uc3QgZmxvYXQgcmVzdWx0ID0gc3RhdGljX2Nhc3Q8ZmxvYXQ+KHJhdykgKyBiYW5rLmdldCgpOwogICAgICAgIGJhbmsuc3RlcCgpOwogICAgICAgIGNvbnN0IGRvdWJsZSBhZnRlciA9IHBoYXNlICsgc3RlcDsKICAgICAgICBjb25zdCBkb3VibGUgY29ybmVyID0gKExpbmUgJiYgcmlzaW5nKSA/IDAuNSA6IDEuMDsKICAgICAgICBpZiAoYWZ0ZXIgPj0gY29ybmVyICYmIHN0ZXAgPiAwKSB7CiAgICAgICAgICAgIGNvbnN0IGZsb2F0IGRpc3RhbmNlID0gc3RkOjptaW4oc3RhdGljX2Nhc3Q8ZmxvYXQ+KChhZnRlciAtIGNvcm5lcikvc3RlcCksIHN0ZDo6bmV4dGFmdGVyKDEuMGYsIDAuMGYpKTsKICAgICAgICAgICAgaWYgY29uc3RleHByIChMaW5lKQogICAgICAgICAgICAgICAgYmFuay5hZGQoc3RhdGljX2Nhc3Q8ZmxvYXQ+KChyaXNpbmcgPyAtOC4wIDogOC4wKSAqIHN0ZXApLCAyLCBkaXN0YW5jZSk7CiAgICAgICAgICAgIGVsc2UgYmFuay5hZGQoLTIuMGYsIDEsIGRpc3RhbmNlKTsKICAgICAgICB9CiAgICAgICAgcGhhc2UgPSBhZnRlciA+PSAxLjAgPyBhZnRlciAtIDEuMCA6IGFmdGVyOwogICAgICAgIHJldHVybiByZXN1bHQ7CiAgICB9CiAgICB0ZW1wbGF0ZTxib29sIExpbmUsIGJvb2wgSGVsZD4KICAgIHZvaWQgcmVuZGVyKGNvbnN0IGRvdWJsZSogZCwgZmxvYXQqIGRzdCwgaW50IG4pIHsKICAgICAgICBjb25zdCBkb3VibGUgZmlyc3QgPSBkWzBdOwogICAgICAgIGZvciAoaW50IGo9MDsgajxuOyArK2opIGRzdFtqXSA9IG5leHQ8TGluZSwgSGVsZD4oSGVsZCA/IGZpcnN0IDogZFtqXSk7CiAgICB9Cn07Cn0KCmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kU2l6ZSgpIHsgcmV0dXJuIHNpemVvZihleHRlcm5hbDo6Vm9pY2UpOyB9CmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kVGFibGUoKSB7CiAgICByZXR1cm4gMTI4ICogKGV4dGVybmFsOjpQb2xlczo6Y29tcGxleENvdW50ICsgZXh0ZXJuYWw6OlBvbGVzOjpyZWFsQ291bnQpICogc2l6ZW9mKGV4dGVybmFsOjpCYW5rOjpDb21wbGV4KTsKfQpleHRlcm4gIkMiIHZvaWQgc2Vjb25kSW5pdCh2b2lkKiBwbGFjZSkgeyBuZXcgKHBsYWNlKSBleHRlcm5hbDo6Vm9pY2U7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZENsb3NlKHZvaWQqIHBsYWNlKSB7IHN0YXRpY19jYXN0PGV4dGVybmFsOjpWb2ljZSo+KHBsYWNlKS0+flZvaWNlKCk7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFN0YXJ0KHZvaWQqIHBsYWNlLCBkb3VibGUgZmlyc3QpIHsKICAgIGF1dG8mIG8gPSAqc3RhdGljX2Nhc3Q8ZXh0ZXJuYWw6OlZvaWNlKj4ocGxhY2UpOwogICAgby5iYW5rLnJlc2V0KCk7CiAgICBvLnBoYXNlID0gMC4wOwogICAgby5sYXN0ID0gZmlyc3Q7Cn0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFJ1bih2b2lkKiBwbGFjZSwgY29uc3QgZG91YmxlKiBkZWx0YSwgZmxvYXQqIG91dCwgaW50IG4sIGludCBsaW5lLCBpbnQgaGVsZCkgewogICAgYXV0byYgbyA9ICpzdGF0aWNfY2FzdDxleHRlcm5hbDo6Vm9pY2UqPihwbGFjZSk7CiAgICBpZiAobGluZSkgewogICAgICAgIGlmIChoZWxkKSBvLnJlbmRlcjx0cnVlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPHRydWUsIGZhbHNlPihkZWx0YSwgb3V0LCBuKTsKICAgIH0gZWxzZSB7CiAgICAgICAgaWYgKGhlbGQpIG8ucmVuZGVyPGZhbHNlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPGZhbHNlLCBmYWxzZT4oZGVsdGEsIG91dCwgbik7CiAgICB9Cn0=
+      MARCH: ${{ matrix.march }}
     steps:
       - uses: actions/checkout@v7
-        timeout-minutes: 3
+        timeout-minutes: 5
         with:
-          persist-credentials: false
+          fetch-depth: 10
+      - name: Processor
+        timeout-minutes: 2
+        run: grep -m1 -P "model name\t:" /proc/cpuinfo
+      - name: Check shell syntax
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          for file in measure/*.sh; do bash -n "$file" || exit 1; done
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" -m py_compile measure/*.py
+      - name: The reference and main's headers
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          git clone -q --depth 1 "$(echo "$REF_A" | base64 -d)" ra > /dev/null 2>&1
+          mkdir -p rb
+          git clone -q --depth 1 "$(echo "$REF_L" | base64 -d)" "rb/$(echo "$REF_LD" | base64 -d)" > /dev/null 2>&1
+          git -C ra rev-parse HEAD
+          git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
+          echo "$ADAPT" | base64 -d > adapt.cpp
+          g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
+          git init -q rc
+          git -C rc fetch -q --depth 1 "$(echo "$REF_B" | base64 -d)" 77bf9866b705ddffe4870b40020411cf9192cf3b > get.log 2>&1
+          git -C rc checkout -q --detach FETCH_HEAD >> get.log 2>&1
+          git -C rc rev-parse HEAD
+          echo "$ADAPT_B" | base64 -d > second.cpp
+          g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
+          g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
+          git fetch -q --depth 1 origin main
+          test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          mkdir -p old
+          git archive FETCH_HEAD Core | tar -x -C old
+          echo "main's headers at $(git log -1 --format=%h FETCH_HEAD)"
+          git log -1 --format='headers %h %s'
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/forms.py
+      - name: Compare storage and setup
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          set -eu
+          for variant in old . vcold vgate vwhole; do
+            for flag in TRACK CLOCK; do
+              if [ "$RUNNER_OS" = Windows ]; then
+                cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
+              else
+                driver=g++
+                if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+                "$driver" -std=c++20 -O2 $MARCH -D"$flag" -I "$variant" measure/setup.cpp -o setup.exe
+              fi
+              echo "$flag"
+              ./setup.exe "$variant"
+            done
+          done
+      - name: Build the census
+        timeout-minutes: 130
+        shell: bash
+        run: bash measure/census_build.sh gcc "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2 main3 mainc3 tgt3 cold3 gate3 whole3 main4 mainc4 tgt4 cold4 gate4 whole4"
+      - name: Compare linked positions
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          for f in x_*-poly-4; do
+            echo "File $f"
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+          done
+      - name: Run the census
+        timeout-minutes: 130
+        shell: bash
+        run: |
+          bash measure/census_run.sh 3
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/verify.py census 3 4
+      - name: Keep the census rows
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v7
+        with:
+          name: scost-census-gcc-x64-${{ matrix.march }}
+          retention-days: 7
+          path: |
+            rows.txt
+            poles.txt
+            order-census/
+
+  census-msvc:
+    name: Census (MSVC x64)
+    if: inputs.part == 'census-msvc'
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 340
+    env:
+      RAMP_SETS: none
+      REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
+      REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
+      REF_LD: c3RtbGli
+      ADAPT: Ly8gQWRhcHRlciBmb3IgcmVmZXJlbmNlIEEncyBmcmVlLXJ1bm5pbmcgb3NjaWxsYXRvciAoYnVpbHQgaW4gdGhlIHJ1bm5lciBvbmx5KS4KI2luY2x1ZGUgPGFsZ29yaXRobT4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxuZXc+CiNpbmNsdWRlICJwbGFpdHMvZHNwL29zY2lsbGF0b3Ivb3NjaWxsYXRvci5oIgoKbmFtZXNwYWNlIHsKCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bkhlbGQoZmxvYXQgZm5vcm0sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IgbzsKICAgIG8uSW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpICs9IGJsb2NrKQogICAgICAgIG8uUmVuZGVyPFM+KGZub3JtLCBwdywgb3V0ICsgaSwgc3RhdGljX2Nhc3Q8c2l6ZV90PihzdGQ6Om1pbihibG9jaywgbiAtIGkpKSk7Cn0KCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bk1vdmluZyhjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgcGxhaXRzOjpPc2NpbGxhdG9yIG87CiAgICBvLkluaXQoKTsKICAgIGludCBrID0gMDsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgbjsgaSArPSBibG9jaykKICAgIHsKICAgICAgICBvLlJlbmRlcjxTPihmMTZba10sIHB3LCBvdXQgKyBpLCBzdGF0aWNfY2FzdDxzaXplX3Q+KHN0ZDo6bWluKGJsb2NrLCBuIC0gaSkpKTsKICAgICAgICBrID0gKGsgKyAxKSAmIDE1OwogICAgfQp9Cgp0ZW1wbGF0ZSA8cGxhaXRzOjpPc2NpbGxhdG9yU2hhcGUgUz4Kdm9pZCBydW5QZXJTYW1wbGUoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHBsYWl0czo6T3NjaWxsYXRvciBvOwogICAgby5Jbml0KCk7CiAgICBmb3IgKGludCBpID0gMDsgaSA8IG47ICsraSkgby5SZW5kZXI8Uz4oZm5baV0sIHB3LCBvdXQgKyBpLCAxKTsKfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgb2JqZWN0IGluIG1lbW9yeSB0aGUgY29tcGlsZXIgY2Fubm90IHNlZSB0aHJvdWdoLCBhcwovLyBhIGNhbGxlcidzIG9iamVjdCBpczogaXRzIHN0YXRlIGdvZXMgdG8gbWVtb3J5IGFuZCBiYWNrIGV2ZXJ5IGNhbGwuCmFsaWduYXMoNjQpIHVuc2lnbmVkIGNoYXIgZ1JlZkFyZW5hWzEgPDwgMTJdOwpwbGFpdHM6Ok9zY2lsbGF0b3IqIHZvbGF0aWxlIGdSZWZPYmplY3QgPSBudWxscHRyOwoKdGVtcGxhdGUgPHBsYWl0czo6T3NjaWxsYXRvclNoYXBlIFM+CnZvaWQgcnVuUGVyU2FtcGxlSW5NZW1vcnkoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIGdSZWZPYmplY3QgPSBuZXcgKGdSZWZBcmVuYSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IqIGNvbnN0IG8gPSBnUmVmT2JqZWN0OwogICAgby0+SW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyArK2kpIG8tPlJlbmRlcjxTPihmbltpXSwgcHcsIG91dCArIGksIDEpOwp9Cgp9IC8vIG5hbWVzcGFjZQoKLy8gc2hhcGUgMTogdGhlIHNhdzsgMjogdGhlIHRyaWFuZ2xlOyA0OiB0aGUgc3F1YXJlLiBuIHNhbXBsZXMgaW4gY2FsbHMgb2YKLy8gYGJsb2NrYCBzYW1wbGVzLCB0aGUgcGl0Y2ggaW4gY3ljbGVzIHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3JlbmRlcihpbnQgc2hhcGUsIGZsb2F0IGZub3JtLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkU+KGZub3JtLCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbm9ybSwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgIH0KfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgcGl0Y2ggbW92ZWQgYmVmb3JlIGV2ZXJ5IGNhbGw6IGYxNltrXSwgayBydW5uaW5nCi8vIHRocm91Z2ggdGhlIHNpeHRlZW4gc3RlcHMuCmV4dGVybiAiQyIgdm9pZCByZWZBX21vdmluZyhpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmMTYsIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGYxNiwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBjYXNlIDQ6IHJ1bk1vdmluZzxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZjE2LCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgfQp9CgovLyBBIHBpdGNoIG9mIGl0cyBvd24gZm9yIGV2ZXJ5IHNhbXBsZSwgZm5baV06IGNhbGxzIG9mIG9uZSBzYW1wbGUsIHRoZSBvbmx5Ci8vIHdheSB0aGUgcmVmZXJlbmNlIHRha2VzIGEgZnJlcXVlbmN5IHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZShpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmbiwgZmxvYXQgcHcsIGZsb2F0KiBvdXQsIGludCBuKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgfQp9CgovLyByZWZBX3BlcnNhbXBsZSgpIHdpdGggdGhlIG9iamVjdCBpbiBtZW1vcnkuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZV9tZW0oaW50IHNoYXBlLCBjb25zdCBmbG9hdCogZm4sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbikKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGVJbk1lbW9yeTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgIH0KfQoKZXh0ZXJuICJDIiBzdGQ6OnNpemVfdCBmaXJzdFNpemUoKSB7IHJldHVybiBzaXplb2YocGxhaXRzOjpPc2NpbGxhdG9yKTsgfQpleHRlcm4gIkMiIHZvaWQgZmlyc3RJbml0KHZvaWQqIHBsYWNlKSB7CiAgICBhdXRvKiBwID0gbmV3IChwbGFjZSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwLT5Jbml0KCk7Cn0KZXh0ZXJuICJDIiB2b2lkIGZpcnN0Q2xvc2Uodm9pZCogcGxhY2UpIHsgc3RhdGljX2Nhc3Q8cGxhaXRzOjpPc2NpbGxhdG9yKj4ocGxhY2UpLT5+T3NjaWxsYXRvcigpOyB9
+      REF_B: aHR0cHM6Ly9naXRodWIuY29tL1NpZ25hbHNtaXRoLUF1ZGlvL2VsbGlwdGljLWJsZXA=
+      ADAPT_B: Ly8gQW4gaW5kZXBlbmRlbnQgcG9sZSBiYW5rLiBUaGUgcGhhc2UgYW5kIGl0cyBzdGVwcyBhcmUgb24gdGhlIGlucHV0IGdyaWQuCiNpbmNsdWRlIDxhbGdvcml0aG0+CiNpbmNsdWRlIDxjbWF0aD4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxjc3RkaW50PgojaW5jbHVkZSA8bmV3PgojaW5jbHVkZSAiZWxsaXB0aWMtYmxlcC5oIgoKbmFtZXNwYWNlIGV4dGVybmFsIHsKdXNpbmcgQmFuayA9IHNpZ25hbHNtaXRoOjpibGVwOjpFbGxpcHRpY0JsZXA8ZmxvYXQ+Owp1c2luZyBQb2xlcyA9IEJhbms6OkNvZWZmczsKc3RydWN0IFZvaWNlIHsKICAgIEJhbmsgYmFua3s0ODAwMC4wZiwgMTI3fTsKICAgIGRvdWJsZSBwaGFzZSA9IDAuMCwgbGFzdCA9IDAuMDsKICAgIHRlbXBsYXRlPGJvb2wgTGluZSwgYm9vbCBIZWxkPgogICAgaW5saW5lIGZsb2F0IG5leHQoZG91YmxlIHN0ZXApIHsKICAgICAgICBjb25zdCBib29sIHJpc2luZyA9IHBoYXNlIDwgMC41OwogICAgICAgIGlmIGNvbnN0ZXhwciAoIUhlbGQpIHsKICAgICAgICAgICAgaWYgKHN0ZXAgIT0gbGFzdCkgewogICAgICAgICAgICAgICAgY29uc3QgZG91YmxlIGNoYW5nZSA9IChMaW5lID8gKHJpc2luZyA/IDQuMCA6IC00LjApIDogMi4wKSAqIChzdGVwIC0gbGFzdCk7CiAgICAgICAgICAgICAgICBiYW5rLmFkZChzdGF0aWNfY2FzdDxmbG9hdD4oY2hhbmdlKSwgMik7CiAgICAgICAgICAgIH0KICAgICAgICAgICAgbGFzdCA9IHN0ZXA7CiAgICAgICAgfQogICAgICAgIGNvbnN0IGRvdWJsZSByYXcgPSBMaW5lID8gKHJpc2luZyA/IDQuMCpwaGFzZSAtIDEuMCA6IDMuMCAtIDQuMCpwaGFzZSkgOiAyLjAqcGhhc2UgLSAxLjA7CiAgICAgICAgY29uc3QgZmxvYXQgcmVzdWx0ID0gc3RhdGljX2Nhc3Q8ZmxvYXQ+KHJhdykgKyBiYW5rLmdldCgpOwogICAgICAgIGJhbmsuc3RlcCgpOwogICAgICAgIGNvbnN0IGRvdWJsZSBhZnRlciA9IHBoYXNlICsgc3RlcDsKICAgICAgICBjb25zdCBkb3VibGUgY29ybmVyID0gKExpbmUgJiYgcmlzaW5nKSA/IDAuNSA6IDEuMDsKICAgICAgICBpZiAoYWZ0ZXIgPj0gY29ybmVyICYmIHN0ZXAgPiAwKSB7CiAgICAgICAgICAgIGNvbnN0IGZsb2F0IGRpc3RhbmNlID0gc3RkOjptaW4oc3RhdGljX2Nhc3Q8ZmxvYXQ+KChhZnRlciAtIGNvcm5lcikvc3RlcCksIHN0ZDo6bmV4dGFmdGVyKDEuMGYsIDAuMGYpKTsKICAgICAgICAgICAgaWYgY29uc3RleHByIChMaW5lKQogICAgICAgICAgICAgICAgYmFuay5hZGQoc3RhdGljX2Nhc3Q8ZmxvYXQ+KChyaXNpbmcgPyAtOC4wIDogOC4wKSAqIHN0ZXApLCAyLCBkaXN0YW5jZSk7CiAgICAgICAgICAgIGVsc2UgYmFuay5hZGQoLTIuMGYsIDEsIGRpc3RhbmNlKTsKICAgICAgICB9CiAgICAgICAgcGhhc2UgPSBhZnRlciA+PSAxLjAgPyBhZnRlciAtIDEuMCA6IGFmdGVyOwogICAgICAgIHJldHVybiByZXN1bHQ7CiAgICB9CiAgICB0ZW1wbGF0ZTxib29sIExpbmUsIGJvb2wgSGVsZD4KICAgIHZvaWQgcmVuZGVyKGNvbnN0IGRvdWJsZSogZCwgZmxvYXQqIGRzdCwgaW50IG4pIHsKICAgICAgICBjb25zdCBkb3VibGUgZmlyc3QgPSBkWzBdOwogICAgICAgIGZvciAoaW50IGo9MDsgajxuOyArK2opIGRzdFtqXSA9IG5leHQ8TGluZSwgSGVsZD4oSGVsZCA/IGZpcnN0IDogZFtqXSk7CiAgICB9Cn07Cn0KCmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kU2l6ZSgpIHsgcmV0dXJuIHNpemVvZihleHRlcm5hbDo6Vm9pY2UpOyB9CmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kVGFibGUoKSB7CiAgICByZXR1cm4gMTI4ICogKGV4dGVybmFsOjpQb2xlczo6Y29tcGxleENvdW50ICsgZXh0ZXJuYWw6OlBvbGVzOjpyZWFsQ291bnQpICogc2l6ZW9mKGV4dGVybmFsOjpCYW5rOjpDb21wbGV4KTsKfQpleHRlcm4gIkMiIHZvaWQgc2Vjb25kSW5pdCh2b2lkKiBwbGFjZSkgeyBuZXcgKHBsYWNlKSBleHRlcm5hbDo6Vm9pY2U7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZENsb3NlKHZvaWQqIHBsYWNlKSB7IHN0YXRpY19jYXN0PGV4dGVybmFsOjpWb2ljZSo+KHBsYWNlKS0+flZvaWNlKCk7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFN0YXJ0KHZvaWQqIHBsYWNlLCBkb3VibGUgZmlyc3QpIHsKICAgIGF1dG8mIG8gPSAqc3RhdGljX2Nhc3Q8ZXh0ZXJuYWw6OlZvaWNlKj4ocGxhY2UpOwogICAgby5iYW5rLnJlc2V0KCk7CiAgICBvLnBoYXNlID0gMC4wOwogICAgby5sYXN0ID0gZmlyc3Q7Cn0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFJ1bih2b2lkKiBwbGFjZSwgY29uc3QgZG91YmxlKiBkZWx0YSwgZmxvYXQqIG91dCwgaW50IG4sIGludCBsaW5lLCBpbnQgaGVsZCkgewogICAgYXV0byYgbyA9ICpzdGF0aWNfY2FzdDxleHRlcm5hbDo6Vm9pY2UqPihwbGFjZSk7CiAgICBpZiAobGluZSkgewogICAgICAgIGlmIChoZWxkKSBvLnJlbmRlcjx0cnVlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPHRydWUsIGZhbHNlPihkZWx0YSwgb3V0LCBuKTsKICAgIH0gZWxzZSB7CiAgICAgICAgaWYgKGhlbGQpIG8ucmVuZGVyPGZhbHNlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPGZhbHNlLCBmYWxzZT4oZGVsdGEsIG91dCwgbik7CiAgICB9Cn0=
+    steps:
       - uses: actions/checkout@v7
-        timeout-minutes: 3
+        timeout-minutes: 5
         with:
-          ref: bdd4bdc4c205945bd39d9ce4c041fa110597983e
-          path: old
-          persist-credentials: false
+          fetch-depth: 10
       - uses: ilammy/msvc-dev-cmd@v1
-        if: matrix.cxx == 'cl'
-        timeout-minutes: 4
+        timeout-minutes: 5
         with:
           arch: x64
-      - name: Prepare the probe and two controls
-        timeout-minutes: 5
+      - name: Processor
+        timeout-minutes: 2
+        shell: pwsh
+        run: (Get-CimInstance Win32_Processor).Name
+      - name: Check shell syntax
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          for file in measure/*.sh; do bash -n "$file" || exit 1; done
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" -m py_compile measure/*.py
+      - name: The reference and main's headers
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          git clone -q --depth 1 "$(echo "$REF_A" | base64 -d)" ra > /dev/null 2>&1
+          mkdir -p rb
+          git clone -q --depth 1 "$(echo "$REF_L" | base64 -d)" "rb/$(echo "$REF_LD" | base64 -d)" > /dev/null 2>&1
+          git -C ra rev-parse HEAD
+          git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
+          echo "$ADAPT" | base64 -d > adapt.cpp
+          cl -nologo -std:c++17 -EHsc -O2 -DTEST -D_USE_MATH_DEFINES -I ra -I rb -c adapt.cpp -Foadapt.obj > adapt.log 2>&1
+          git init -q rc
+          git -C rc fetch -q --depth 1 "$(echo "$REF_B" | base64 -d)" 77bf9866b705ddffe4870b40020411cf9192cf3b > get.log 2>&1
+          git -C rc checkout -q --detach FETCH_HEAD >> get.log 2>&1
+          git -C rc rev-parse HEAD
+          echo "$ADAPT_B" | base64 -d > second.cpp
+          cl -nologo -std:c++20 -EHsc -O2 -D_USE_MATH_DEFINES -I rc -c second.cpp -Fosecond.obj > second.log 2>&1
+          cl -nologo -std:c++20 -EHsc -O2 measure/poles.cpp adapt.obj second.obj -Fepoles.exe > driver.log 2>&1
+          git fetch -q --depth 1 origin main
+          test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          mkdir -p old
+          git archive FETCH_HEAD Core | tar -x -C old
+          echo "main's headers at $(git log -1 --format=%h FETCH_HEAD)"
+          git log -1 --format='headers %h %s'
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/forms.py
+      - name: Compare storage and setup
+        timeout-minutes: 18
         shell: bash
         run: |
           set -eu
-          git rev-parse HEAD
-          python3 measure/setup.py
-      - name: Compare samples and the exact switching instants
-        shell: bash
-        timeout-minutes: 25
-        env:
-          CXX: ${{ matrix.cxx }}
-          FLAGS: ${{ matrix.options }}
-        run: |
-          set -eu
-          status=0
-          for variant in old trace table target fixed; do
-            echo "Form $variant"
-            inc=$variant
-            argument=-DTRACE
-            if [ "$variant" = old ]; then argument=""; fi
-            if [ "$variant" = fixed ]; then inc=.; argument=""; fi
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $argument -I "$inc" measure/watch.cpp -Fecheck.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS $argument -I "$inc" measure/watch.cpp -o check.exe
-            fi
-            rc=0
-            ./check.exe > "$variant.txt" || rc=$?
-            cat "$variant.txt"
-            echo "Test status $rc"
-            if [ "$rc" != 0 ]; then status=1; fi
+          for variant in old . vcold vgate vwhole; do
+            for flag in TRACK CLOCK; do
+              if [ "$RUNNER_OS" = Windows ]; then
+                cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
+              else
+                driver=g++
+                if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+                "$driver" -std=c++20 -O2 $MARCH -D"$flag" -I "$variant" measure/setup.cpp -o setup.exe
+              fi
+              echo "$flag"
+              ./setup.exe "$variant"
+            done
           done
-          python3 measure/results.py
-          exit "$status"
-      - name: Reproduce the transient and check the whole generator unit
-        timeout-minutes: 35
+      - name: Build the census
+        timeout-minutes: 170
+        shell: bash
+        run: bash measure/census_build.sh msvc "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2 main3 mainc3 tgt3 cold3 gate3 whole3 main4 mainc4 tgt4 cold4 gate4 whole4"
+      - name: Compare linked positions
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          for f in x_*-poly-4; do
+            echo "File $f"
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+          done
+      - name: Run the census
+        timeout-minutes: 130
+        shell: bash
+        run: |
+          bash measure/census_run.sh 2
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/verify.py census 2 4
+      - name: Keep the census rows
         if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v7
+        with:
+          name: scost-census-msvc-x64
+          retention-days: 7
+          path: |
+            rows.txt
+            poles.txt
+            order-census/
+
+  census-arm:
+    name: Census (GCC arm64)
+    if: inputs.part == 'census-arm'
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    timeout-minutes: 300
+    env:
+      RAMP_SETS: none
+      REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
+      REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
+      REF_LD: c3RtbGli
+      ADAPT: Ly8gQWRhcHRlciBmb3IgcmVmZXJlbmNlIEEncyBmcmVlLXJ1bm5pbmcgb3NjaWxsYXRvciAoYnVpbHQgaW4gdGhlIHJ1bm5lciBvbmx5KS4KI2luY2x1ZGUgPGFsZ29yaXRobT4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxuZXc+CiNpbmNsdWRlICJwbGFpdHMvZHNwL29zY2lsbGF0b3Ivb3NjaWxsYXRvci5oIgoKbmFtZXNwYWNlIHsKCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bkhlbGQoZmxvYXQgZm5vcm0sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IgbzsKICAgIG8uSW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpICs9IGJsb2NrKQogICAgICAgIG8uUmVuZGVyPFM+KGZub3JtLCBwdywgb3V0ICsgaSwgc3RhdGljX2Nhc3Q8c2l6ZV90PihzdGQ6Om1pbihibG9jaywgbiAtIGkpKSk7Cn0KCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bk1vdmluZyhjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgcGxhaXRzOjpPc2NpbGxhdG9yIG87CiAgICBvLkluaXQoKTsKICAgIGludCBrID0gMDsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgbjsgaSArPSBibG9jaykKICAgIHsKICAgICAgICBvLlJlbmRlcjxTPihmMTZba10sIHB3LCBvdXQgKyBpLCBzdGF0aWNfY2FzdDxzaXplX3Q+KHN0ZDo6bWluKGJsb2NrLCBuIC0gaSkpKTsKICAgICAgICBrID0gKGsgKyAxKSAmIDE1OwogICAgfQp9Cgp0ZW1wbGF0ZSA8cGxhaXRzOjpPc2NpbGxhdG9yU2hhcGUgUz4Kdm9pZCBydW5QZXJTYW1wbGUoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHBsYWl0czo6T3NjaWxsYXRvciBvOwogICAgby5Jbml0KCk7CiAgICBmb3IgKGludCBpID0gMDsgaSA8IG47ICsraSkgby5SZW5kZXI8Uz4oZm5baV0sIHB3LCBvdXQgKyBpLCAxKTsKfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgb2JqZWN0IGluIG1lbW9yeSB0aGUgY29tcGlsZXIgY2Fubm90IHNlZSB0aHJvdWdoLCBhcwovLyBhIGNhbGxlcidzIG9iamVjdCBpczogaXRzIHN0YXRlIGdvZXMgdG8gbWVtb3J5IGFuZCBiYWNrIGV2ZXJ5IGNhbGwuCmFsaWduYXMoNjQpIHVuc2lnbmVkIGNoYXIgZ1JlZkFyZW5hWzEgPDwgMTJdOwpwbGFpdHM6Ok9zY2lsbGF0b3IqIHZvbGF0aWxlIGdSZWZPYmplY3QgPSBudWxscHRyOwoKdGVtcGxhdGUgPHBsYWl0czo6T3NjaWxsYXRvclNoYXBlIFM+CnZvaWQgcnVuUGVyU2FtcGxlSW5NZW1vcnkoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIGdSZWZPYmplY3QgPSBuZXcgKGdSZWZBcmVuYSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IqIGNvbnN0IG8gPSBnUmVmT2JqZWN0OwogICAgby0+SW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyArK2kpIG8tPlJlbmRlcjxTPihmbltpXSwgcHcsIG91dCArIGksIDEpOwp9Cgp9IC8vIG5hbWVzcGFjZQoKLy8gc2hhcGUgMTogdGhlIHNhdzsgMjogdGhlIHRyaWFuZ2xlOyA0OiB0aGUgc3F1YXJlLiBuIHNhbXBsZXMgaW4gY2FsbHMgb2YKLy8gYGJsb2NrYCBzYW1wbGVzLCB0aGUgcGl0Y2ggaW4gY3ljbGVzIHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3JlbmRlcihpbnQgc2hhcGUsIGZsb2F0IGZub3JtLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkU+KGZub3JtLCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbm9ybSwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgIH0KfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgcGl0Y2ggbW92ZWQgYmVmb3JlIGV2ZXJ5IGNhbGw6IGYxNltrXSwgayBydW5uaW5nCi8vIHRocm91Z2ggdGhlIHNpeHRlZW4gc3RlcHMuCmV4dGVybiAiQyIgdm9pZCByZWZBX21vdmluZyhpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmMTYsIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGYxNiwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBjYXNlIDQ6IHJ1bk1vdmluZzxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZjE2LCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgfQp9CgovLyBBIHBpdGNoIG9mIGl0cyBvd24gZm9yIGV2ZXJ5IHNhbXBsZSwgZm5baV06IGNhbGxzIG9mIG9uZSBzYW1wbGUsIHRoZSBvbmx5Ci8vIHdheSB0aGUgcmVmZXJlbmNlIHRha2VzIGEgZnJlcXVlbmN5IHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZShpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmbiwgZmxvYXQgcHcsIGZsb2F0KiBvdXQsIGludCBuKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgfQp9CgovLyByZWZBX3BlcnNhbXBsZSgpIHdpdGggdGhlIG9iamVjdCBpbiBtZW1vcnkuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZV9tZW0oaW50IHNoYXBlLCBjb25zdCBmbG9hdCogZm4sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbikKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGVJbk1lbW9yeTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgIH0KfQoKZXh0ZXJuICJDIiBzdGQ6OnNpemVfdCBmaXJzdFNpemUoKSB7IHJldHVybiBzaXplb2YocGxhaXRzOjpPc2NpbGxhdG9yKTsgfQpleHRlcm4gIkMiIHZvaWQgZmlyc3RJbml0KHZvaWQqIHBsYWNlKSB7CiAgICBhdXRvKiBwID0gbmV3IChwbGFjZSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwLT5Jbml0KCk7Cn0KZXh0ZXJuICJDIiB2b2lkIGZpcnN0Q2xvc2Uodm9pZCogcGxhY2UpIHsgc3RhdGljX2Nhc3Q8cGxhaXRzOjpPc2NpbGxhdG9yKj4ocGxhY2UpLT5+T3NjaWxsYXRvcigpOyB9
+      REF_B: aHR0cHM6Ly9naXRodWIuY29tL1NpZ25hbHNtaXRoLUF1ZGlvL2VsbGlwdGljLWJsZXA=
+      ADAPT_B: Ly8gQW4gaW5kZXBlbmRlbnQgcG9sZSBiYW5rLiBUaGUgcGhhc2UgYW5kIGl0cyBzdGVwcyBhcmUgb24gdGhlIGlucHV0IGdyaWQuCiNpbmNsdWRlIDxhbGdvcml0aG0+CiNpbmNsdWRlIDxjbWF0aD4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxjc3RkaW50PgojaW5jbHVkZSA8bmV3PgojaW5jbHVkZSAiZWxsaXB0aWMtYmxlcC5oIgoKbmFtZXNwYWNlIGV4dGVybmFsIHsKdXNpbmcgQmFuayA9IHNpZ25hbHNtaXRoOjpibGVwOjpFbGxpcHRpY0JsZXA8ZmxvYXQ+Owp1c2luZyBQb2xlcyA9IEJhbms6OkNvZWZmczsKc3RydWN0IFZvaWNlIHsKICAgIEJhbmsgYmFua3s0ODAwMC4wZiwgMTI3fTsKICAgIGRvdWJsZSBwaGFzZSA9IDAuMCwgbGFzdCA9IDAuMDsKICAgIHRlbXBsYXRlPGJvb2wgTGluZSwgYm9vbCBIZWxkPgogICAgaW5saW5lIGZsb2F0IG5leHQoZG91YmxlIHN0ZXApIHsKICAgICAgICBjb25zdCBib29sIHJpc2luZyA9IHBoYXNlIDwgMC41OwogICAgICAgIGlmIGNvbnN0ZXhwciAoIUhlbGQpIHsKICAgICAgICAgICAgaWYgKHN0ZXAgIT0gbGFzdCkgewogICAgICAgICAgICAgICAgY29uc3QgZG91YmxlIGNoYW5nZSA9IChMaW5lID8gKHJpc2luZyA/IDQuMCA6IC00LjApIDogMi4wKSAqIChzdGVwIC0gbGFzdCk7CiAgICAgICAgICAgICAgICBiYW5rLmFkZChzdGF0aWNfY2FzdDxmbG9hdD4oY2hhbmdlKSwgMik7CiAgICAgICAgICAgIH0KICAgICAgICAgICAgbGFzdCA9IHN0ZXA7CiAgICAgICAgfQogICAgICAgIGNvbnN0IGRvdWJsZSByYXcgPSBMaW5lID8gKHJpc2luZyA/IDQuMCpwaGFzZSAtIDEuMCA6IDMuMCAtIDQuMCpwaGFzZSkgOiAyLjAqcGhhc2UgLSAxLjA7CiAgICAgICAgY29uc3QgZmxvYXQgcmVzdWx0ID0gc3RhdGljX2Nhc3Q8ZmxvYXQ+KHJhdykgKyBiYW5rLmdldCgpOwogICAgICAgIGJhbmsuc3RlcCgpOwogICAgICAgIGNvbnN0IGRvdWJsZSBhZnRlciA9IHBoYXNlICsgc3RlcDsKICAgICAgICBjb25zdCBkb3VibGUgY29ybmVyID0gKExpbmUgJiYgcmlzaW5nKSA/IDAuNSA6IDEuMDsKICAgICAgICBpZiAoYWZ0ZXIgPj0gY29ybmVyICYmIHN0ZXAgPiAwKSB7CiAgICAgICAgICAgIGNvbnN0IGZsb2F0IGRpc3RhbmNlID0gc3RkOjptaW4oc3RhdGljX2Nhc3Q8ZmxvYXQ+KChhZnRlciAtIGNvcm5lcikvc3RlcCksIHN0ZDo6bmV4dGFmdGVyKDEuMGYsIDAuMGYpKTsKICAgICAgICAgICAgaWYgY29uc3RleHByIChMaW5lKQogICAgICAgICAgICAgICAgYmFuay5hZGQoc3RhdGljX2Nhc3Q8ZmxvYXQ+KChyaXNpbmcgPyAtOC4wIDogOC4wKSAqIHN0ZXApLCAyLCBkaXN0YW5jZSk7CiAgICAgICAgICAgIGVsc2UgYmFuay5hZGQoLTIuMGYsIDEsIGRpc3RhbmNlKTsKICAgICAgICB9CiAgICAgICAgcGhhc2UgPSBhZnRlciA+PSAxLjAgPyBhZnRlciAtIDEuMCA6IGFmdGVyOwogICAgICAgIHJldHVybiByZXN1bHQ7CiAgICB9CiAgICB0ZW1wbGF0ZTxib29sIExpbmUsIGJvb2wgSGVsZD4KICAgIHZvaWQgcmVuZGVyKGNvbnN0IGRvdWJsZSogZCwgZmxvYXQqIGRzdCwgaW50IG4pIHsKICAgICAgICBjb25zdCBkb3VibGUgZmlyc3QgPSBkWzBdOwogICAgICAgIGZvciAoaW50IGo9MDsgajxuOyArK2opIGRzdFtqXSA9IG5leHQ8TGluZSwgSGVsZD4oSGVsZCA/IGZpcnN0IDogZFtqXSk7CiAgICB9Cn07Cn0KCmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kU2l6ZSgpIHsgcmV0dXJuIHNpemVvZihleHRlcm5hbDo6Vm9pY2UpOyB9CmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kVGFibGUoKSB7CiAgICByZXR1cm4gMTI4ICogKGV4dGVybmFsOjpQb2xlczo6Y29tcGxleENvdW50ICsgZXh0ZXJuYWw6OlBvbGVzOjpyZWFsQ291bnQpICogc2l6ZW9mKGV4dGVybmFsOjpCYW5rOjpDb21wbGV4KTsKfQpleHRlcm4gIkMiIHZvaWQgc2Vjb25kSW5pdCh2b2lkKiBwbGFjZSkgeyBuZXcgKHBsYWNlKSBleHRlcm5hbDo6Vm9pY2U7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZENsb3NlKHZvaWQqIHBsYWNlKSB7IHN0YXRpY19jYXN0PGV4dGVybmFsOjpWb2ljZSo+KHBsYWNlKS0+flZvaWNlKCk7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFN0YXJ0KHZvaWQqIHBsYWNlLCBkb3VibGUgZmlyc3QpIHsKICAgIGF1dG8mIG8gPSAqc3RhdGljX2Nhc3Q8ZXh0ZXJuYWw6OlZvaWNlKj4ocGxhY2UpOwogICAgby5iYW5rLnJlc2V0KCk7CiAgICBvLnBoYXNlID0gMC4wOwogICAgby5sYXN0ID0gZmlyc3Q7Cn0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFJ1bih2b2lkKiBwbGFjZSwgY29uc3QgZG91YmxlKiBkZWx0YSwgZmxvYXQqIG91dCwgaW50IG4sIGludCBsaW5lLCBpbnQgaGVsZCkgewogICAgYXV0byYgbyA9ICpzdGF0aWNfY2FzdDxleHRlcm5hbDo6Vm9pY2UqPihwbGFjZSk7CiAgICBpZiAobGluZSkgewogICAgICAgIGlmIChoZWxkKSBvLnJlbmRlcjx0cnVlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPHRydWUsIGZhbHNlPihkZWx0YSwgb3V0LCBuKTsKICAgIH0gZWxzZSB7CiAgICAgICAgaWYgKGhlbGQpIG8ucmVuZGVyPGZhbHNlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPGZhbHNlLCBmYWxzZT4oZGVsdGEsIG91dCwgbik7CiAgICB9Cn0=
+      MARCH: ""
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          fetch-depth: 10
+      - name: Processor
+        timeout-minutes: 2
+        run: lscpu | grep -i "model name" || true
+      - name: Check shell syntax
+        timeout-minutes: 2
         shell: bash
-        env:
-          CXX: ${{ matrix.cxx }}
-          FLAGS: ${{ matrix.options }}
+        run: |
+          for file in measure/*.sh; do bash -n "$file" || exit 1; done
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" -m py_compile measure/*.py
+      - name: The reference and main's headers
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          git clone -q --depth 1 "$(echo "$REF_A" | base64 -d)" ra > /dev/null 2>&1
+          mkdir -p rb
+          git clone -q --depth 1 "$(echo "$REF_L" | base64 -d)" "rb/$(echo "$REF_LD" | base64 -d)" > /dev/null 2>&1
+          git -C ra rev-parse HEAD
+          git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
+          echo "$ADAPT" | base64 -d > adapt.cpp
+          g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
+          git init -q rc
+          git -C rc fetch -q --depth 1 "$(echo "$REF_B" | base64 -d)" 77bf9866b705ddffe4870b40020411cf9192cf3b > get.log 2>&1
+          git -C rc checkout -q --detach FETCH_HEAD >> get.log 2>&1
+          git -C rc rev-parse HEAD
+          echo "$ADAPT_B" | base64 -d > second.cpp
+          g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
+          g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
+          git fetch -q --depth 1 origin main
+          test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          mkdir -p old
+          git archive FETCH_HEAD Core | tar -x -C old
+          echo "main's headers at $(git log -1 --format=%h FETCH_HEAD)"
+          git log -1 --format='headers %h %s'
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/forms.py
+      - name: Compare storage and setup
+        timeout-minutes: 18
+        shell: bash
         run: |
           set -eu
-          cp tests/TestCoreGenerators.cpp old/tests/TestCoreGenerators.cpp
-          status=0
-          for inc in old .; do
-            if [ "$CXX" = cl ]; then
-              cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fetest.exe
-            else
-              "$CXX" -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror $FLAGS -pthread -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -o test.exe
-            fi
-            rc=0
-            if [ "$inc" = old ]; then
-              ./test.exe --prefix Oscillator_table_keeps_transients_between_equal_crossing_steps || rc=$?
-              echo "Old status $rc"
-              if [ "$rc" != 1 ]; then status=1; fi
-            else
-              ./test.exe || rc=$?
-              echo "Fixed status $rc"
-              if [ "$rc" != 0 ]; then status=1; fi
-            fi
+          for variant in old . vcold vgate vwhole; do
+            for flag in TRACK CLOCK; do
+              if [ "$RUNNER_OS" = Windows ]; then
+                cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
+              else
+                driver=g++
+                if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+                "$driver" -std=c++20 -O2 $MARCH -D"$flag" -I "$variant" measure/setup.cpp -o setup.exe
+              fi
+              echo "$flag"
+              ./setup.exe "$variant"
+            done
           done
-          exit "$status"
+      - name: Build the census
+        timeout-minutes: 130
+        shell: bash
+        run: bash measure/census_build.sh gcc "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2 main3 mainc3 tgt3 cold3 gate3 whole3 main4 mainc4 tgt4 cold4 gate4 whole4"
+      - name: Compare linked positions
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          for f in x_*-poly-4; do
+            echo "File $f"
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+          done
+      - name: Run the census
+        timeout-minutes: 130
+        shell: bash
+        run: |
+          bash measure/census_run.sh 3
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/verify.py census 3 4
+      - name: Keep the census rows
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v7
+        with:
+          name: scost-census-gcc-arm64
+          retention-days: 7
+          path: |
+            rows.txt
+            poles.txt
+            order-census/
+
+  both-mac:
+    name: Census and one sample (Clang arm64, macOS)
+    if: inputs.part == 'mac'
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 350
+    env:
+      RAMP_SETS: none
+      REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
+      REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
+      REF_LD: c3RtbGli
+      ADAPT: Ly8gQWRhcHRlciBmb3IgcmVmZXJlbmNlIEEncyBmcmVlLXJ1bm5pbmcgb3NjaWxsYXRvciAoYnVpbHQgaW4gdGhlIHJ1bm5lciBvbmx5KS4KI2luY2x1ZGUgPGFsZ29yaXRobT4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxuZXc+CiNpbmNsdWRlICJwbGFpdHMvZHNwL29zY2lsbGF0b3Ivb3NjaWxsYXRvci5oIgoKbmFtZXNwYWNlIHsKCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bkhlbGQoZmxvYXQgZm5vcm0sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IgbzsKICAgIG8uSW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpICs9IGJsb2NrKQogICAgICAgIG8uUmVuZGVyPFM+KGZub3JtLCBwdywgb3V0ICsgaSwgc3RhdGljX2Nhc3Q8c2l6ZV90PihzdGQ6Om1pbihibG9jaywgbiAtIGkpKSk7Cn0KCnRlbXBsYXRlIDxwbGFpdHM6Ok9zY2lsbGF0b3JTaGFwZSBTPgp2b2lkIHJ1bk1vdmluZyhjb25zdCBmbG9hdCogZjE2LCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgcGxhaXRzOjpPc2NpbGxhdG9yIG87CiAgICBvLkluaXQoKTsKICAgIGludCBrID0gMDsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgbjsgaSArPSBibG9jaykKICAgIHsKICAgICAgICBvLlJlbmRlcjxTPihmMTZba10sIHB3LCBvdXQgKyBpLCBzdGF0aWNfY2FzdDxzaXplX3Q+KHN0ZDo6bWluKGJsb2NrLCBuIC0gaSkpKTsKICAgICAgICBrID0gKGsgKyAxKSAmIDE1OwogICAgfQp9Cgp0ZW1wbGF0ZSA8cGxhaXRzOjpPc2NpbGxhdG9yU2hhcGUgUz4Kdm9pZCBydW5QZXJTYW1wbGUoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIHBsYWl0czo6T3NjaWxsYXRvciBvOwogICAgby5Jbml0KCk7CiAgICBmb3IgKGludCBpID0gMDsgaSA8IG47ICsraSkgby5SZW5kZXI8Uz4oZm5baV0sIHB3LCBvdXQgKyBpLCAxKTsKfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgb2JqZWN0IGluIG1lbW9yeSB0aGUgY29tcGlsZXIgY2Fubm90IHNlZSB0aHJvdWdoLCBhcwovLyBhIGNhbGxlcidzIG9iamVjdCBpczogaXRzIHN0YXRlIGdvZXMgdG8gbWVtb3J5IGFuZCBiYWNrIGV2ZXJ5IGNhbGwuCmFsaWduYXMoNjQpIHVuc2lnbmVkIGNoYXIgZ1JlZkFyZW5hWzEgPDwgMTJdOwpwbGFpdHM6Ok9zY2lsbGF0b3IqIHZvbGF0aWxlIGdSZWZPYmplY3QgPSBudWxscHRyOwoKdGVtcGxhdGUgPHBsYWl0czo6T3NjaWxsYXRvclNoYXBlIFM+CnZvaWQgcnVuUGVyU2FtcGxlSW5NZW1vcnkoY29uc3QgZmxvYXQqIGZuLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4pCnsKICAgIGdSZWZPYmplY3QgPSBuZXcgKGdSZWZBcmVuYSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwbGFpdHM6Ok9zY2lsbGF0b3IqIGNvbnN0IG8gPSBnUmVmT2JqZWN0OwogICAgby0+SW5pdCgpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyArK2kpIG8tPlJlbmRlcjxTPihmbltpXSwgcHcsIG91dCArIGksIDEpOwp9Cgp9IC8vIG5hbWVzcGFjZQoKLy8gc2hhcGUgMTogdGhlIHNhdzsgMjogdGhlIHRyaWFuZ2xlOyA0OiB0aGUgc3F1YXJlLiBuIHNhbXBsZXMgaW4gY2FsbHMgb2YKLy8gYGJsb2NrYCBzYW1wbGVzLCB0aGUgcGl0Y2ggaW4gY3ljbGVzIHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3JlbmRlcihpbnQgc2hhcGUsIGZsb2F0IGZub3JtLCBmbG9hdCBwdywgZmxvYXQqIG91dCwgaW50IG4sIGludCBibG9jaykKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NBVz4oZm5vcm0sIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5IZWxkPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TUVVBUkU+KGZub3JtLCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1bkhlbGQ8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbm9ybSwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgIH0KfQoKLy8gVGhlIHNhbWUgd2l0aCB0aGUgcGl0Y2ggbW92ZWQgYmVmb3JlIGV2ZXJ5IGNhbGw6IGYxNltrXSwgayBydW5uaW5nCi8vIHRocm91Z2ggdGhlIHNpeHRlZW4gc3RlcHMuCmV4dGVybiAiQyIgdm9pZCByZWZBX21vdmluZyhpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmMTYsIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbiwgaW50IGJsb2NrKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGYxNiwgcHcsIG91dCwgbiwgYmxvY2spOyBicmVhazsKICAgICAgICBjYXNlIDQ6IHJ1bk1vdmluZzxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmMTYsIHB3LCBvdXQsIG4sIGJsb2NrKTsgYnJlYWs7CiAgICAgICAgZGVmYXVsdDogcnVuTW92aW5nPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZjE2LCBwdywgb3V0LCBuLCBibG9jayk7IGJyZWFrOwogICAgfQp9CgovLyBBIHBpdGNoIG9mIGl0cyBvd24gZm9yIGV2ZXJ5IHNhbXBsZSwgZm5baV06IGNhbGxzIG9mIG9uZSBzYW1wbGUsIHRoZSBvbmx5Ci8vIHdheSB0aGUgcmVmZXJlbmNlIHRha2VzIGEgZnJlcXVlbmN5IHBlciBzYW1wbGUuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZShpbnQgc2hhcGUsIGNvbnN0IGZsb2F0KiBmbiwgZmxvYXQgcHcsIGZsb2F0KiBvdXQsIGludCBuKQp7CiAgICBzd2l0Y2ggKHNoYXBlKQogICAgewogICAgICAgIGNhc2UgMTogcnVuUGVyU2FtcGxlPHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1NRVUFSRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgICAgICBkZWZhdWx0OiBydW5QZXJTYW1wbGU8cGxhaXRzOjpPU0NJTExBVE9SX1NIQVBFX1RSSUFOR0xFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgfQp9CgovLyByZWZBX3BlcnNhbXBsZSgpIHdpdGggdGhlIG9iamVjdCBpbiBtZW1vcnkuCmV4dGVybiAiQyIgdm9pZCByZWZBX3BlcnNhbXBsZV9tZW0oaW50IHNoYXBlLCBjb25zdCBmbG9hdCogZm4sIGZsb2F0IHB3LCBmbG9hdCogb3V0LCBpbnQgbikKewogICAgc3dpdGNoIChzaGFwZSkKICAgIHsKICAgICAgICBjYXNlIDE6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9TQVc+KGZuLCBwdywgb3V0LCBuKTsgYnJlYWs7CiAgICAgICAgY2FzZSA0OiBydW5QZXJTYW1wbGVJbk1lbW9yeTxwbGFpdHM6Ok9TQ0lMTEFUT1JfU0hBUEVfU1FVQVJFPihmbiwgcHcsIG91dCwgbik7IGJyZWFrOwogICAgICAgIGRlZmF1bHQ6IHJ1blBlclNhbXBsZUluTWVtb3J5PHBsYWl0czo6T1NDSUxMQVRPUl9TSEFQRV9UUklBTkdMRT4oZm4sIHB3LCBvdXQsIG4pOyBicmVhazsKICAgIH0KfQoKZXh0ZXJuICJDIiBzdGQ6OnNpemVfdCBmaXJzdFNpemUoKSB7IHJldHVybiBzaXplb2YocGxhaXRzOjpPc2NpbGxhdG9yKTsgfQpleHRlcm4gIkMiIHZvaWQgZmlyc3RJbml0KHZvaWQqIHBsYWNlKSB7CiAgICBhdXRvKiBwID0gbmV3IChwbGFjZSkgcGxhaXRzOjpPc2NpbGxhdG9yKCk7CiAgICBwLT5Jbml0KCk7Cn0KZXh0ZXJuICJDIiB2b2lkIGZpcnN0Q2xvc2Uodm9pZCogcGxhY2UpIHsgc3RhdGljX2Nhc3Q8cGxhaXRzOjpPc2NpbGxhdG9yKj4ocGxhY2UpLT5+T3NjaWxsYXRvcigpOyB9
+      REF_B: aHR0cHM6Ly9naXRodWIuY29tL1NpZ25hbHNtaXRoLUF1ZGlvL2VsbGlwdGljLWJsZXA=
+      ADAPT_B: Ly8gQW4gaW5kZXBlbmRlbnQgcG9sZSBiYW5rLiBUaGUgcGhhc2UgYW5kIGl0cyBzdGVwcyBhcmUgb24gdGhlIGlucHV0IGdyaWQuCiNpbmNsdWRlIDxhbGdvcml0aG0+CiNpbmNsdWRlIDxjbWF0aD4KI2luY2x1ZGUgPGNzdGRkZWY+CiNpbmNsdWRlIDxjc3RkaW50PgojaW5jbHVkZSA8bmV3PgojaW5jbHVkZSAiZWxsaXB0aWMtYmxlcC5oIgoKbmFtZXNwYWNlIGV4dGVybmFsIHsKdXNpbmcgQmFuayA9IHNpZ25hbHNtaXRoOjpibGVwOjpFbGxpcHRpY0JsZXA8ZmxvYXQ+Owp1c2luZyBQb2xlcyA9IEJhbms6OkNvZWZmczsKc3RydWN0IFZvaWNlIHsKICAgIEJhbmsgYmFua3s0ODAwMC4wZiwgMTI3fTsKICAgIGRvdWJsZSBwaGFzZSA9IDAuMCwgbGFzdCA9IDAuMDsKICAgIHRlbXBsYXRlPGJvb2wgTGluZSwgYm9vbCBIZWxkPgogICAgaW5saW5lIGZsb2F0IG5leHQoZG91YmxlIHN0ZXApIHsKICAgICAgICBjb25zdCBib29sIHJpc2luZyA9IHBoYXNlIDwgMC41OwogICAgICAgIGlmIGNvbnN0ZXhwciAoIUhlbGQpIHsKICAgICAgICAgICAgaWYgKHN0ZXAgIT0gbGFzdCkgewogICAgICAgICAgICAgICAgY29uc3QgZG91YmxlIGNoYW5nZSA9IChMaW5lID8gKHJpc2luZyA/IDQuMCA6IC00LjApIDogMi4wKSAqIChzdGVwIC0gbGFzdCk7CiAgICAgICAgICAgICAgICBiYW5rLmFkZChzdGF0aWNfY2FzdDxmbG9hdD4oY2hhbmdlKSwgMik7CiAgICAgICAgICAgIH0KICAgICAgICAgICAgbGFzdCA9IHN0ZXA7CiAgICAgICAgfQogICAgICAgIGNvbnN0IGRvdWJsZSByYXcgPSBMaW5lID8gKHJpc2luZyA/IDQuMCpwaGFzZSAtIDEuMCA6IDMuMCAtIDQuMCpwaGFzZSkgOiAyLjAqcGhhc2UgLSAxLjA7CiAgICAgICAgY29uc3QgZmxvYXQgcmVzdWx0ID0gc3RhdGljX2Nhc3Q8ZmxvYXQ+KHJhdykgKyBiYW5rLmdldCgpOwogICAgICAgIGJhbmsuc3RlcCgpOwogICAgICAgIGNvbnN0IGRvdWJsZSBhZnRlciA9IHBoYXNlICsgc3RlcDsKICAgICAgICBjb25zdCBkb3VibGUgY29ybmVyID0gKExpbmUgJiYgcmlzaW5nKSA/IDAuNSA6IDEuMDsKICAgICAgICBpZiAoYWZ0ZXIgPj0gY29ybmVyICYmIHN0ZXAgPiAwKSB7CiAgICAgICAgICAgIGNvbnN0IGZsb2F0IGRpc3RhbmNlID0gc3RkOjptaW4oc3RhdGljX2Nhc3Q8ZmxvYXQ+KChhZnRlciAtIGNvcm5lcikvc3RlcCksIHN0ZDo6bmV4dGFmdGVyKDEuMGYsIDAuMGYpKTsKICAgICAgICAgICAgaWYgY29uc3RleHByIChMaW5lKQogICAgICAgICAgICAgICAgYmFuay5hZGQoc3RhdGljX2Nhc3Q8ZmxvYXQ+KChyaXNpbmcgPyAtOC4wIDogOC4wKSAqIHN0ZXApLCAyLCBkaXN0YW5jZSk7CiAgICAgICAgICAgIGVsc2UgYmFuay5hZGQoLTIuMGYsIDEsIGRpc3RhbmNlKTsKICAgICAgICB9CiAgICAgICAgcGhhc2UgPSBhZnRlciA+PSAxLjAgPyBhZnRlciAtIDEuMCA6IGFmdGVyOwogICAgICAgIHJldHVybiByZXN1bHQ7CiAgICB9CiAgICB0ZW1wbGF0ZTxib29sIExpbmUsIGJvb2wgSGVsZD4KICAgIHZvaWQgcmVuZGVyKGNvbnN0IGRvdWJsZSogZCwgZmxvYXQqIGRzdCwgaW50IG4pIHsKICAgICAgICBjb25zdCBkb3VibGUgZmlyc3QgPSBkWzBdOwogICAgICAgIGZvciAoaW50IGo9MDsgajxuOyArK2opIGRzdFtqXSA9IG5leHQ8TGluZSwgSGVsZD4oSGVsZCA/IGZpcnN0IDogZFtqXSk7CiAgICB9Cn07Cn0KCmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kU2l6ZSgpIHsgcmV0dXJuIHNpemVvZihleHRlcm5hbDo6Vm9pY2UpOyB9CmV4dGVybiAiQyIgc3RkOjpzaXplX3Qgc2Vjb25kVGFibGUoKSB7CiAgICByZXR1cm4gMTI4ICogKGV4dGVybmFsOjpQb2xlczo6Y29tcGxleENvdW50ICsgZXh0ZXJuYWw6OlBvbGVzOjpyZWFsQ291bnQpICogc2l6ZW9mKGV4dGVybmFsOjpCYW5rOjpDb21wbGV4KTsKfQpleHRlcm4gIkMiIHZvaWQgc2Vjb25kSW5pdCh2b2lkKiBwbGFjZSkgeyBuZXcgKHBsYWNlKSBleHRlcm5hbDo6Vm9pY2U7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZENsb3NlKHZvaWQqIHBsYWNlKSB7IHN0YXRpY19jYXN0PGV4dGVybmFsOjpWb2ljZSo+KHBsYWNlKS0+flZvaWNlKCk7IH0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFN0YXJ0KHZvaWQqIHBsYWNlLCBkb3VibGUgZmlyc3QpIHsKICAgIGF1dG8mIG8gPSAqc3RhdGljX2Nhc3Q8ZXh0ZXJuYWw6OlZvaWNlKj4ocGxhY2UpOwogICAgby5iYW5rLnJlc2V0KCk7CiAgICBvLnBoYXNlID0gMC4wOwogICAgby5sYXN0ID0gZmlyc3Q7Cn0KZXh0ZXJuICJDIiB2b2lkIHNlY29uZFJ1bih2b2lkKiBwbGFjZSwgY29uc3QgZG91YmxlKiBkZWx0YSwgZmxvYXQqIG91dCwgaW50IG4sIGludCBsaW5lLCBpbnQgaGVsZCkgewogICAgYXV0byYgbyA9ICpzdGF0aWNfY2FzdDxleHRlcm5hbDo6Vm9pY2UqPihwbGFjZSk7CiAgICBpZiAobGluZSkgewogICAgICAgIGlmIChoZWxkKSBvLnJlbmRlcjx0cnVlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPHRydWUsIGZhbHNlPihkZWx0YSwgb3V0LCBuKTsKICAgIH0gZWxzZSB7CiAgICAgICAgaWYgKGhlbGQpIG8ucmVuZGVyPGZhbHNlLCB0cnVlPihkZWx0YSwgb3V0LCBuKTsKICAgICAgICBlbHNlIG8ucmVuZGVyPGZhbHNlLCBmYWxzZT4oZGVsdGEsIG91dCwgbik7CiAgICB9Cn0=
+      MARCH: ""
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          fetch-depth: 10
+      - name: Processor
+        timeout-minutes: 2
+        run: sysctl -n machdep.cpu.brand_string || true
+      - name: Check shell syntax
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          for file in measure/*.sh; do bash -n "$file" || exit 1; done
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" -m py_compile measure/*.py
+      - name: The reference and main's headers
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          git clone -q --depth 1 "$(echo "$REF_A" | base64 -d)" ra > /dev/null 2>&1
+          mkdir -p rb
+          git clone -q --depth 1 "$(echo "$REF_L" | base64 -d)" "rb/$(echo "$REF_LD" | base64 -d)" > /dev/null 2>&1
+          git -C ra rev-parse HEAD
+          git -C "rb/$(echo "$REF_LD" | base64 -d)" rev-parse HEAD
+          echo "$ADAPT" | base64 -d > adapt.cpp
+          clang++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
+          git init -q rc
+          git -C rc fetch -q --depth 1 "$(echo "$REF_B" | base64 -d)" 77bf9866b705ddffe4870b40020411cf9192cf3b > get.log 2>&1
+          git -C rc checkout -q --detach FETCH_HEAD >> get.log 2>&1
+          git -C rc rev-parse HEAD
+          echo "$ADAPT_B" | base64 -d > second.cpp
+          clang++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
+          clang++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
+          git fetch -q --depth 1 origin main
+          test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
+          mkdir -p old
+          git archive FETCH_HEAD Core | tar -x -C old
+          echo "main's headers at $(git log -1 --format=%h FETCH_HEAD)"
+          git log -1 --format='headers %h %s'
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/forms.py
+      - name: Compare storage and setup
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          set -eu
+          for variant in old . vcold vgate vwhole; do
+            for flag in TRACK CLOCK; do
+              if [ "$RUNNER_OS" = Windows ]; then
+                cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
+              else
+                driver=g++
+                if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
+                "$driver" -std=c++20 -O2 $MARCH -D"$flag" -I "$variant" measure/setup.cpp -o setup.exe
+              fi
+              echo "$flag"
+              ./setup.exe "$variant"
+            done
+          done
+      - name: Build the census
+        timeout-minutes: 90
+        shell: bash
+        run: bash measure/census_build.sh clang "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2"
+      - name: Compare linked positions
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          for f in x_*-poly-4; do
+            echo "File $f"
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+          done
+      - name: Run the census
+        timeout-minutes: 90
+        shell: bash
+        run: |
+          bash measure/census_run.sh 2
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" measure/verify.py census 2 2
+      - name: Keep the census rows
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v7
+        with:
+          name: scost-census-clang-macos
+          retention-days: 7
+          path: |
+            rows.txt
+            poles.txt
+            order-census/
+
+      - name: Check all transition paths
+        if: always()
+        timeout-minutes: 66
+        shell: bash
+        env:
+          CXX: clang++
+          FLAGS: ""
+        run: bash measure/check.sh

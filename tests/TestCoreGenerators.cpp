@@ -4405,6 +4405,72 @@ DSPARK_TEST(Oscillator_finite_pitch_blocks_avoid_invalid_division_and_overflow)
     EXPECT_EQ(bad, 0L);
 }
 
+// A changing pitch gives way to a note long enough for a sum of
+// harmonics, then moves again or stops. The effective crossing count
+// and the period of the next edge must agree across the two callers.
+DSPARK_TEST(Oscillator_table_pitch_changes_before_and_after_a_sustained_note)
+{
+    using O = Oscillator<double>;
+    using W = O::Waveform;
+    constexpr W waves[] = { W::Saw, W::Square, W::Triangle, W::Triangle };
+    constexpr double steps[] = { 0.125, 0.011, 0.499, 0.0, 0.5, 0.016, 0.2 };
+    constexpr size_t chunks[] = { 1, 16, 512, 33, 2, 19, 127, 64, 3 };
+    constexpr double widths[] = { 0.5, 0.01, 0.99, 0.175 };
+    constexpr double rate = 48000.0;
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    std::array<double, 512> hz{}, out{};
+    long differences = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        for (size_t w = 0; w < std::size(waves); ++w)
+        {
+            O single, block;
+            O* const pair[] = { &single, &block };
+            for (auto* osc : pair)
+            {
+                osc->prepare(rate);
+                osc->setWaveform(waves[w]);
+                if (w == 3) osc->setTriangleShape(O::TriangleShape::Linear);
+                osc->setAntiAliasing(O::AntiAliasing::MinBLEP);
+                osc->setFrequency(rate * 0.002);
+                osc->setPhase(0.75);
+            }
+            size_t k = 0;
+            for (size_t p = 0; p < std::size(steps); ++p)
+            {
+                for (auto* osc : pair) osc->setPulseWidth(widths[p % std::size(widths)]);
+                for (size_t i = 0; i < 8192;)
+                {
+                    const bool moving = i < 768;
+                    const size_t end = moving ? 768 : 8192;
+                    const size_t n = std::min(chunks[k++ % std::size(chunks)], end - i);
+                    for (size_t j = 0; j < n; ++j)
+                        hz[j] = rate * steps[moving ? (i + j) % std::size(steps) : p];
+                    if (moving) block.processBlock(out.data(), n, hz.data());
+                    else
+                    {
+                        block.setFrequency(hz[0]);
+                        block.processBlock(out.data(), n);
+                    }
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        single.setFrequency(hz[j]);
+                        const double v = single.getNextSample();
+                        if (!std::isfinite(v) || sampleBits(v) != sampleBits(out[j])) ++differences;
+                    }
+                    if (single.getPhase() != block.getPhase() || single.getFrequency() != block.getFrequency())
+                        ++differences;
+                    i += n;
+                }
+            }
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  table and held notes, sample or state differences " << differences << "\n";
+    EXPECT_EQ(differences, 0L);
+}
+
 // A waveform that has held its pitch is written as the sum of its harmonics
 // (Oscillator::enterHarmonic()), each the ideal waveform's times the
 // correction kernel's response: the same samples as the correction table

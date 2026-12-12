@@ -149,6 +149,10 @@
 #if defined(__clang__) && !defined(_MSC_VER) && defined(__APPLE__) && defined(__aarch64__)
   #define DSPARK_OSC_APPLE_KERNELS 1
 #endif
+// Use the original extrema to check both the vector step and the tail.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__) && defined(DSPARK_SIMD_NEON)
+  #define DSPARK_OSC_NEON_LIMITS 1
+#endif
 // The four-lane kernels can check a whole block without scalar extrema.
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__) && defined(DSPARK_SIMD_SSE2)
   #define DSPARK_OSC_AVX2_LIMITS 1
@@ -416,10 +420,10 @@ inline std::uint64_t movingUnitOf(F v, double scale) noexcept
 
 /// simd::movingPrepare() on the kernel set in use, otherwise one by one: the
 /// units of the phase grid of the frequencies f[0 .. n) into du[0 .. n)
-/// (those in range as movingUnitOf() makes them, the others any value), and
-/// the least and the largest frequency. Only frequencies from zero to @p top
-/// are in range. A possible NaN or a step too small for the vector
-/// rounding rule gives false.
+/// together with the least and largest frequencies. Accept the units only
+/// if the function succeeds and the range lies within [0, top]. Under
+/// DSPARK_OSC_NEON_LIMITS the caller also checks that the smallest step
+/// is at least one grid unit. Every accepted step matches movingUnitOf().
 /// The AVX2 copy on 128-bit registers where MSVC builds the code around it
 /// without VEX (see DSPARK_SIMD_AVX2_NARROW).
 template <typename F>
@@ -2786,12 +2790,24 @@ private:
                                    std::uint64_t* du) const noexcept
     {
         T lo, hi;
+#if defined(DSPARK_OSC_NEON_LIMITS)
+        if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) ||
+            !(static_cast<double>(lo) >= static_cast<double>(nyquist_) * 0x1p-51) || !(hi <= nyquist_)) return false;
+#else
         if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
+#endif
         double most = static_cast<double>(hi) * scale;
         DSPARK_OSC_ROUNDED(most);
         if (!(most <= 0.5 * kGridUnits)) return false;
+#if defined(DSPARK_OSC_NEON_LIMITS)
+        double least = static_cast<double>(lo) * scale;
+        DSPARK_OSC_ROUNDED(least);
+        range.low = vcvtad_u64_f64(least);
+        range.high = vcvtad_u64_f64(most);
+#else
         range.low = detail::movingUnitOf(lo, scale);
         range.high = detail::movingUnitOf(hi, scale);
+#endif
         return true;
     }
 
@@ -2827,12 +2843,24 @@ private:
                                                              std::uint64_t* du) const noexcept
     {
         T lo, hi;
+#if defined(DSPARK_OSC_NEON_LIMITS)
+        if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) ||
+            !(static_cast<double>(lo) >= static_cast<double>(nyquist_) * 0x1p-51) || !(hi <= nyquist_)) return false;
+#else
         if (!detail::movingPrepare(f, m, scale, du, lo, hi, nyquist_) || !(lo >= T(0)) || !(hi <= nyquist_)) return false;
+#endif
         double most = static_cast<double>(hi) * scale;
         DSPARK_OSC_ROUNDED(most);
         if (!(most <= 0.5 * kGridUnits)) return false;
+#if defined(DSPARK_OSC_NEON_LIMITS)
+        double least = static_cast<double>(lo) * scale;
+        DSPARK_OSC_ROUNDED(least);
+        range.low = vcvtad_u64_f64(least);
+        range.high = vcvtad_u64_f64(most);
+#else
         range.low = detail::movingUnitOf(lo, scale);
         range.high = detail::movingUnitOf(hi, scale);
+#endif
         return true;
     }
 
@@ -6377,7 +6405,11 @@ private:
                 if (units) [[likely]]
 #else
             MovingRange range;
+#if defined(DSPARK_OSC_NEON_LIMITS)
+            const bool units = movingPieceTest(f, static_cast<int>(m), scale, range, du);
+#else
             const bool units = movingPiece(f, static_cast<int>(m), scale, range, du);
+#endif
             if (poly)
             {
                 if (units && range.low >= kLeastWhole) [[likely]]
@@ -7400,6 +7432,18 @@ private:
     DSPARK_NOINLINE void refreshPerCycle() noexcept
     {
         perCycleInc_ = phaseInc_;
+#if defined(DSPARK_OSC_NEON_LIMITS)
+        // Keep the reciprocal behind the test. The step also feeds the
+        // lane offsets, so a change of pitch needs only one copy of it.
+        Phase step = phaseInc_;
+        if (step > 0.0)
+        {
+            DSPARK_OSC_ROUNDED(step);
+            perCycle_ = 1.0 / step;
+        }
+        else perCycle_ = 0.0;
+        const std::uint64_t du = unitsOf(step);
+#else
         // A stopped saw can still empty the correction store. Keep the
         // reciprocal behind its test even if the compiler uses a select.
         if (phaseInc_ > 0.0)
@@ -7410,6 +7454,7 @@ private:
         }
         else perCycle_ = 0.0;
         const std::uint64_t du = unitsOf(phaseInc_);
+#endif
         for (size_t k = 0; k < laneSteps_.size(); ++k)
             laneSteps_[k] = static_cast<std::uint64_t>(k) * du;
     }
@@ -8048,6 +8093,7 @@ private:
 #undef DSPARK_OSC_ROUNDED
 #undef DSPARK_OSC_X86_KERNELS
 #undef DSPARK_OSC_APPLE_KERNELS
+#undef DSPARK_OSC_NEON_LIMITS
 #undef DSPARK_OSC_AVX2_LIMITS
 #undef DSPARK_OSC_STEPS_OUTLINE
 #undef DSPARK_OSC_BLOCKS_INLINE

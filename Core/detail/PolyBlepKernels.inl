@@ -372,15 +372,16 @@ inline __m128i movingUnitsOf(__m128d y, __m128d half, __m128d magic, __m128i mag
 /**
  * @brief movingUnitAny() of each frequency f[0 .. n) (n at least one) into
  *        du[0 .. n), several at a time, and the least (`lo`) and the largest
- *        (`hi`) of the frequencies. False requests the scalar path for a
- *        possible NaN or for a step below one grid unit on NEON.
+ *        (`hi`) of the frequencies. False requests the scalar path.
+ *        Check the original extrema even when the function succeeds.
  *
  * For accepted frequencies the units are movingUnitOf()'s, bit for bit.
  * AVX2 rounds the sum of one half and the rounded product toward zero,
  * SSE2 uses movingUnitsOf(). NEON rounds the product to the nearest
  * integer with ties up. For a nonnegative product up to half a cycle
  * this agrees except at the double just below 0.5, where adding 0.5
- * rounds to 1 before truncation. Leave steps that small to the caller.
+ * rounds to 1 before truncation. On NEON the minimum step of one grid
+ * unit is checked here or, under DSPARK_OSC_NEON_LIMITS, by the caller.
  * On NEON the unsigned minimum of the input bits
  * with the bits of the positive limit @p top keeps the conversion in range
  * even on rejected lanes. The sign bit puts a negative value above the
@@ -449,8 +450,10 @@ DSPARK_OSC_MSVC_INLINE bool movingPrepare(const F* f, int n, double scale, std::
             most = vmaxvq_f64(mx);
         }
     }
+#if !defined(DSPARK_OSC_NEON_LIMITS)
     // top is half the sample rate. The scalar tail adds one half itself.
     clean = static_cast<double>(least) >= static_cast<double>(top) * 0x1p-51 && most <= top;
+#endif
 #else
     constexpr double kTwoTo52 = 4503599627370496.0;
     constexpr long long kTwoTo52Bits = 0x4330000000000000LL;

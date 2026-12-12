@@ -3256,6 +3256,25 @@ private:
         return p;
     }
 
+    /// One pulse edge in reach. Select its step before dividing. Evaluating
+    /// both quotients can raise invalid at a stop even though only the
+    /// quotient of a nonzero step contributes to the sample.
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase pulseEdgeStep(std::uint64_t u,
+                                                               [[maybe_unused]] std::uint64_t next,
+                                                               std::uint64_t lead, std::uint64_t lag) noexcept
+    {
+        const bool after = u < lag;
+        Phase step = phaseOf(after ? lag : lead);
+        DSPARK_OSC_ROUNDED(step);
+#if DSPARK_OSC_SHARED_QUOTIENT
+        const Phase t = phaseOf(after ? u : next) / step;
+        return after ? blepAfter(t) : blepAhead(t);
+#else
+        const Phase t = (phaseOf(u) - (after ? 0.0 : 1.0)) / step;
+        return after ? blepAfter(t) : blepBefore(t);
+#endif
+    }
+
     /**
      * @brief stepValue()'s saw (W Saw) or pulse (W Square, @p p) for the
      *        sample at the grid units @p u, @p next the units of the sample
@@ -3291,16 +3310,14 @@ private:
             Phase raw = (u < p.below) ? 1.0 : -1.0;
             if (nearWrap)
             {
-                raw += (u < lag) ? blepAfter(phaseOf(u) / phaseOf(lag))
-                                 : blepBeforeOwn(phaseOf(u), next, phaseOf(lead));
+                raw += pulseEdgeStep(u, next, lead, lag);
             }
             if (nearFall)
             {
                 if (p.fallOnGrid)
                 {
                     // The half phase is the phase of the units h.
-                    raw -= (h < lag) ? blepAfter(phaseOf(h) / phaseOf(lag))
-                                     : blepBeforeOwn(phaseOf(h), hNext, phaseOf(lead));
+                    raw -= pulseEdgeStep(h, hNext, lead, lag);
                 }
                 else
                 {

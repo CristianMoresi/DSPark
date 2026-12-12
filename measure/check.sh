@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The previous build is the control for all outputs, including changes
-# of waveform outside the linear path.
+# of waveform and the previous pitch step.
 set -eu
 py=python3
 if [ "$CXX" = cl ]; then py=python; fi
@@ -33,14 +33,13 @@ for variant in old . vcold vgate vwhole; do
       diff -u ref.txt log.txt || status=1
     else
       cat log.txt
-      if grep -Eq '(differences|states) [1-9]|^(DIFF|SWITCH) ' log.txt; then status=1; fi
-      if [ "$variant" != old ]; then
-        if grep -Eq '^LINE .*flagged [1-9]' log.txt; then status=1; fi
-        if [[ "$TARGET" == clang-x64 || "$TARGET" == clang-v3 ]] && grep -Eq '^REVISIT .*flagged [1-9]' log.txt; then status=1; fi
+      if [ "$variant" = old ]; then
+        grep -Eq '^FALLING .*differences [1-9]' log.txt || status=1
+      else
+        if grep -Eq '(differences|states|flagged) [1-9]|^DIFF ' log.txt; then status=1; fi
+        if [ "$variant" = . ]; then cp log.txt fixed.txt; fi
+        diff -u fixed.txt log.txt || status=1
       fi
-      sed -E 's/flagged [0-9]+/flagged X/g' log.txt > samples.txt
-      if [ "$variant" = old ]; then cp samples.txt original.txt; fi
-      diff -u original.txt samples.txt || status=1
     fi
   done
   if [ "$CXX" = cl ]; then
@@ -50,8 +49,8 @@ for variant in old . vcold vgate vwhole; do
   fi
   rc=0
   if [ "$variant" = old ]; then
-    ./test.exe --prefix Oscillator_stopped_linear_triangle_avoids_division_by_zero || rc=$?
-    if [ "$TARGET" = clang-x64 ] && [ "$rc" != 1 ]; then status=1; fi
+    ./test.exe --prefix Oscillator_pulse_keeps_the_incoming_edge_below_the_correction_threshold || rc=$?
+    if [ "$rc" != 1 ]; then status=1; fi
   else
     ./test.exe || rc=$?
     if [ "$rc" != 0 ]; then status=1; fi

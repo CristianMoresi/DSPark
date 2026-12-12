@@ -14,6 +14,8 @@ expected = {f + suffix for f in families for suffix in ("", "2", "3", "4")[:layo
 pitch = {110, 440, 880, 1760, 2640, 3520, 5280, 7040, 10560, 11900, 14080, 375, 750, 1500, 3000, 6000, 12000}
 end = Counter()
 rows = Counter()
+ref_count = Counter()
+ref_hash = {}
 low = Counter()
 low_hash = {}
 size = {}
@@ -25,6 +27,12 @@ for line in source.read_text().splitlines():
     name = p[1]
     assert name in expected, name
     family = name.rstrip("234")
+    if p[0] == "WREF":
+        assert len(p) == 5 and int(p[2]) in range(3, 9)
+        assert 0 < float(p[3]) < 1.e6 and len(p[4]) == 16
+        ref_count[name, p[2]] += 1
+        assert ref_hash.setdefault(p[2], p[4]) == p[4], p
+        continue
     if p[0] == "LOW":
         assert len(p) == 6 and int(p[2]) in range(9) and int(p[3]) in (1, 16, 64, 512)
         assert 0 < float(p[4]) < 1.e6 and len(p[5]) == 16
@@ -68,7 +76,8 @@ for key, stream in hashes.items():
     if key[2] == "moving1":
         assert stream == hashes[(key[0], key[1], "moving", key[3])]
 assert len(low) == 36*len(expected) and set(low.values()) == {passes}
-print("low pitch", len(low), len(low_hash))
+assert len(ref_count) == 6*len(expected) and set(ref_count.values()) == {passes}
+print("width steps", len(low), len(low_hash), len(ref_count))
 print("verified", kind, sum(rows.values()), "rows", count, "profiles", size)
 print("changes", dict(changes))
 

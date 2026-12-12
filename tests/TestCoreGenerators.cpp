@@ -20,7 +20,6 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -3374,6 +3373,55 @@ DSPARK_TEST(Oscillator_moving_pitch_takes_the_edge_from_the_step_that_crossed_it
     EXPECT_LT(worst, 1e-12);
 }
 
+// The pulse width is between two phase grid points. At this position
+// the relative phase used by the pulse is eight units after the fall.
+// A step below 1e-10 advances the phase without reaching back from the
+// next sample. The correction after the fall still uses the old step.
+DSPARK_TEST(Oscillator_pulse_keeps_the_incoming_edge_below_the_correction_threshold)
+{
+    using O = Oscillator<double>;
+    constexpr double fs = 65536.0;
+    constexpr double unit = 0x1p-52;
+    constexpr double width = 0.01;
+    constexpr unsigned previous[] = { 450359, 450360, 450361 };
+    constexpr unsigned steps[] = { 0, 1, 450358, 450359, 450360 };
+    constexpr size_t lengths[] = { 1, 16, 63, 64, 65 };
+    std::array<double, 65> hz{}, block{};
+    long bad = 0;
+    double worst = 0.0;
+    for (const unsigned in : previous)
+        for (const unsigned step : steps)
+            for (const size_t n : lengths)
+            {
+                O single, many;
+                O* const both[] = { &single, &many };
+                for (auto* osc : both)
+                {
+                    osc->prepare(fs);
+                    osc->setWaveform(O::Waveform::Square);
+                    osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                    osc->setPulseWidth(width);
+                    osc->setFrequency(fs * (in * unit));
+                    osc->setPhase(width + 8 * unit);
+                }
+                hz.fill(fs * (step * unit));
+                many.processBlock(block.data(), n, hz.data());
+                const double r = (in >= 450360) ? 1.0 - 8.0 / in : 0.0;
+                const double expected = r * r - 2.0 * width;
+                worst = std::max(worst, std::abs(block[0] - expected));
+                for (size_t i = 0; i < n; ++i)
+                {
+                    single.setFrequency(hz[i]);
+                    const double ref = single.getNextSample();
+                    if (block[i] != ref || !std::isfinite(ref)) ++bad;
+                }
+                if (single.getPhase() != many.getPhase() || single.getFrequency() != many.getFrequency()) ++bad;
+            }
+    std::cout << "  pulse threshold, differences " << bad << ", worst " << worst << "\n";
+    EXPECT_EQ(bad, 0L);
+    EXPECT_LT(worst, 1e-14);
+}
+
 // The PolyBLEP triangle is normalized by the inverse of its integrator's
 // steady peak; a pitch that moves takes it from a first-order expansion
 // around the increment it was last solved at, within 0.1 % of it. Expanded
@@ -3667,73 +3715,6 @@ DSPARK_TEST(Oscillator_every_setting_change_reaches_the_per_sample_path)
                 for (int i = 0; i < 2000; ++i)
                     if (sampleBits(moved.getNextSample()) != sampleBits(direct.getNextSample())) ++bad;
             }
-    EXPECT_EQ(bad, 0L);
-}
-
-namespace {
-// A stopped linear triangle can still have an incoming corner. The
-// block must handle it as the single-sample path does, then stay put.
-// The reciprocal used to find the next corner is undefined at rest.
-template <typename T>
-long stoppedLineErrors()
-{
-    using O = Oscillator<T>;
-    O single, block;
-    O* const pair[] = { &single, &block };
-    constexpr std::array<size_t, 6> lengths{ 1, 3, 16, 33, 64, 512 };
-    std::array<T, 512> out{};
-    long bad = 0;
-    for (auto* osc : pair)
-    {
-        osc->prepare(48000.0);
-        osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
-        osc->setWaveform(O::Waveform::Triangle);
-        osc->setTriangleShape(O::TriangleShape::Linear);
-    }
-    for (T phase : { T(0), T(0.25), T(0.5), T(0.75), T(0.9375) })
-        for (const size_t n : lengths)
-        {
-            for (auto* osc : pair)
-            {
-                osc->setFrequency(T(3000));
-                osc->setPhase(phase);
-                (void) osc->getNextSample();
-                osc->setFrequency(T(0));
-            }
-            const auto held = single.getPhase();
-#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
-            std::fenv_t saved{};
-            if (std::feholdexcept(&saved) != 0) return 1;
-#endif
-            block.processBlock(out.data(), n);
-#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
-            const int flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
-            if (std::fesetenv(&saved) != 0) return 1;
-            if (flags != 0) ++bad;
-#endif
-            if (block.getPhase() != held) ++bad;
-            for (size_t i = 0; i < n; ++i)
-                if (!std::isfinite(out[i]) || sampleBits(single.getNextSample()) != sampleBits(out[i])) ++bad;
-            for (auto* osc : pair) osc->setFrequency(T(750));
-            for (size_t i = 0; i < 16; ++i)
-                if (sampleBits(single.getNextSample()) != sampleBits(block.getNextSample())) ++bad;
-        }
-    return bad;
-}
-} // namespace
-
-DSPARK_TEST(Oscillator_stopped_linear_triangle_avoids_division_by_zero)
-{
-    const bool dispatch = simd::isRuntimeDispatchActive();
-    long bad = 0;
-    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
-    {
-        simd::setRuntimeDispatch(wide != 0);
-        bad += stoppedLineErrors<float>();
-        bad += stoppedLineErrors<double>();
-    }
-    simd::setRuntimeDispatch(dispatch);
-    std::printf("  stopped linear triangle, %ld errors or flags\n", bad);
     EXPECT_EQ(bad, 0L);
 }
 

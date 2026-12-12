@@ -23,14 +23,14 @@ on:
 permissions:
   contents: read
 
-# Check the stopped block and the intervals between corners.
+# Check both sides of the pulse correction threshold.
 # Every timed job includes the published build and a separate control.
 # All timings run serially after the builds finish.
 
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Held linear ramps (${{ matrix.target }})
+    name: Pulse correction threshold (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -45,7 +45,7 @@ jobs:
         timeout-minutes: 4
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 24
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
@@ -62,7 +62,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Held linear ramps (${{ matrix.target }})
+    name: Pulse correction threshold (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -77,7 +77,7 @@ jobs:
         timeout-minutes: 4
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 24
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
@@ -94,7 +94,7 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Held linear ramps (${{ matrix.target }})
+    name: Pulse correction threshold (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -110,7 +110,7 @@ jobs:
         timeout-minutes: 4
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 24
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
@@ -148,7 +148,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 24
       - name: Processor
         timeout-minutes: 2
         run: grep -m1 -P "model name\t:" /proc/cpuinfo
@@ -178,7 +178,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -214,7 +214,7 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-2; do
             echo "File $f"
             nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
           done
@@ -232,7 +232,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-gcc-x64-${{ matrix.march }}
+          name: tiny-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -257,7 +257,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 24
       - uses: ilammy/msvc-dev-cmd@v1
         timeout-minutes: 5
         with:
@@ -292,7 +292,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           cl -nologo -std:c++20 -EHsc -O2 -D_USE_MATH_DEFINES -I rc -c second.cpp -Fosecond.obj > second.log 2>&1
           cl -nologo -std:c++20 -EHsc -O2 measure/poles.cpp adapt.obj second.obj -Fepoles.exe > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -328,7 +328,7 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-2; do
             echo "File $f"
             nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
           done
@@ -346,7 +346,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-msvc-x64
+          name: tiny-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -372,7 +372,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 24
       - name: Processor
         timeout-minutes: 2
         run: lscpu | grep -i "model name" || true
@@ -402,7 +402,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -438,7 +438,7 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-2; do
             echo "File $f"
             nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
           done
@@ -456,7 +456,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-gcc-arm64
+          name: tiny-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -482,7 +482,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 24
       - name: Processor
         timeout-minutes: 2
         run: sysctl -n machdep.cpu.brand_string || true
@@ -512,7 +512,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           clang++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           clang++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -548,7 +548,7 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-2; do
             echo "File $f"
             nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
           done
@@ -566,7 +566,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-clang-macos
+          name: tiny-census-clang-macos
           retention-days: 7
           path: |
             rows.txt
@@ -607,7 +607,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 24
       - name: Processor
         timeout-minutes: 2
         run: grep -m1 -P "model name\t:" /proc/cpuinfo
@@ -637,7 +637,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           clang++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           clang++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -673,7 +673,7 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-2; do
             echo "File $f"
             nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
           done
@@ -691,7 +691,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-clang-x64-${{ matrix.march }}
+          name: tiny-census-clang-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt

@@ -50,9 +50,9 @@ for family in main mainc tgt cold gate whole; do
   listings+=("$asm")
   rc=0
   if [ "$kind" = msvc ]; then
-    cl -nologo -std:c++20 -EHsc -O2 -Gy -DNO_REFS -DBUILD_WAVE=4 -DSET_ID=$family -I "$inc" -c -FA -Fa"$asm" -Foloop_$family.obj "$src" > loop_$family.log 2>&1 || rc=$?
+    cl -nologo -std:c++20 -EHsc -O2 -Gy -DNO_REFS -DBUILD_WAVE=2 -DSET_ID=$family -I "$inc" -c -FA -Fa"$asm" -Foloop_$family.obj "$src" > loop_$family.log 2>&1 || rc=$?
   else
-    "$cxx" -std=gnu++20 -O2 $march -falign-functions=64 $extra -DNO_REFS -DBUILD_WAVE=4 -DSET_ID=$family -I "$inc" -S "$src" -o "$asm" > loop_$family.log 2>&1 || rc=$?
+    "$cxx" -std=gnu++20 -O2 $march -falign-functions=64 $extra -DNO_REFS -DBUILD_WAVE=2 -DSET_ID=$family -I "$inc" -S "$src" -o "$asm" > loop_$family.log 2>&1 || rc=$?
   fi
   if [ "$rc" -ne 0 ]; then
     echo "$family listing failed ($rc)"

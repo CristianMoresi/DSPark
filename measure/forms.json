@@ -1,20 +1,28 @@
 {
   "cold": [
     [
-      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
-      "        if (du == 0)\n        {\n            std::fill_n(out, n, static_cast<T>(lineNaive(phaseOf(u))));\n            return;\n        }\n        const Phase perUnit = 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du));"
+      "            // The phase still advances below the correction threshold.\n            // In that case lead is zero and the incoming interval starts\n            // from h, not from the advanced phase.\n            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead)\n                                             : (((h + lead + 2) & kMask) < lead + lag + 4);",
+      "            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead) : (((hNext + 2) & kMask) < lead + lag + 4);"
+    ],
+    [
+      "            out[i] = movingPolyValue<W>(u, next, lead, lag, p);",
+      "            // Below the threshold the correction has no forward reach.\n            // Keep the real next phase for the oscillator's clock.\n            if constexpr (W == Waveform::Square && std::is_same_v<T, double>)\n                out[i] = movingPolyValue<W>(u, (u + lead) & kMask, lead, lag, p);\n            else\n                out[i] = movingPolyValue<W>(u, next, lead, lag, p);"
     ]
   ],
   "gate": [
     [
-      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
-      "        Phase perUnit = 0.0;\n        if (du != 0)\n        {\n            Phase divisor = static_cast<Phase>(static_cast<std::int64_t>(du));\n            DSPARK_OSC_ROUNDED(divisor);\n            perUnit = 1.0 / divisor;\n        }"
+      "            // The phase still advances below the correction threshold.\n            // In that case lead is zero and the incoming interval starts\n            // from h, not from the advanced phase.\n            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead)\n                                             : (((h + lead + 2) & kMask) < lead + lag + 4);",
+      "            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead) : (((hNext + 2) & kMask) < lead + lag + 4);"
+    ],
+    [
+      "            out[i] = movingPolyValue<W>(u, next, lead, lag, p);",
+      "            // Below the threshold the correction has no forward reach.\n            // Keep the real next phase for the oscillator's clock.\n            if constexpr (W == Waveform::Square && std::is_same_v<T, double>)\n                out[i] = movingPolyValue<W>(u, lead == 0 ? u : next, lead, lag, p);\n            else\n                out[i] = movingPolyValue<W>(u, next, lead, lag, p);"
     ]
   ],
   "whole": [
     [
-      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
-      "        const Phase perUnit = 1.0 / std::max(1.0, static_cast<Phase>(static_cast<std::int64_t>(du)));"
+      "            // The phase still advances below the correction threshold.\n            // In that case lead is zero and the incoming interval starts\n            // from h, not from the advanced phase.\n            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead)\n                                             : (((h + lead + 2) & kMask) < lead + lag + 4);",
+      "            // Below the threshold the next phase still moves. Test\n            // the off-grid falling edge at the current phase directly.\n            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead)\n                                             : (lead == 0 || ((hNext + 2) & kMask) < lead + lag + 4);"
     ]
   ]
 }

@@ -226,39 +226,76 @@ double costNs(Run run, double samples)
     return best;
 }
 
-#if BUILD_WAVE == 4 && !defined(BUILD_TABLE)
-// Include a stopped block, grid boundaries and both sides of the
-// crossover to the corner-by-corner loop. No positive pitch stands in
-// for a stopped reference.
-HARNESS_NOINLINE void lowPitches(float* chunk, float* whole)
+#if BUILD_WAVE == 2 && !defined(BUILD_TABLE)
+using Pulse64 = dspark::Oscillator<double>;
+
+alignas(4096) double pulseBuffer[kCostN];
+alignas(4096) double pulsePitch[kCostN];
+alignas(4096) float pulseNorm[kCostN];
+alignas(4096) float pulseRef[kCostN];
+
+HARNESS_NOINLINE void renderPulse64(Pulse64& osc, int block)
 {
-    constexpr int kChunk = 1 << 12;
-    const int blocks[4] = {16, 64, 512, 1};
-    const double pitch[] = {0.0, 48000.0 * 0x1p-52, 4.799e-6, 4.801e-6, 0.5,
-                            27.5, 2999.75, 3000.0, 3000.25};
-    int row = 0;
-    for (double f : pitch)
+    for (int i = 0; i < kCostN; i += block)
+        osc.processBlock(pulseBuffer + i, static_cast<size_t>(block), pulsePitch + i);
+}
+
+// Off-grid and exact widths, with steps on both sides of the
+// correction threshold as well as a continuously moving pitch.
+HARNESS_NOINLINE void pulseWidths()
+{
+    const int blocks[] = {16, 64, 512, 1};
+    const double pitch[] = {0, 0, 0, 27.5, 110, 440, 880, 2640, 5280};
+    const double width[] = {0.01, 0.1, 0.5, 0.01, 0.1, 0.125, 0.9, 0.3, 0.49};
+    for (int row = 0; row < 9; ++row)
     {
-        for (const int block : blocks)
+        for (int i = 0; i < kCostN; ++i)
         {
-            auto play = [block](Osc& o, float* dst) {
-                if (block == 1) renderHeldSamples(o, dst, kChunk);
-                else renderHeldBlocks(o, dst, kChunk, block);
-            };
-            const auto time = costNs([&] {
-                Placed p;
-                setUp(*p.o, f);
-                for (int i = 0; i < kCostN; i += kChunk) play(*p.o, chunk);
+            if (row < 3)
+            {
+                const int ticks[] = {450358, 450361, 450359, 450360, 0, 1};
+                pulsePitch[i] = 48000.0 * (ticks[i % 6] * 0x1p-52);
+            }
+            else
+            {
+                const double ratio = 1.0 + 0.003 * std::sin(6.283185307179586 * 5.5 * i / 48000.0);
+                pulseNorm[i] = static_cast<float>(pitch[row] * ratio / 48000.0);
+                pulsePitch[i] = static_cast<double>(pulseNorm[i]) * 48000.0;
+            }
+        }
+        // The reference has a positive minimum step. Only the six
+        // normal pitches are in its supported range.
+        if (row >= 3)
+        {
+            const double ref = costNs([&] {
+                refA_persample(kRefShape[2], pulseNorm, static_cast<float>(width[row]), pulseRef, kCostN);
             }, kCostN);
-            Osc& o = *new (gArena + 49152) Osc();
-            setUp(o, f);
-            for (int i = 0; i < kCostN; i += kChunk) play(o, whole + i);
-            o.~Osc();
-            const auto hash = hashOf(whole, kCostN);
-            std::printf("LOW %s %d %d %.5f %016llx\n", SET_NAME, row, block, time,
+            std::printf("WREF %s %d %.5f %016llx\n", SET_NAME, row, ref,
+                        static_cast<unsigned long long>(hashOf(pulseRef, kCostN)));
+        }
+        for (int block : blocks)
+        {
+            const double ns = costNs([&] {
+                auto* osc = new (gArena + 32768 + kPlace[gPass & 3]) Pulse64();
+                osc->prepare(48000.0);
+                osc->setWaveform(Pulse64::Waveform::Square);
+                osc->setAntiAliasing(Pulse64::AntiAliasing::PolyBLEP);
+                osc->setPulseWidth(width[row]);
+                osc->setFrequency(pulsePitch[0]);
+                osc->reset();
+                renderPulse64(*osc, block);
+                osc->~Pulse64();
+            }, kCostN);
+            std::uint64_t hash = 1469598103934665603ull;
+            for (double sample : pulseBuffer)
+            {
+                std::uint64_t bits = 0;
+                std::memcpy(&bits, &sample, sizeof(bits));
+                hash = (hash ^ bits) * 1099511628211ull;
+            }
+            std::printf("LOW %s %d %d %.5f %016llx\n", SET_NAME, row, block, ns,
                         static_cast<unsigned long long>(hash));
         }
-        ++row;
     }
 }
 #endif
@@ -376,8 +413,8 @@ int main()
         (void) movingNs;
         (void) movingHash;
     }
-#if BUILD_WAVE == 4 && !defined(BUILD_TABLE)
-    lowPitches(chunk, whole.data());
+#if BUILD_WAVE == 2 && !defined(BUILD_TABLE)
+    pulseWidths();
 #endif
     std::printf("CEND %s %s %s\n", SET_NAME, MODE_NAME, kWaveName[BUILD_WAVE]);
     return 0;

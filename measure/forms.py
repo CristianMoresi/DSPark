@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and vary the ramp length calculation."""
+"""Compare the previous correction when a pulse slows down."""
 import json
 from pathlib import Path
 import shutil

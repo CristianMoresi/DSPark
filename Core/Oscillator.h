@@ -3278,7 +3278,11 @@ private:
             const std::uint64_t h = (u - p.below) & kMask;
             const std::uint64_t hNext = (next - p.below) & kMask;
             const bool nearWrap = u < lag || next < lead;
-            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead) : (((hNext + 2) & kMask) < lead + lag + 4);
+            // The phase still advances below the correction threshold.
+            // In that case lead is zero and the incoming interval starts
+            // from h, not from the advanced phase.
+            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead)
+                                             : (((h + lead + 2) & kMask) < lead + lag + 4);
             if (!(nearWrap || nearFall)) return (u < p.below) ? p.highOut : p.lowOut;
             Phase raw = (u < p.below) ? 1.0 : -1.0;
             if (nearWrap)
@@ -6207,10 +6211,7 @@ private:
         }
         // The windows' reach in units (none where polyBlep() corrects none).
         const std::uint64_t reach = (du >= kLeastWhole) ? du : 0;
-        // The increment is already on the grid. At rest the quotient
-        // is unused, but an unconditional division still needs a divisor.
-        constexpr Phase unit = 1.0 / kGridUnits;
-        const Phase perUnit = unit / std::max(unit, inc);
+        const Phase perUnit = (du != 0) ? 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du)) : 0.0;
         size_t i = 0;
         while (i < n)
         {

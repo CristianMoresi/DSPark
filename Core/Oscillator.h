@@ -149,6 +149,10 @@
 #if defined(__clang__) && !defined(_MSC_VER) && defined(__APPLE__) && defined(__aarch64__)
   #define DSPARK_OSC_APPLE_KERNELS 1
 #endif
+// The four-lane kernels can check a whole block without scalar extrema.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__) && defined(DSPARK_SIMD_SSE2)
+  #define DSPARK_OSC_AVX2_LIMITS 1
+#endif
 // Where processBlock() with frequencies writes the PolyBLEP saw and pulse by
 // the vector kernels (x86, Apple's cores), the per-sample formula on the
 // grid's units, which only some pitches take there, is a function of its own
@@ -2791,6 +2795,25 @@ private:
         return true;
     }
 
+#if defined(DSPARK_OSC_AVX2_LIMITS)
+    // Some paths need only an interval check. Compare all four lanes
+    // without reducing the lowest and highest frequency to scalars.
+    [[nodiscard]] DSPARK_OSC_GNU_INLINE bool movingWithin(const T* f, int m, double scale,
+                                                          std::uint64_t* du, double lower) const noexcept
+    {
+        if ((m & 3) == 0)
+        {
+            detail::MovingBlepSetup setup;
+            setup.scale = scale;
+            setup.top = nyquist_;
+            setup.least = lower;
+            return simd::movingUnitsIn<0>(f, m, setup, du) != 0;
+        }
+        MovingRange range;
+        return movingPiece(f, m, scale, range, du) && static_cast<double>(range.low) >= lower;
+    }
+#endif
+
     /**
      * @brief movingPiece() forced in, for the PolyBLEP saw and pulse
      *        (renderMovingPolySteps()). The same test twice, so that the
@@ -2840,8 +2863,12 @@ private:
             const size_t m = std::min(kMovingPiece, n - i);
             const int count = static_cast<int>(m);
             const T* f = frequencies + i;
+#if defined(DSPARK_OSC_AVX2_LIMITS)
+            if (!movingWithin(f, count, scale, du, 0.0)) [[unlikely]]
+#else
             MovingRange range;
             if (!movingPiece(f, count, scale, range, du)) [[unlikely]]
+#endif
             {
                 for (size_t k = 0; k < m; ++k)
                 {
@@ -6343,11 +6370,18 @@ private:
             const size_t m = std::min(kMovingPiece, n - i);
             const T* const f = frequencies + i;
             T* const o = out + i;
+#if defined(DSPARK_OSC_AVX2_LIMITS)
+            const bool units = movingWithin(f, static_cast<int>(m), scale, du, poly ? kLeastProduct : 0.0);
+            if (poly)
+            {
+                if (units) [[likely]]
+#else
             MovingRange range;
             const bool units = movingPiece(f, static_cast<int>(m), scale, range, du);
             if (poly)
             {
                 if (units && range.low >= kLeastWhole) [[likely]]
+#endif
                 {
                     // The step into the first sample carries its residual.
                     const std::uint64_t lag = movingReach(unitsOnGrid(phaseInc_));
@@ -8014,5 +8048,6 @@ private:
 #undef DSPARK_OSC_ROUNDED
 #undef DSPARK_OSC_X86_KERNELS
 #undef DSPARK_OSC_APPLE_KERNELS
+#undef DSPARK_OSC_AVX2_LIMITS
 #undef DSPARK_OSC_STEPS_OUTLINE
 #undef DSPARK_OSC_BLOCKS_INLINE

@@ -80,6 +80,12 @@ cp order.txt "$dir/"
 for fn in renderHeldSamples renderHeldBlocks renderMovingSamples renderLinePoly; do
   "$py" measure/fndiff.py "$dir/loop_main.$ext" "$dir/loop_tgt.$ext" "$fn" 1800 >> "$dir/summary.txt" || exit 1
 done
+for family in cold gate whole; do
+  "$py" measure/order.py same "$dir/loop_main.$ext" "$dir/loop_$family.$ext" > "$dir/$family.txt" || exit 1
+  for fn in renderHeldBlocks renderMovingSamples renderLinePoly; do
+    "$py" measure/fndiff.py "$dir/loop_main.$ext" "$dir/loop_$family.$ext" "$fn" 1800 >> "$dir/$family.txt" || exit 1
+  done
+done
 grep '^FN ' "$dir/summary.txt" | cut -c1-120 || true
 
 one() {

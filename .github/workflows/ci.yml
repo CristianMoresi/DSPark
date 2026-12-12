@@ -23,18 +23,19 @@ on:
 permissions:
   contents: read
 
-# Check the stopped block and the intervals between corners.
+# Check the stopped block, pitch changes and the return to a curved triangle.
 # Every timed job includes the published build and a separate control.
 # All timings run serially after the builds finish.
 
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Held linear ramps (${{ matrix.target }})
+    name: Linear triangle changes (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -62,7 +63,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Held linear ramps (${{ matrix.target }})
+    name: Linear triangle changes (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -94,11 +95,12 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Held linear ramps (${{ matrix.target }})
+    name: Linear triangle changes (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -232,7 +234,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-gcc-x64-${{ matrix.march }}
+          name: path-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -346,7 +348,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-msvc-x64
+          name: path-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -456,7 +458,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-gcc-arm64
+          name: path-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -566,7 +568,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-clang-macos
+          name: path-census-clang-macos
           retention-days: 7
           path: |
             rows.txt
@@ -691,7 +693,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: lcost-census-clang-x64-${{ matrix.march }}
+          name: path-census-clang-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt

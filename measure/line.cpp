@@ -165,6 +165,103 @@ void line(bool wide)
     std::printf("LINE bytes %zu wide %d count %zu differences %zu states %zu flagged %zu hash %llu\n",
                 sizeof(T), wide, count, bad, states, flags, static_cast<unsigned long long>(hash));
 }
+// Compare the line with itself in both interfaces, then repeat the
+// comparison immediately after the analog shape has taken over. Record
+// each path separately to detect a change even if both paths agree.
+template<class T>
+void returnToCurve(bool wide)
+{
+    using O = dspark::Oscillator<T>;
+    using W = typename O::Waveform;
+    using A = typename O::AntiAliasing;
+    using S = typename O::TriangleShape;
+    constexpr double pitches[] = {55.0, 220.0, 938.0, 3000.0, 9000.0, 15000.0};
+    constexpr std::size_t lengths[] = {2, 3, 16, 33, 64, 128, 257, 512};
+    for (int kind = 0; kind < 4; ++kind)
+    {
+        std::array<T, 512> y{}, hz{};
+        O a, b;
+        O* const all[] = {&a, &b};
+        std::uint64_t left = 1469598103934665603ull, right = left;
+        std::size_t count = 0, onLine = 0, after = 0, states = 0, cases = 0;
+        double worst = 0.0;
+        for (const double rate : rates)
+        {
+            for (auto* p : all) p->prepare(rate);
+            for (const double pitch : pitches)
+                for (const auto n : lengths)
+                    for (int path = 0; path < 12; ++path)
+                    {
+                        const T ratio = (kind >= 2) ? T(1.75) : T(0);
+                        for (auto* p : all)
+                        {
+                            p->setSyncRatio(T(0));
+                            p->setWaveform(W::Triangle);
+                            p->setTriangleShape(S::Analog);
+                            p->setAntiAliasing((kind & 1) ? A::MinBLEP : A::PolyBLEP);
+                            p->setFrequency(T(pitch));
+                            p->setPhase(T(0.0625));
+                            p->setTriangleShape(S::Linear);
+                            p->setSyncAntiAliasing(path & 1 ? A::MinBLEP : A::PolyBLEP);
+                            p->setSyncRatio(ratio);
+                        }
+                        for (std::size_t k = 0; k < n; ++k)
+                        {
+                            const double z = double(k) / double(n - 1);
+                            hz[k] = T(pitch * (1.01 + 0.0004 * z));
+                            if (path == 1 || path == 7) hz[k] = T(pitch * (0.735 + 0.228 * z));
+                            if (path == 2 && k == n / 2) hz[k] = T(0);
+                            if (path == 3 && k == n / 2) hz[k] = T(0.5 * rate);
+                            if (path == 4 && k == n / 2) hz[k] = std::numeric_limits<T>::quiet_NaN();
+                        }
+                        if (path == 5)
+                        {
+                            a.setFrequency(hz[0]);
+                            b.setFrequency(hz[0]);
+                        }
+                        b.processBlock(y.data(), n, hz.data());
+                        for (std::size_t k = 0; k < n; ++k)
+                        {
+                            a.setFrequency(hz[k]);
+                            const T x = a.getNextSample();
+                            onLine += !equal(x, y[k]);
+                            left = (left ^ std::bit_cast<Bits<T>>(x)) * 1099511628211ull;
+                            right = (right ^ std::bit_cast<Bits<T>>(y[k])) * 1099511628211ull;
+                        }
+                        for (auto* p : all)
+                        {
+                            if (path == 6) p->setPhase(T(0.75));
+                            if (path == 7) p->reset();
+                            if (path == 8) p->setWaveform(W::Saw);
+                            if (path == 9) p->setAntiAliasing(A::PolyBLEP);
+                            if (path == 10) p->setFrequency(T(0));
+                            if (path == 11) p->setSyncRatio(T(2.375));
+                            p->setTriangleShape(S::Analog);
+                            p->setWaveform(W::Triangle);
+                            if (path == 10) p->setFrequency(hz[n - 1]);
+                            if (path == 11) p->setSyncRatio(T(0));
+                        }
+                        std::size_t bad = 0;
+                        for (int i = 0; i < 128; ++i)
+                        {
+                            const T x = a.getNextSample(), z = b.getNextSample();
+                            if (!equal(x, z)) ++bad;
+                            if (!std::isfinite(x) || !std::isfinite(z)) ++states;
+                            left = (left ^ std::bit_cast<Bits<T>>(x)) * 1099511628211ull;
+                            right = (right ^ std::bit_cast<Bits<T>>(z)) * 1099511628211ull;
+                            worst = std::max(worst, std::abs(double(x) - double(z)));
+                            ++count;
+                        }
+                        cases += bad != 0;
+                        after += bad;
+                        if (!equal(a.getPhase(), b.getPhase()) || !equal(a.getFrequency(), b.getFrequency())) ++states;
+                    }
+        }
+        std::printf("CURVE %zu %d %d count %zu before %zu after %zu cases %zu states %zu max %.12g %016llx %016llx\n",
+                    sizeof(T), int(wide), kind, count, onLine, after, cases, states, worst,
+                    static_cast<unsigned long long>(left), static_cast<unsigned long long>(right));
+    }
+}
 } // namespace edges
 
 int main()
@@ -177,5 +274,7 @@ int main()
         edges::revisit<double>(set != 0);
         edges::line<float>(set != 0);
         edges::line<double>(set != 0);
+        edges::returnToCurve<float>(set != 0);
+        edges::returnToCurve<double>(set != 0);
     }
 }

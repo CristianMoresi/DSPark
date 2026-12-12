@@ -1,20 +1,184 @@
 {
   "cold": [
     [
-      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
-      "        if (du == 0)\n        {\n            std::fill_n(out, n, static_cast<T>(lineNaive(phaseOf(u))));\n            return;\n        }\n        const Phase perUnit = 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du));"
+      "        else if (!special_) renderSine(buffer, numSamples);",
+      "        else if (samplePath_ != kSampleSpecial) renderSine(buffer, numSamples);"
+    ],
+    [
+      "        // samplePath_ is the special path's while special_ holds.",
+      "        // The special path also covers the line and a held step."
+    ],
+    [
+      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (special_) [[unlikely]]",
+      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (pitchSpecial_) [[unlikely]]"
+    ],
+    [
+      "            if (special_) [[unlikely]] return k + 1;",
+      "            if (pitchSpecial_) [[unlikely]] return k + 1;"
+    ],
+    [
+      "            if (special_) [[unlikely]] return k;",
+      "            if (pitchSpecial_) [[unlikely]] return k;"
+    ],
+    [
+      "     *         change of the waveform, the correction or special_. */",
+      "     *         change of the waveform, the correction or pitchSpecial_. */"
+    ],
+    [
+      "        special_ = !plain || lineOn();\n        if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;",
+      "        const bool extra = !plain || lineOn();\n        if (extra || waveform_ == Waveform::Sine) blockPath_ = kPathOther;"
+    ],
+    [
+      "        if (special_) samplePath_ = kSampleSpecial;",
+      "        if (extra) samplePath_ = kSampleSpecial;"
+    ],
+    [
+      "        harmonic_ = true;\n        special_ = true;",
+      "        harmonic_ = true;\n        pitchSpecial_ = true;"
+    ],
+    [
+      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
+      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
+    ],
+    [
+      "        stepWatch_ = false;\n        special_ = true;",
+      "        stepWatch_ = false;"
+    ],
+    [
+      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
+      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
+    ],
+    [
+      "        else if (special_) [[unlikely]] endSpecial(held);",
+      "        else if (pitchSpecial_) [[unlikely]] endSpecial(held);"
+    ],
+    [
+      "            special_ = false;",
+      "            pitchSpecial_ = false;"
+    ],
+    [
+      "        syncOn_ = phaseInc_ > 0.0;\n        special_ = syncOn_;",
+      "        syncOn_ = phaseInc_ > 0.0;\n        pitchSpecial_ = syncOn_;"
+    ],
+    [
+      "    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().",
+      "    bool     pitchSpecial_ = false;    ///< A pitch change may end hard sync or a sum of harmonics."
     ]
   ],
   "gate": [
     [
-      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
-      "        Phase perUnit = 0.0;\n        if (du != 0)\n        {\n            Phase divisor = static_cast<Phase>(static_cast<std::int64_t>(du));\n            DSPARK_OSC_ROUNDED(divisor);\n            perUnit = 1.0 / divisor;\n        }"
+      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
+      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
+    ],
+    [
+      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
+      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
+    ],
+    [
+      "        // from the same pure function of the increment. (The linear triangle\n        // reads neither, but keeps them current at no cost to the analog\n        // curve's test here.) The curve's decay is read by the analog curve\n        // under PolyBLEP alone and worked out there alone: on the correction\n        // table and for the linear triangle a change of pitch keeps the\n        // normalization. This function is inside setFrequency(), and that",
+      "        // from the same pure function of the increment. The line keeps\n        // only the choice of anchor for a return to the analog curve.\n        // This function is inside setFrequency(), and that"
+    ],
+    [
+      "        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,\n                        antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
+      "        const Phase inc = syncOn_ ? slaveInc_ : phaseInc_;\n        if (lineShape_) rememberLineAnchor(inc);\n        else updateTriNormAt(inc, antiAliasing_ == AntiAliasing::PolyBLEP);"
+    ],
+    [
+      "        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);",
+      "        // An analog seed or a new waveform needs the coefficients of\n        // the last window the linear triangle selected.\n        if (triNormInc_ == kLineAnchorPending) solveTrianglePeak(triAnchorInc_);\n        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);\n    }\n\n    static constexpr Phase kLineAnchorPending = -2.0;\n\n    /** @brief Follow the same sequence of windows as updateTriNormAt().\n     *         The line never reads the gain. Only the final anchor can\n     *         matter to the next analog sample, including after a stop. */\n    DSPARK_OSC_INLINE void rememberLineAnchor(Phase inc) noexcept\n    {\n        if (inc > 0.0 && !(std::abs((inc - triAnchorInc_) * kGridUnits) <= triWindow_))\n        {\n            triAnchorInc_ = inc;\n            triWindow_ = 1e-3 * inc * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n        }"
+    ],
+    [
+      "    Phase    triAnchorInc_ = -1.0;   ///< Increment the peak was last solved exactly at.",
+      "    Phase    triAnchorInc_ = -1.0;   ///< Increment at the center of the current window."
     ]
   ],
   "whole": [
     [
-      "        // The increment is already on the grid. At rest the quotient\n        // is unused, but an unconditional division still needs a divisor.\n        constexpr Phase unit = 1.0 / kGridUnits;\n        const Phase perUnit = unit / std::max(unit, inc);",
-      "        const Phase perUnit = 1.0 / std::max(1.0, static_cast<Phase>(static_cast<std::int64_t>(du)));"
+      "        else if (!special_) renderSine(buffer, numSamples);",
+      "        else if (samplePath_ != kSampleSpecial) renderSine(buffer, numSamples);"
+    ],
+    [
+      "        // samplePath_ is the special path's while special_ holds.",
+      "        // The special path also covers the line and a held step."
+    ],
+    [
+      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (special_) [[unlikely]]",
+      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (pitchSpecial_) [[unlikely]]"
+    ],
+    [
+      "            if (special_) [[unlikely]] return k + 1;",
+      "            if (pitchSpecial_) [[unlikely]] return k + 1;"
+    ],
+    [
+      "            if (special_) [[unlikely]] return k;",
+      "            if (pitchSpecial_) [[unlikely]] return k;"
+    ],
+    [
+      "     *         change of the waveform, the correction or special_. */",
+      "     *         change of the waveform, the correction or pitchSpecial_. */"
+    ],
+    [
+      "        special_ = !plain || lineOn();\n        if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;",
+      "        const bool extra = !plain || lineOn();\n        if (extra || waveform_ == Waveform::Sine) blockPath_ = kPathOther;"
+    ],
+    [
+      "        if (special_) samplePath_ = kSampleSpecial;",
+      "        if (extra) samplePath_ = kSampleSpecial;"
+    ],
+    [
+      "        harmonic_ = true;\n        special_ = true;",
+      "        harmonic_ = true;\n        pitchSpecial_ = true;"
+    ],
+    [
+      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
+      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
+    ],
+    [
+      "        stepWatch_ = false;\n        special_ = true;",
+      "        stepWatch_ = false;"
+    ],
+    [
+      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
+      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
+    ],
+    [
+      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
+      "                    // slave's increment and the state ready for two chains.\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
+    ],
+    [
+      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
+      "                    // renderMovingSync()).\n                    if constexpr (Kind == kSyncTriangle) syncSquareDc_ = syncSquareDc(inc, s.slaveInc);\n                    if constexpr (Kind == kSyncLine) rememberLineAnchor(s.slaveInc);\n                else updateTriNormAt(s.slaveInc, antiAliasing_ == AntiAliasing::PolyBLEP);"
+    ],
+    [
+      "        else if (special_) [[unlikely]] endSpecial(held);",
+      "        else if (pitchSpecial_) [[unlikely]] endSpecial(held);"
+    ],
+    [
+      "        // from the same pure function of the increment. (The linear triangle\n        // reads neither, but keeps them current at no cost to the analog\n        // curve's test here.) The curve's decay is read by the analog curve\n        // under PolyBLEP alone and worked out there alone: on the correction\n        // table and for the linear triangle a change of pitch keeps the\n        // normalization. This function is inside setFrequency(), and that",
+      "        // from the same pure function of the increment. The line keeps\n        // only the choice of anchor for a return to the analog curve.\n        // This function is inside setFrequency(), and that"
+    ],
+    [
+      "        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_,\n                        antiAliasing_ == AntiAliasing::PolyBLEP && !lineShape_);",
+      "        const Phase inc = syncOn_ ? slaveInc_ : phaseInc_;\n        if (lineShape_) rememberLineAnchor(inc);\n        else updateTriNormAt(inc, antiAliasing_ == AntiAliasing::PolyBLEP);"
+    ],
+    [
+      "            special_ = false;",
+      "            pitchSpecial_ = false;"
+    ],
+    [
+      "        syncOn_ = phaseInc_ > 0.0;\n        special_ = syncOn_;",
+      "        syncOn_ = phaseInc_ > 0.0;\n        pitchSpecial_ = syncOn_;"
+    ],
+    [
+      "        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);",
+      "        // An analog seed or a new waveform needs the coefficients of\n        // the last window the linear triangle selected.\n        if (triNormInc_ == kLineAnchorPending) solveTrianglePeak(triAnchorInc_);\n        // Under hard sync the integrator runs at the slave rate.\n        updateTriNormAt(syncOn_ ? slaveInc_ : phaseInc_, antiAliasing_ == AntiAliasing::PolyBLEP);\n    }\n\n    static constexpr Phase kLineAnchorPending = -2.0;\n\n    /** @brief Follow the same sequence of windows as updateTriNormAt().\n     *         The line never reads the gain. Only the final anchor can\n     *         matter to the next analog sample, including after a stop. */\n    DSPARK_OSC_INLINE void rememberLineAnchor(Phase inc) noexcept\n    {\n        if (inc > 0.0 && !(std::abs((inc - triAnchorInc_) * kGridUnits) <= triWindow_))\n        {\n            triAnchorInc_ = inc;\n            triWindow_ = 1e-3 * inc * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n        }"
+    ],
+    [
+      "    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().",
+      "    bool     pitchSpecial_ = false;    ///< A pitch change may end hard sync or a sum of harmonics."
+    ],
+    [
+      "    Phase    triAnchorInc_ = -1.0;   ///< Increment the peak was last solved exactly at.",
+      "    Phase    triAnchorInc_ = -1.0;   ///< Increment at the center of the current window."
     ]
   ]
 }

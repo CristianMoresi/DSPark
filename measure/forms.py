@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and vary the ramp length calculation."""
+"""Hold the public controls fixed and vary the linear path and the choice of window."""
 import json
 from pathlib import Path
 import shutil

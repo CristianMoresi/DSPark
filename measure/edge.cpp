@@ -410,7 +410,7 @@ bool check()
                 ++n;
             }
         }
-        if (DSPARK_ARC_MODE != 0 && !(worst < 3e-8)) ok = false;
+        if (!(worst < 3e-8)) ok = false;
         std::printf("AUDIO %.0f samples %d max %.12g rms %.12g at %.8g\n", fs, n, worst, std::sqrt(power / n), at);
     }
     return ok;

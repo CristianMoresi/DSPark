@@ -35,7 +35,7 @@ for variant in old . vcold vgate vwhole; do
       cat log.txt
       if grep -Eq '(differences|states) [1-9]|^(DIFF|SWITCH) ' log.txt; then status=1; fi
       if [ "$variant" != old ]; then
-        if grep -Eq '^LINE .*flagged [1-9]' log.txt; then status=1; fi
+        if grep -Eq '^(LINE|SPANS) .*flagged [1-9]' log.txt; then status=1; fi
         if [[ "$TARGET" == clang-x64 || "$TARGET" == clang-v3 ]] && grep -Eq '^REVISIT .*flagged [1-9]' log.txt; then status=1; fi
       fi
       sed -E '/^CURVE /d;s/flagged [0-9]+/flagged X/g' log.txt > samples.txt

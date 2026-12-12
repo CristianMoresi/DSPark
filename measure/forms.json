@@ -1,144 +1,32 @@
 {
   "cold": [
     [
-      "        else if (!special_) renderSine(buffer, numSamples);",
-      "        else if (samplePath_ != kSampleSpecial) renderSine(buffer, numSamples);"
+      "    /** @brief getNextSample() for the linear triangle under PolyBLEP. */",
+      "    /** @brief getNextSample() for the linear triangle under PolyBLEP. */\n    // A crossing can only be at the end of the current half-cycle.\n    // The correction carried from the previous step is at its start.\n    // Keep the addition at the wrap ahead of the subtraction at the peak\n    // even if both steps span a corner.\n    static DSPARK_OSC_INLINE std::uint64_t lineMovingCarry(T* out, size_t n, std::uint64_t u,\n                                                           const std::uint64_t* du, std::uint64_t lag) noexcept\n    {\n        constexpr std::uint64_t kMask = kCycleUnits - 1;\n        constexpr std::uint64_t kHalf = kCycleUnits / 2;\n        const std::uint64_t start = u & (kHalf - 1);\n        Phase carry = 0.0;\n        bool carried = start < lag;\n        if (carried) [[unlikely]]\n            carry = lineAfter(phaseOf(start) / phaseOf(lag), phaseOf(lag));\n        std::uint64_t run = u;\n        for (size_t k = 0; k < n; ++k)\n        {\n            const std::uint64_t d = du[k];\n            run += d;\n            const std::uint64_t distance = run & (kHalf - 1);\n            const bool edge = distance < d;\n            const Phase naive = lineNaiveUnits(u);\n            if (edge || carried) [[unlikely]]\n            {\n                Phase after = 0.0;\n                const Phase before = edge ? lineAround(distance, d, after) : 0.0;\n                const Phase atWrap = (u < kHalf) ? carry : before;\n                const Phase atHalf = (u < kHalf) ? before : carry;\n                out[k] = static_cast<T>((naive + atWrap) - atHalf);\n                carry = after;\n                carried = edge;\n            }\n            else\n                out[k] = static_cast<T>(naive);\n            u = run & kMask;\n        }\n        return u;\n    }\n"
     ],
     [
-      "        // samplePath_ is the special path's while special_ holds.",
-      "        // The special path also covers the line and a held step."
-    ],
-    [
-      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (special_) [[unlikely]]",
-      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (pitchSpecial_) [[unlikely]]"
-    ],
-    [
-      "            if (special_) [[unlikely]] return k + 1;",
-      "            if (pitchSpecial_) [[unlikely]] return k + 1;"
-    ],
-    [
-      "            if (special_) [[unlikely]] return k;",
-      "            if (pitchSpecial_) [[unlikely]] return k;"
-    ],
-    [
-      "     *         change of the waveform, the correction or special_. */",
-      "     *         change of the waveform, the correction or pitchSpecial_. */"
-    ],
-    [
-      "        special_ = !plain || lineOn();\n        if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;",
-      "        const bool extra = !plain || lineOn();\n        if (extra || waveform_ == Waveform::Sine) blockPath_ = kPathOther;"
-    ],
-    [
-      "        if (special_) samplePath_ = kSampleSpecial;",
-      "        if (extra) samplePath_ = kSampleSpecial;"
-    ],
-    [
-      "        harmonic_ = true;\n        special_ = true;",
-      "        harmonic_ = true;\n        pitchSpecial_ = true;"
-    ],
-    [
-      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
-      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
-    ],
-    [
-      "        stepWatch_ = false;\n        special_ = true;",
-      "        stepWatch_ = false;"
-    ],
-    [
-      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
-      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
-    ],
-    [
-      "        else if (special_) [[unlikely]] endSpecial(held);",
-      "        else if (pitchSpecial_) [[unlikely]] endSpecial(held);"
-    ],
-    [
-      "            special_ = false;",
-      "            pitchSpecial_ = false;"
-    ],
-    [
-      "        syncOn_ = phaseInc_ > 0.0;\n        special_ = syncOn_;",
-      "        syncOn_ = phaseInc_ > 0.0;\n        pitchSpecial_ = syncOn_;"
-    ],
-    [
-      "    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().",
-      "    bool     pitchSpecial_ = false;    ///< A pitch change may end hard sync or a sum of harmonics."
+      "                    phase_ = phaseOf(lineCarry<false>(o, m, unitsOf(phase_), du, lag));",
+      "                    phase_ = phaseOf(lineMovingCarry(o, m, unitsOf(phase_), du, lag));"
     ]
   ],
   "gate": [
     [
-      "    DSPARK_NOINLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                           [[maybe_unused]] MovingRange range) noexcept\n    {\n        for (size_t i = 0; i < count; ++i) rememberLineAnchor(phaseOf(steps[i]));",
-      "    DSPARK_OSC_INLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                             MovingRange range) noexcept\n    {\n        // With both ends in the same window, no step can move its center.\n        const Phase center = triAnchorInc_;\n        if ((phaseOf(range.high) - center) * kGridUnits <= triWindow_ &&\n            (center - phaseOf(range.low)) * kGridUnits <= triWindow_) return;\n        followLineWindows(steps, count);\n    }\n\n    /** @brief Once a step moves the window, its center is on the grid\n     *         even if the previous one came from a sync ratio. */\n    DSPARK_NOINLINE void followLineWindows(const std::uint64_t* steps, size_t count) noexcept\n    {\n        for (size_t i = 0; i < count; ++i)\n        {\n            if (steps[i] == 0) continue;\n            const Phase offset = (phaseOf(steps[i]) - triAnchorInc_) * kGridUnits;\n            if (std::abs(offset) <= triWindow_) continue;\n            std::uint64_t center = steps[i];\n            auto reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            for (++i; i < count; ++i)\n            {\n                const std::uint64_t step = steps[i];\n                // An unsigned difference below the lower limit wraps.\n                if (step - (center - reach) <= 2 * reach || step == 0) continue;\n                center = step;\n                reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            }\n            triAnchorInc_ = phaseOf(center);\n            triWindow_ = 1e-3 * triAnchorInc_ * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n            return;\n        }"
+      "                if constexpr (Moving) takeFrequency<Waveform::Square>(f[k]);",
+      "                if constexpr (Moving) takeMovingLast(f[k], du[k]);"
     ]
   ],
   "whole": [
     [
-      "        else if (!special_) renderSine(buffer, numSamples);",
-      "        else if (samplePath_ != kSampleSpecial) renderSine(buffer, numSamples);"
+      "    /** @brief getNextSample() for the linear triangle under PolyBLEP. */",
+      "    /** @brief getNextSample() for the linear triangle under PolyBLEP. */\n    // A crossing can only be at the end of the current half-cycle.\n    // The correction carried from the previous step is at its start.\n    // Keep the addition at the wrap ahead of the subtraction at the peak\n    // even if both steps span a corner.\n    static DSPARK_OSC_INLINE std::uint64_t lineMovingCarry(T* out, size_t n, std::uint64_t u,\n                                                           const std::uint64_t* du, std::uint64_t lag) noexcept\n    {\n        constexpr std::uint64_t kMask = kCycleUnits - 1;\n        constexpr std::uint64_t kHalf = kCycleUnits / 2;\n        const std::uint64_t start = u & (kHalf - 1);\n        Phase carry = 0.0;\n        bool carried = start < lag;\n        if (carried) [[unlikely]]\n            carry = lineAfter(phaseOf(start) / phaseOf(lag), phaseOf(lag));\n        std::uint64_t run = u;\n        for (size_t k = 0; k < n; ++k)\n        {\n            const std::uint64_t d = du[k];\n            run += d;\n            const std::uint64_t distance = run & (kHalf - 1);\n            const bool edge = distance < d;\n            const Phase naive = lineNaiveUnits(u);\n            if (edge || carried) [[unlikely]]\n            {\n                Phase after = 0.0;\n                const Phase before = edge ? lineAround(distance, d, after) : 0.0;\n                const Phase atWrap = (u < kHalf) ? carry : before;\n                const Phase atHalf = (u < kHalf) ? before : carry;\n                out[k] = static_cast<T>((naive + atWrap) - atHalf);\n                carry = after;\n                carried = edge;\n            }\n            else\n                out[k] = static_cast<T>(naive);\n            u = run & kMask;\n        }\n        return u;\n    }\n"
     ],
     [
-      "        // samplePath_ is the special path's while special_ holds.",
-      "        // The special path also covers the line and a held step."
+      "                if constexpr (Moving) takeFrequency<Waveform::Square>(f[k]);",
+      "                if constexpr (Moving) takeMovingLast(f[k], du[k]);"
     ],
     [
-      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (special_) [[unlikely]]",
-      "                                 : movingTableSamples<W>(out + i, count, f);\n            if (pitchSpecial_) [[unlikely]]"
-    ],
-    [
-      "            if (special_) [[unlikely]] return k + 1;",
-      "            if (pitchSpecial_) [[unlikely]] return k + 1;"
-    ],
-    [
-      "            if (special_) [[unlikely]] return k;",
-      "            if (pitchSpecial_) [[unlikely]] return k;"
-    ],
-    [
-      "     *         change of the waveform, the correction or special_. */",
-      "     *         change of the waveform, the correction or pitchSpecial_. */"
-    ],
-    [
-      "        special_ = !plain || lineOn();\n        if (special_ || waveform_ == Waveform::Sine) blockPath_ = kPathOther;",
-      "        const bool extra = !plain || lineOn();\n        if (extra || waveform_ == Waveform::Sine) blockPath_ = kPathOther;"
-    ],
-    [
-      "        if (special_) samplePath_ = kSampleSpecial;",
-      "        if (extra) samplePath_ = kSampleSpecial;"
-    ],
-    [
-      "        harmonic_ = true;\n        special_ = true;",
-      "        harmonic_ = true;\n        pitchSpecial_ = true;"
-    ],
-    [
-      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
-      "    DSPARK_NOINLINE void leaveHarmonic(Phase heldInc) noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
-    ],
-    [
-      "        stepWatch_ = false;\n        special_ = true;",
-      "        stepWatch_ = false;"
-    ],
-    [
-      "    DSPARK_NOINLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                           [[maybe_unused]] MovingRange range) noexcept\n    {\n        for (size_t i = 0; i < count; ++i) rememberLineAnchor(phaseOf(steps[i]));",
-      "    DSPARK_OSC_INLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,\n                                             MovingRange range) noexcept\n    {\n        // With both ends in the same window, no step can move its center.\n        const Phase center = triAnchorInc_;\n        if ((phaseOf(range.high) - center) * kGridUnits <= triWindow_ &&\n            (center - phaseOf(range.low)) * kGridUnits <= triWindow_) return;\n        followLineWindows(steps, count);\n    }\n\n    /** @brief Once a step moves the window, its center is on the grid\n     *         even if the previous one came from a sync ratio. */\n    DSPARK_NOINLINE void followLineWindows(const std::uint64_t* steps, size_t count) noexcept\n    {\n        for (size_t i = 0; i < count; ++i)\n        {\n            if (steps[i] == 0) continue;\n            const Phase offset = (phaseOf(steps[i]) - triAnchorInc_) * kGridUnits;\n            if (std::abs(offset) <= triWindow_) continue;\n            std::uint64_t center = steps[i];\n            auto reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            for (++i; i < count; ++i)\n            {\n                const std::uint64_t step = steps[i];\n                // An unsigned difference below the lower limit wraps.\n                if (step - (center - reach) <= 2 * reach || step == 0) continue;\n                center = step;\n                reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));\n            }\n            triAnchorInc_ = phaseOf(center);\n            triWindow_ = 1e-3 * triAnchorInc_ * kGridUnits;\n            triNormInc_ = kLineAnchorPending;\n            return;\n        }"
-    ],
-    [
-      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        special_ = syncOn_;",
-      "    DSPARK_NOINLINE void dropHarmonic() noexcept\n    {\n        harmonic_ = false;\n        pitchSpecial_ = syncOn_;"
-    ],
-    [
-      "        else if (special_) [[unlikely]] endSpecial(held);",
-      "        else if (pitchSpecial_) [[unlikely]] endSpecial(held);"
-    ],
-    [
-      "            special_ = false;",
-      "            pitchSpecial_ = false;"
-    ],
-    [
-      "        syncOn_ = phaseInc_ > 0.0;\n        special_ = syncOn_;",
-      "        syncOn_ = phaseInc_ > 0.0;\n        pitchSpecial_ = syncOn_;"
-    ],
-    [
-      "    bool     special_    = false;    ///< Sync, the sum of harmonics, a held step or the linear triangle: getNextSample() takes nextSpecialSample().",
-      "    bool     pitchSpecial_ = false;    ///< A pitch change may end hard sync or a sum of harmonics."
+      "                    phase_ = phaseOf(lineCarry<false>(o, m, unitsOf(phase_), du, lag));",
+      "                    phase_ = phaseOf(lineMovingCarry(o, m, unitsOf(phase_), du, lag));"
     ]
   ]
 }

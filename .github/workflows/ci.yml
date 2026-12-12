@@ -30,7 +30,7 @@ permissions:
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Return to the analog triangle (${{ matrix.target }})
+    name: Moving linear corners (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -63,7 +63,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Return to the analog triangle (${{ matrix.target }})
+    name: Moving linear corners (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -95,7 +95,7 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Return to the analog triangle (${{ matrix.target }})
+    name: Moving linear corners (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -180,7 +180,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -234,7 +234,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: restore-census-gcc-x64-${{ matrix.march }}
+          name: span-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -294,7 +294,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           cl -nologo -std:c++20 -EHsc -O2 -D_USE_MATH_DEFINES -I rc -c second.cpp -Fosecond.obj > second.log 2>&1
           cl -nologo -std:c++20 -EHsc -O2 measure/poles.cpp adapt.obj second.obj -Fepoles.exe > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -348,7 +348,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: restore-census-msvc-x64
+          name: span-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -404,7 +404,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           g++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           g++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -458,7 +458,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: restore-census-gcc-arm64
+          name: span-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -514,7 +514,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           clang++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           clang++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -568,7 +568,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: restore-census-clang-macos
+          name: span-census-clang-macos
           retention-days: 7
           path: |
             rows.txt
@@ -639,7 +639,7 @@ jobs:
           echo "$ADAPT_B" | base64 -d > second.cpp
           clang++ -std=c++20 -O2 $MARCH -I rc -c second.cpp -o second.o > second.log 2>&1
           clang++ -std=c++20 -O2 $MARCH measure/poles.cpp adapt.o second.o -o poles > driver.log 2>&1
-          git fetch -q --depth 1 origin main
+          git fetch -q --depth 1 origin bdd4bdc4c205945bd39d9ce4c041fa110597983e
           test "$(git rev-parse FETCH_HEAD)" = bdd4bdc4c205945bd39d9ce4c041fa110597983e
           mkdir -p old
           git archive FETCH_HEAD Core | tar -x -C old
@@ -693,7 +693,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: restore-census-clang-x64-${{ matrix.march }}
+          name: span-census-clang-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt

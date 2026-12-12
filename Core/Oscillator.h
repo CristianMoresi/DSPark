@@ -6255,10 +6255,40 @@ private:
     /** @brief Follow the pitch windows touched by the line. A prefix can
      *         end at the switch to harmonics. Only steps actually played
      *         can choose the next anchor. */
-    DSPARK_NOINLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,
-                                           [[maybe_unused]] MovingRange range) noexcept
+    DSPARK_OSC_INLINE void rememberLinePiece(const std::uint64_t* steps, size_t count,
+                                             MovingRange range) noexcept
     {
-        for (size_t i = 0; i < count; ++i) rememberLineAnchor(phaseOf(steps[i]));
+        // With both ends in the same window, no step can move its center.
+        const Phase center = triAnchorInc_;
+        if ((phaseOf(range.high) - center) * kGridUnits <= triWindow_ &&
+            (center - phaseOf(range.low)) * kGridUnits <= triWindow_) return;
+        followLineWindows(steps, count);
+    }
+
+    /** @brief Once a step moves the window, its center is on the grid
+     *         even if the previous one came from a sync ratio. */
+    DSPARK_NOINLINE void followLineWindows(const std::uint64_t* steps, size_t count) noexcept
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (steps[i] == 0) continue;
+            const Phase offset = (phaseOf(steps[i]) - triAnchorInc_) * kGridUnits;
+            if (std::abs(offset) <= triWindow_) continue;
+            std::uint64_t center = steps[i];
+            auto reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));
+            for (++i; i < count; ++i)
+            {
+                const std::uint64_t step = steps[i];
+                // An unsigned difference below the lower limit wraps.
+                if (step - (center - reach) <= 2 * reach || step == 0) continue;
+                center = step;
+                reach = static_cast<std::uint64_t>(1e-3 * static_cast<Phase>(static_cast<std::int64_t>(center)));
+            }
+            triAnchorInc_ = phaseOf(center);
+            triWindow_ = 1e-3 * triAnchorInc_ * kGridUnits;
+            triNormInc_ = kLineAnchorPending;
+            return;
+        }
     }
 
     /**

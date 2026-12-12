@@ -262,6 +262,79 @@ void returnToCurve(bool wide)
                     static_cast<unsigned long long>(left), static_cast<unsigned long long>(right));
     }
 }
+template<class T>
+void movingLine(bool wide)
+{
+    using O = dspark::Oscillator<T>;
+    using A = typename O::AntiAliasing;
+    O a, b;
+    O* const pair[] = {&a, &b};
+    std::array<T, 512> y{}, hz{};
+    std::uint64_t state = 0x2cab719f15238bd1ull;
+    const auto draw = [&]() {
+        state = state * 6364136223846793005ull + 1;
+        return static_cast<double>(state >> 12) * unit;
+    };
+    constexpr std::array<double, 16> exact{0.0, unit, 450359 * unit, 450360 * unit,
+        0.0625 - unit, 0.0625, 0.0625 + unit, 0.125, 0.25 - unit, 0.25,
+        0.25 + unit, 0.375, 0.5 - 2 * unit, 0.5 - unit, 0.5, 0.5};
+    constexpr std::array<std::size_t, 16> sizes{1, 2, 3, 5, 7, 8, 15, 16, 17, 33, 63, 64, 65, 127, 128, 512};
+    for (auto aa : {A::PolyBLEP, A::MinBLEP})
+    {
+        std::size_t count = 0, states = 0, bad = 0, flags = 0;
+        std::uint64_t hash = 1469598103934665603ull;
+        for (double rate : rates)
+        {
+            for (auto* p : pair)
+            {
+                p->prepare(rate);
+                p->setWaveform(O::Waveform::Triangle);
+                p->setTriangleShape(O::TriangleShape::Linear);
+                p->setAntiAliasing(aa);
+                p->setFrequency(T(rate * 0.125));
+                p->reset();
+            }
+            for (std::size_t j = 0; j < 8192; ++j)
+            {
+                const std::size_t n = sizes[j % sizes.size()];
+                const std::size_t pos = j / sizes.size();
+                const T start = T((j & 1) ? starts[(pos / 8) % starts.size()] : draw());
+                if (pos % 5 == 0) for (auto* p : pair) p->setPhase(start);
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    double step = 0.0;
+                    switch (pos & 7)
+                    {
+                        case 0: step = exact[(pos / 8 + i) % exact.size()]; break;
+                        case 1: step = exact[8 + ((pos / 8 + i) & 7)]; break;
+                        case 2: step = 0.5 * draw(); break;
+                        case 3: step = 0.125 + (draw() - 0.5) * 0.00025; break;
+                        case 4: step = (i & 1) ? 0.5 : 0.25 + unit; break;
+                        case 5: step = (i & 1) ? 0.5 - unit : 450360 * unit; break;
+                        case 6: step = i < 128 ? 0.25 : 0.0625; break;
+                        default: step = exact[(pos / 8) % exact.size()]; break;
+                    }
+                    hz[i] = T(rate * step);
+                }
+                std::feclearexcept(FE_ALL_EXCEPT);
+                b.processBlock(y.data(), n, hz.data());
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    a.setFrequency(hz[i]);
+                    const T x = a.getNextSample();
+                    hash = (hash ^ std::bit_cast<Bits<T>>(x)) * 1099511628211ull;
+                    if (!equal(x, y[i]) || !std::isfinite(x)) ++bad;
+                }
+                if (std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW)) ++flags;
+                count += n;
+                if (!equal(a.getPhase(), b.getPhase()) || !equal(a.getFrequency(), b.getFrequency())) ++states;
+            }
+        }
+        std::printf("SPANS %zu %d %d count %zu differences %zu states %zu flagged %zu hash %llu\n",
+                    sizeof(T), int(wide), int(aa == A::MinBLEP), count, bad, states, flags,
+                    static_cast<unsigned long long>(hash));
+    }
+}
 } // namespace edges
 
 int main()
@@ -274,6 +347,8 @@ int main()
         edges::revisit<double>(set != 0);
         edges::line<float>(set != 0);
         edges::line<double>(set != 0);
+        edges::movingLine<float>(set != 0);
+        edges::movingLine<double>(set != 0);
         edges::returnToCurve<float>(set != 0);
         edges::returnToCurve<double>(set != 0);
     }

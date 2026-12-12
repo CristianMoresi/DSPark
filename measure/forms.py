@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and vary the tracking of pitch windows."""
+"""Hold the public controls fixed and compare two ways of using the grid steps."""
 import json
 from pathlib import Path
 import shutil

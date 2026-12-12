@@ -27,10 +27,6 @@
       "                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }\n            else if constexpr (W == Waveform::Square)\n            {\n                // A NaN keeps the requested pitch. The incoming step\n                // can still belong to an earlier one on the first sample.\n                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }"
     ],
     [
-      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {",
-      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {\n        if constexpr (W == Waveform::Square)\n            if (n == 0) return;"
-    ],
-    [
       "    {\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = phaseInc_;",
       "    {\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = W == Waveform::Square ? stepInc_ : phaseInc_;"
     ],
@@ -67,10 +63,6 @@
     [
       "                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }",
       "                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }\n            else if constexpr (W == Waveform::Square)\n            {\n                // A NaN keeps the requested pitch. The incoming step\n                // can still belong to an earlier one on the first sample.\n                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));\n            }"
-    ],
-    [
-      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {",
-      "    DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept\n    {\n        if constexpr (W == Waveform::Square)\n            if (n == 0) return;"
     ],
     [
       "    {\n        const MovingPulse p = movingPulse();\n        T freq = frequency_;\n        Phase inc = phaseInc_;",

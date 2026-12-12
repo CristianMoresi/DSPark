@@ -36,7 +36,7 @@ for variant in old . vcold vgate vwhole; do
       if [ "$variant" = old ]; then
         grep -Eq '^PULSE .*differences [1-9]' log.txt || status=1
       else
-        if grep -Eq '(differences|states|order|flagged) [1-9]|^DIFF ' log.txt; then status=1; fi
+        if grep -Eq '(differences|states|order|flagged|invalid) [1-9]|^DIFF ' log.txt; then status=1; fi
         if [ "$variant" = . ]; then cp log.txt fixed.txt; fi
         diff -u fixed.txt log.txt || status=1
       fi

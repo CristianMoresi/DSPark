@@ -3731,6 +3731,17 @@ private:
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
     {
+        if constexpr (W == Waveform::Square)
+        {
+            if (n == 0) return;
+            // A missing first pitch is not a step or a range bound.
+            // Keep the requested frequency and the incoming edge distinct.
+            if (frequencies[0] != frequencies[0]) [[unlikely]]
+            {
+                renderMovingSamples(out, n, frequencies);
+                return;
+            }
+        }
         if (!detail::movingBlepWide() || n == 0 || !movingTakesBlocks<W>(frequencies[0], n, movingPulse()))
             renderMovingPolySteps<W>(out, n, frequencies);
         else

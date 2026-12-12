@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds measure/census.cpp for every waveform (BUILD_WAVE 0 to 4) and
+# Builds measure/census.cpp for the analog triangle and
 # correction (PolyBLEP, the table), once per code set.
 #   census_build.sh gcc|clang|msvc "<code sets>"
 # A set is a family and a layout: main, main2, main3, main4 are main's
@@ -40,24 +40,11 @@ if [ "$kind" = gcc ]; then extra=-ffunction-sections; link=(-Wl,-T,order.lds); f
 listings=()
 dir=order-census
 mkdir -p "$dir"
-for family in main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare; do
+for family in main mainc prev tgt ka kb kc kd ke kf kg kh wa wb wc wd we wf wg wh ga gb gc gd ge gf gg gh; do
   inc=old
   src=measure/census.cpp
   if [ "$family" = mainc ]; then src=measure/census_c.cpp; fi
   if [ -d "v$family" ]; then inc="v$family"; fi
-  asm="$dir/loop_$family.$ext"
-  listings+=("$asm")
-  rc=0
-  if [ "$kind" = msvc ]; then
-    cl -nologo -std:c++20 -EHsc -O2 -Gy -DNO_REFS -DBUILD_WAVE=3 -DSET_ID=$family -I "$inc" -c -FA -Fa"$asm" -Foloop_$family.obj "$src" > loop_$family.log 2>&1 || rc=$?
-  else
-    "$cxx" -std=gnu++20 -O2 $march -falign-functions=64 $extra -DNO_REFS -DBUILD_WAVE=2 -DSET_ID=$family -I "$inc" -S "$src" -o "$asm" > loop_$family.log 2>&1 || rc=$?
-  fi
-  if [ "$rc" -ne 0 ]; then
-    echo "$family listing failed ($rc)"
-    grep -m8 error loop_$family.log
-    exit 1
-  fi
   asm="$dir/curve_$family.$ext"
   listings+=("$asm")
   rc=0
@@ -74,10 +61,10 @@ for family in main mainc prev tgt p mw gain decay weight shape raw none flat fus
 done
 "$py" measure/order.py order "${listings[@]}" > order_base.txt || exit 1
 "$py" measure/layout.py "$kind" census setup || exit 1
-"$py" measure/order.py same "$dir/loop_main.$ext" "$dir/loop_tgt.$ext" > "$dir/summary.txt" || exit 1
+"$py" measure/order.py same "$dir/curve_main.$ext" "$dir/curve_tgt.$ext" > "$dir/summary.txt" || exit 1
 cp order.txt "$dir/"
 for fn in renderHeldSamples renderHeldBlocks renderMovingSamples; do
-  "$py" measure/fndiff.py "$dir/loop_main.$ext" "$dir/loop_tgt.$ext" "$fn" 1800 >> "$dir/summary.txt" || exit 1
+  "$py" measure/fndiff.py "$dir/curve_main.$ext" "$dir/curve_tgt.$ext" "$fn" 1800 >> "$dir/summary.txt" || exit 1
 done
 grep '^FN ' "$dir/summary.txt" | cut -c1-120 || true
 
@@ -136,7 +123,7 @@ layout() {
 for mode in ${MODES:-poly table}; do
   tdef=""
   if [ "$mode" = table ]; then tdef="-DBUILD_TABLE"; fi
-  for wave in ${WAVES:-0 1 2 3 4}; do
+  for wave in 0; do
     for set in $sets; do
       family=${set%[234]}
       n=${set#$family}

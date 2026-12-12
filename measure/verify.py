@@ -9,7 +9,7 @@ passes, layouts = map(int, sys.argv[2:])
 one = kind == "one"
 assert kind in ("one", "census") and passes >= 2 and layouts >= 2
 source = Path("ones.txt" if one else "rows.txt")
-families = ("main", "mainc", "prev", "tgt", "p", "mw", "gain", "decay", "weight", "shape", "raw", "none", "flat", "fused", "fshare")
+families = ("main", "mainc", "prev", "tgt", "ka", "kb", "kc", "kd", "ke", "kf", "kg", "kh", "wa", "wb", "wc", "wd", "we", "wf", "wg", "wh", "ga", "gb", "gc", "gd", "ge", "gf", "gg", "gh")
 expected = {f + suffix for f in families for suffix in ("", "2", "3", "4")[:layouts]}
 pitch = {110, 440, 880, 1760, 2640, 3520, 5280, 7040, 10560, 11900, 14080}
 end = Counter()
@@ -62,8 +62,8 @@ for line in source.read_text().splitlines():
     assert group.setdefault(family, p[at + 1:]) == p[at + 1:], (key, family, name)
 assert set(size) == set(families) and size["main"] == size["mainc"]
 assert all(x <= y for item in size.values() for x, y in zip(item, size["main"])), size
-count = 110 if one else 440
-assert len(end) == 10 * len(expected) and set(end.values()) == {passes}
+count = 22 if one else 88
+assert len(end) == 2 * len(expected) and set(end.values()) == {passes}
 assert len(rows) == count * len(expected) and set(rows.values()) == {passes}
 assert len(hashes) == count
 changes = Counter()
@@ -74,14 +74,9 @@ for key, stream in hashes.items():
         if stream["main"] != stream[f]:
             assert key[1] == "tri", (key, f)
             changes[(key[0], f)] += 1
-    for first, second in (("tgt", "p"), ("fused", "fshare")):
-        assert stream[first] == stream[second], (key, first, second)
-    # The ablations can affect only the moving block of the smoothed triangle.
-    for family in ("gain", "decay", "weight", "shape", "raw", "none", "flat"):
-        if one or key[:2] != ("poly", "tri") or key[2] == "held":
-            assert stream[family] == stream["p"], (key, family)
-        else:
-            assert stream[family][-1] == stream["p"][-1], (key, family, "sample")
+    for group in ("k", "w"):
+        for suffix in "bcdefgh":
+            assert stream[group + suffix] == stream[group + "a"], (key, group, suffix)
     if not one and key[2] == "moving1":
         assert stream == hashes[(key[0], key[1], "moving", key[3])]
 print("verified", kind, sum(rows.values()), "rows", count, "cells", size)

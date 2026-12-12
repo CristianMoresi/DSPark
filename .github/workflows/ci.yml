@@ -19,7 +19,7 @@ on:
 permissions:
   contents: read
 
-# Isolate the cost of the gain and the corner terms in moving blocks.
+# Profile each triangle correction at held and moving pitches.
 # Every timed job includes the published build and a separate control.
 # All timings run serially after the builds finish.
 
@@ -29,7 +29,7 @@ jobs:
     name: Verify the timing candidates
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 82
+    timeout-minutes: 145
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 4
@@ -37,17 +37,18 @@ jobs:
           fetch-depth: 32
           persist-credentials: false
       - name: Build all triangle paths
-        timeout-minutes: 40
+        timeout-minutes: 90
         shell: bash
         run: |
           set -eu
           for file in measure/*.sh; do bash -n "$file"; done
           python3 -m py_compile measure/*.py
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
+          mkdir vprev vtgt
+          git archive 6649fbb76b0f8a5f471fdc94d292efbed0be2cf4 Core | tar -x -C vtgt
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
           python3 measure/forms.py
-          for variant in vprev vtgt vp vmw vfused vfshare; do
+          for variant in vprev vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             echo "Mode $variant"
             g++ -std=gnu++20 -O2 -march=x86-64-v3 -Wall -Wextra -Wpedantic -Werror -I "$variant" measure/edge.cpp -o check
             ./check > samples.txt
@@ -57,8 +58,8 @@ jobs:
             diff -u sharedvprev.txt "shared$variant.txt"
             awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' samples.txt > "signals$variant.txt"
             case "$variant" in
-              vp) diff -u signalsvtgt.txt "signals$variant.txt" ;;
-              vfshare) diff -u signalsvfused.txt "signals$variant.txt" ;;
+              vk?) diff -u signalsvka.txt "signals$variant.txt" ;;
+              vw?) diff -u signalsvwa.txt "signals$variant.txt" ;;
             esac
           done
       - name: Check setup and allocation counters
@@ -67,8 +68,8 @@ jobs:
         run: |
           set -eu
           for flag in TRACK CLOCK; do
-            g++ -std=c++20 -O2 -march=x86-64-v3 -D"$flag" -I vmw measure/setup.cpp -o setup
-            ./setup vmw
+            g++ -std=c++20 -O2 -march=x86-64-v3 -D"$flag" -I vgh measure/setup.cpp -o setup
+            ./setup vgh
           done
       - name: Validate calls and hashes for the integrated triangle
         timeout-minutes: 18
@@ -89,7 +90,7 @@ jobs:
           echo "$ADAPT" | base64 -d > adapt.cpp
           g++ -std=c++17 -O2 $MARCH -I ra -I rb -c adapt.cpp -o adapt.o > adapt.log 2>&1
           for kind in census; do
-            for name in vtgt vmw vfshare vgain vdecay vweight vshape vraw vnone vflat; do
+            for name in vtgt vka vkh vwa vwh vga vgh; do
               g++ -std=gnu++20 -O2 $MARCH -DBUILD_WAVE=0 -DSET_ID=$name -I "$name" "measure/$kind.cpp" adapt.o -o probe
               ./probe > "$kind-$name.txt"
               awk '/^INT / {print $3, $4, $5, $6, $8, $9; if ($7 <= 0 || $8 == $9 || NF != 9) exit 1}' "$kind-$name.txt" > "signals-$kind-$name.txt"
@@ -155,15 +156,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
+          mkdir vprev vtgt
+          git archive 6649fbb76b0f8a5f471fdc94d292efbed0be2cf4 Core | tar -x -C vtgt
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
           "$py" measure/forms.py
-      - name: Check both complete curve evaluations
-        timeout-minutes: 22
+      - name: Check the integrals and identical readings
+        timeout-minutes: 72
         shell: bash
         run: |
           set -eu
-          for variant in vtgt vp vfused vfshare; do
+          for variant in vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             echo "Mode $variant"
             if [ "$RUNNER_OS" = Windows ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
@@ -176,14 +178,17 @@ jobs:
             cat "samples$variant.txt"
             if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
           done
-          diff -u samplesvtgt.txt samplesvp.txt
-          diff -u samplesvfused.txt samplesvfshare.txt
+          for prefix in k w; do
+            for suffix in b c d e f g h; do
+              diff -u "samplesv${prefix}a.txt" "samplesv${prefix}${suffix}.txt"
+            done
+          done
       - name: Compare storage and setup
-        timeout-minutes: 40
+        timeout-minutes: 64
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
+          for variant in old vprev vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -199,15 +204,15 @@ jobs:
       - name: Build the census
         timeout-minutes: 130
         shell: bash
-        run: bash measure/census_build.sh gcc "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2 main3 mainc3 prev3 tgt3 p3 mw3 gain3 decay3 weight3 shape3 raw3 none3 flat3 fused3 fshare3 main4 mainc4 prev4 tgt4 p4 mw4 gain4 decay4 weight4 shape4 raw4 none4 flat4 fused4 fshare4"
+        run: bash measure/census_build.sh gcc "main mainc prev tgt ka kb kc kd ke kf kg kh wa wb wc wd we wf wg wh ga gb gc gd ge gf gg gh main2 mainc2 prev2 tgt2 ka2 kb2 kc2 kd2 ke2 kf2 kg2 kh2 wa2 wb2 wc2 wd2 we2 wf2 wg2 wh2 ga2 gb2 gc2 gd2 ge2 gf2 gg2 gh2 main3 mainc3 prev3 tgt3 ka3 kb3 kc3 kd3 ke3 kf3 kg3 kh3 wa3 wb3 wc3 wd3 we3 wf3 wg3 wh3 ga3 gb3 gc3 gd3 ge3 gf3 gg3 gh3 main4 mainc4 prev4 tgt4 ka4 kb4 kc4 kd4 ke4 kf4 kg4 kh4 wa4 wb4 wc4 wd4 we4 wf4 wg4 wh4 ga4 gb4 gc4 gd4 ge4 gf4 gg4 gh4"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-0; do
             echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextTriangleSample|movingTriangleRun|5setUp|6renderE' || true
           done
       - name: Run the census
         timeout-minutes: 130
@@ -222,7 +227,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: profile-census-gcc-x64-${{ matrix.march }}
+          name: kern-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -283,15 +288,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
+          mkdir vprev vtgt
+          git archive 6649fbb76b0f8a5f471fdc94d292efbed0be2cf4 Core | tar -x -C vtgt
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
           "$py" measure/forms.py
-      - name: Check both complete curve evaluations
-        timeout-minutes: 22
+      - name: Check the integrals and identical readings
+        timeout-minutes: 72
         shell: bash
         run: |
           set -eu
-          for variant in vtgt vp vfused vfshare; do
+          for variant in vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             echo "Mode $variant"
             if [ "$RUNNER_OS" = Windows ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
@@ -304,14 +310,17 @@ jobs:
             cat "samples$variant.txt"
             if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
           done
-          diff -u samplesvtgt.txt samplesvp.txt
-          diff -u samplesvfused.txt samplesvfshare.txt
+          for prefix in k w; do
+            for suffix in b c d e f g h; do
+              diff -u "samplesv${prefix}a.txt" "samplesv${prefix}${suffix}.txt"
+            done
+          done
       - name: Compare storage and setup
-        timeout-minutes: 40
+        timeout-minutes: 64
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
+          for variant in old vprev vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -327,15 +336,15 @@ jobs:
       - name: Build the census
         timeout-minutes: 170
         shell: bash
-        run: bash measure/census_build.sh msvc "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2 main3 mainc3 prev3 tgt3 p3 mw3 gain3 decay3 weight3 shape3 raw3 none3 flat3 fused3 fshare3 main4 mainc4 prev4 tgt4 p4 mw4 gain4 decay4 weight4 shape4 raw4 none4 flat4 fused4 fshare4"
+        run: bash measure/census_build.sh msvc "main mainc prev tgt ka kb kc kd ke kf kg kh wa wb wc wd we wf wg wh ga gb gc gd ge gf gg gh main2 mainc2 prev2 tgt2 ka2 kb2 kc2 kd2 ke2 kf2 kg2 kh2 wa2 wb2 wc2 wd2 we2 wf2 wg2 wh2 ga2 gb2 gc2 gd2 ge2 gf2 gg2 gh2 main3 mainc3 prev3 tgt3 ka3 kb3 kc3 kd3 ke3 kf3 kg3 kh3 wa3 wb3 wc3 wd3 we3 wf3 wg3 wh3 ga3 gb3 gc3 gd3 ge3 gf3 gg3 gh3 main4 mainc4 prev4 tgt4 ka4 kb4 kc4 kd4 ke4 kf4 kg4 kh4 wa4 wb4 wc4 wd4 we4 wf4 wg4 wh4 ga4 gb4 gc4 gd4 ge4 gf4 gg4 gh4"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-0; do
             echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextTriangleSample|movingTriangleRun|5setUp|6renderE' || true
           done
       - name: Run the census
         timeout-minutes: 130
@@ -350,7 +359,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: profile-census-msvc-x64
+          name: kern-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -407,15 +416,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
+          mkdir vprev vtgt
+          git archive 6649fbb76b0f8a5f471fdc94d292efbed0be2cf4 Core | tar -x -C vtgt
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
           "$py" measure/forms.py
-      - name: Check both complete curve evaluations
-        timeout-minutes: 22
+      - name: Check the integrals and identical readings
+        timeout-minutes: 72
         shell: bash
         run: |
           set -eu
-          for variant in vtgt vp vfused vfshare; do
+          for variant in vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             echo "Mode $variant"
             if [ "$RUNNER_OS" = Windows ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
@@ -428,14 +438,17 @@ jobs:
             cat "samples$variant.txt"
             if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
           done
-          diff -u samplesvtgt.txt samplesvp.txt
-          diff -u samplesvfused.txt samplesvfshare.txt
+          for prefix in k w; do
+            for suffix in b c d e f g h; do
+              diff -u "samplesv${prefix}a.txt" "samplesv${prefix}${suffix}.txt"
+            done
+          done
       - name: Compare storage and setup
-        timeout-minutes: 40
+        timeout-minutes: 64
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
+          for variant in old vprev vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -451,15 +464,15 @@ jobs:
       - name: Build the census
         timeout-minutes: 130
         shell: bash
-        run: bash measure/census_build.sh gcc "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2 main3 mainc3 prev3 tgt3 p3 mw3 gain3 decay3 weight3 shape3 raw3 none3 flat3 fused3 fshare3 main4 mainc4 prev4 tgt4 p4 mw4 gain4 decay4 weight4 shape4 raw4 none4 flat4 fused4 fshare4"
+        run: bash measure/census_build.sh gcc "main mainc prev tgt ka kb kc kd ke kf kg kh wa wb wc wd we wf wg wh ga gb gc gd ge gf gg gh main2 mainc2 prev2 tgt2 ka2 kb2 kc2 kd2 ke2 kf2 kg2 kh2 wa2 wb2 wc2 wd2 we2 wf2 wg2 wh2 ga2 gb2 gc2 gd2 ge2 gf2 gg2 gh2 main3 mainc3 prev3 tgt3 ka3 kb3 kc3 kd3 ke3 kf3 kg3 kh3 wa3 wb3 wc3 wd3 we3 wf3 wg3 wh3 ga3 gb3 gc3 gd3 ge3 gf3 gg3 gh3 main4 mainc4 prev4 tgt4 ka4 kb4 kc4 kd4 ke4 kf4 kg4 kh4 wa4 wb4 wc4 wd4 we4 wf4 wg4 wh4 ga4 gb4 gc4 gd4 ge4 gf4 gg4 gh4"
       - name: Compare linked positions
         if: runner.os == 'Linux'
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-0; do
             echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextTriangleSample|movingTriangleRun|5setUp|6renderE' || true
           done
       - name: Run the census
         timeout-minutes: 130
@@ -474,7 +487,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: profile-census-gcc-arm64
+          name: kern-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -531,15 +544,16 @@ jobs:
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           test "$(git rev-parse fa87c0f1167152dea47f2c223311d51883ada4b6^0)" = fa87c0f1167152dea47f2c223311d51883ada4b6
-          mkdir vprev
+          mkdir vprev vtgt
+          git archive 6649fbb76b0f8a5f471fdc94d292efbed0be2cf4 Core | tar -x -C vtgt
           git archive fa87c0f1167152dea47f2c223311d51883ada4b6 Core | tar -x -C vprev
           "$py" measure/forms.py
-      - name: Check both complete curve evaluations
-        timeout-minutes: 22
+      - name: Check the integrals and identical readings
+        timeout-minutes: 72
         shell: bash
         run: |
           set -eu
-          for variant in vtgt vp vfused vfshare; do
+          for variant in vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             echo "Mode $variant"
             if [ "$RUNNER_OS" = Windows ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 -I "$variant" measure/edge.cpp -Fecheck.exe
@@ -552,14 +566,17 @@ jobs:
             cat "samples$variant.txt"
             if grep -E '(differences|states|flagged|nonfinite) [1-9]|equal 0|^(EXCEPTION|FLAGS|DIFF|SWITCH) ' "samples$variant.txt"; then exit 1; fi
           done
-          diff -u samplesvtgt.txt samplesvp.txt
-          diff -u samplesvfused.txt samplesvfshare.txt
+          for prefix in k w; do
+            for suffix in b c d e f g h; do
+              diff -u "samplesv${prefix}a.txt" "samplesv${prefix}${suffix}.txt"
+            done
+          done
       - name: Compare storage and setup
-        timeout-minutes: 40
+        timeout-minutes: 64
         shell: bash
         run: |
           set -eu
-          for variant in old vprev vtgt vp vmw vgain vdecay vweight vshape vraw vnone vflat vfused vfshare; do
+          for variant in old vprev vtgt vka vkb vkc vkd vke vkf vkg vkh vwa vwb vwc vwd vwe vwf vwg vwh vga vgb vgc vgd vge vgf vgg vgh; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -575,15 +592,15 @@ jobs:
       - name: Build the census
         timeout-minutes: 90
         shell: bash
-        run: bash measure/census_build.sh clang "main mainc prev tgt p mw gain decay weight shape raw none flat fused fshare main2 mainc2 prev2 tgt2 p2 mw2 gain2 decay2 weight2 shape2 raw2 none2 flat2 fused2 fshare2"
+        run: bash measure/census_build.sh clang "main mainc prev tgt ka kb kc kd ke kf kg kh wa wb wc wd we wf wg wh ga gb gc gd ge gf gg gh main2 mainc2 prev2 tgt2 ka2 kb2 kc2 kd2 ke2 kf2 kg2 kh2 wa2 wb2 wc2 wd2 we2 wf2 wg2 wh2 ga2 gb2 gc2 gd2 ge2 gf2 gg2 gh2"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
         shell: bash
         run: |
-          for f in x_*-poly-4; do
+          for f in x_*-poly-0; do
             echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
+            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextTriangleSample|movingTriangleRun|5setUp|6renderE' || true
           done
       - name: Run the census
         timeout-minutes: 90
@@ -598,7 +615,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: profile-census-clang-macos
+          name: kern-census-clang-macos
           retention-days: 7
           path: |
             rows.txt

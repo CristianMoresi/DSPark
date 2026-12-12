@@ -667,6 +667,9 @@ public:
         if (harmonic_) leaveHarmonic(phaseInc_);
         const bool wasLate = lateOnSync();
         waveform_ = w;
+#if DSPARK_TEST_KEEP
+        triKept_ = false;
+#endif
         restartStep();
         refreshBlockPath();
         // The triangle's normalization is only kept current while it plays,
@@ -1103,8 +1106,14 @@ private:
         const std::uint64_t d = incUnits_;
         phaseUnits_ = wrapUnits(u + d);
         // The phase within its half (exact).
+#if DSPARK_TEST_WINDOW
+        // Inside one half the next phase is r + d. It lies below s + d
+        // exactly for r < s, or when r + d reaches the following half.
+        if (withinHalf(phaseUnits_) < stepUnits_ + d) [[unlikely]]
+#else
         const std::uint64_t r = withinHalf(u);
         if ((r < stepUnits_) | nearHalfEnd(r, d)) [[unlikely]]
+#endif
         {
             if constexpr (Apart) return triangleEdgeSample(u);
             else return triangleEdgeValue(u);
@@ -1123,26 +1132,81 @@ private:
     {
         const std::uint64_t s = stepUnits_;
         const std::uint64_t d = incUnits_;
-        const Phase ph = phaseOf(u);
+        [[maybe_unused]] const Phase ph = phaseOf(u);
         const Phase inc = phaseInc_;
         if (s != d) [[unlikely]]
         {
             stepUnits_ = d;
+#if DSPARK_TEST_MOVE >= 2
+            return triangleStepAt(u, d, s);
+#else
             return triangleStepSample(ph, inc, phaseOf(s));
+#endif
         }
         // A held pitch leaves the step as it is: no store for the next
         // sample's test to wait for.
+#if DSPARK_TEST_GRID
+        // The distances and the half-cycle on the phase grid are exact.
+        const std::uint64_t r = withinHalf(u);
+        const Phase level = firstHalf(u) ? 1.0 : -1.0;
+        Phase raw = level;
+        Phase shape = 0.0;
+        if ((r < d) | (r > kHalfCycleUnits - d))
+        {
+            Phase carry = -1.0;
+            triangleCorners<true>(phaseOf(r), inc, inc, keptTriangleKernel(inc), level, carry, raw, shape);
+        }
+        return triangleOutOf(raw, shape, inc, triNorm_, tri_);
+#else
         return triangleValueHeld(ph, inc);
+#endif
     }
 
     /** @brief triangleValue() of the sample at the phase @p ph and the
      *         increment @p inc after a step of @p in, another increment:
      *         out of line, a change of pitch next to a corner. */
+#if DSPARK_TEST_MOVE == 0
     [[nodiscard]] DSPARK_NOINLINE T triangleStepSample(Phase ph, Phase inc, Phase in) noexcept
     {
         freshTriDecay();
         return triangleValue(ph, inc, in, triEll_, triBlend_, triNorm_, tri_);
     }
+#elif DSPARK_TEST_MOVE == 1
+    [[nodiscard]] DSPARK_NOINLINE T triangleStepSample(Phase ph, Phase inc, Phase in) noexcept
+    {
+        using Curve = detail::TriangleCurve;
+        const int row = Curve::rowFor(incUnits_);
+        const Phase ell = inc == 0.0 ? 1.0 : Curve::inRow<true>(row, inc);
+        const Phase weight = Curve::triangleBlendAt(inc, triBand_);
+        return triangleValue(ph, inc, in, ell, weight, triNorm_, tri_);
+    }
+#else
+  #if DSPARK_TEST_MOVE == 2
+    [[nodiscard]] DSPARK_NOINLINE T triangleStepAt(std::uint64_t u, std::uint64_t d, std::uint64_t s) noexcept
+  #else
+    [[nodiscard]] DSPARK_OSC_INLINE T triangleStepAt(std::uint64_t u, std::uint64_t d, std::uint64_t s) noexcept
+  #endif
+    {
+        using Curve = detail::TriangleCurve;
+        const int row = Curve::rowFor(d);
+        const Phase inc = phaseInc_;
+        const Phase level = firstHalf(u) ? 1.0 : -1.0;
+        const std::uint64_t r = withinHalf(u);
+        Phase raw = level;
+        Phase shape = 0.0;
+        // The outer test includes exact contact. Keep the strict upper
+        // inequality and the same zero at points with no correction.
+        if ((r < s) | (r > kHalfCycleUnits - d))
+        {
+            const Phase ell = d == 0 ? 1.0 : Curve::inRow<true>(row, inc);
+            const Phase weight = Curve::triangleBlendAt(inc, triBand_);
+            Phase carry = -1.0;
+            triangleCorners<false>(phaseOf(r), inc, phaseOf(s), triangleKernel<true>(inc, ell, weight, row),
+                                   level, carry, raw, shape);
+        }
+        return triangleOutOf(raw, shape, inc, triNorm_, tri_);
+    }
+#endif
 
     /**
      * @brief plainSample()'s sine, saw or pulse (W) at the phase @p ph and
@@ -1357,6 +1421,62 @@ private:
      * every edge, as a pitch moved before every sample makes this do, and
      * leaves nothing kept.
      */
+#if DSPARK_TEST_KEEP
+    // A free-running, smoothed triangle does not consume delayed phases.
+    // Reuse three of their slots while the kernel is valid. Invalidate it
+    // at a change of waveform and before seeding either delayed reader.
+    DSPARK_OSC_INLINE void saveTriangleKernel(const TriangleKernel& kn) noexcept
+    {
+        tri_.keptAfter = kn.after;
+        tri_.keptBefore = kn.before;
+        tri_.keptK0 = kn.k0;
+        tri_.keptPer = kn.per;
+        past_[0] = kn.lam;
+        past_[1] = kn.lead;
+        past_[2] = kn.k1;
+        triKept_ = true;
+    }
+
+    [[nodiscard]] DSPARK_OSC_INLINE TriangleKernel savedTriangleKernel() const noexcept
+    {
+        TriangleKernel kn;
+        kn.after = tri_.keptAfter;
+        kn.before = tri_.keptBefore;
+        kn.k0 = tri_.keptK0;
+        kn.per = tri_.keptPer;
+        kn.lam = past_[0];
+        kn.lead = past_[1];
+        kn.k1 = past_[2];
+        return kn;
+    }
+
+    DSPARK_NOINLINE void keepTriangleKernel(Phase inc) noexcept
+    {
+        updateTriDecay();
+        saveTriangleKernel(triangleKernel(inc, triEll_, triBlend_));
+    }
+
+    [[nodiscard]] DSPARK_OSC_INLINE TriangleKernel keptTriangleKernel(Phase inc) noexcept
+    {
+        if (!triKept_) [[unlikely]] keepTriangleKernel(inc);
+        return savedTriangleKernel();
+    }
+
+    DSPARK_OSC_INLINE void takeKeptKernel([[maybe_unused]] Phase inc, TriangleKernel& kn, bool& known) noexcept
+    {
+        if constexpr (kTriangleBlocksKeep)
+        {
+            if (!triKept_) return;
+            kn = savedTriangleKernel();
+            known = true;
+        }
+    }
+
+    DSPARK_OSC_INLINE void keepKernelOf(const TriangleKernel& kn) noexcept
+    {
+        if constexpr (kTriangleBlocksKeep) saveTriangleKernel(kn);
+    }
+#else
     [[nodiscard]] DSPARK_OSC_INLINE TriangleKernel keptTriangleKernel(Phase inc) noexcept
     {
         if constexpr (kTriangleKeepApart)
@@ -1454,6 +1574,7 @@ private:
             triKept_ = true;
         }
     }
+#endif
 
     /**
      * @brief triangleValue() for getNextSample(): at the oscillator's own
@@ -1623,7 +1744,7 @@ private:
             const Phase q = 1.0 - past;
             const Phase x = kn.lam * q;
             const Phase x2 = x * x;
-            const Phase p4 = trianglePhi4<true>(x, x2);
+            const Phase p4 = trianglePhi4<true>(x, x2, inc);
             // phi1 (the product by a half is exact).
             const Phase p1Low = 1.0 + 0.5 * x;
             const Phase p1Mid = p1Low + x2 * (1.0 / 6.0);
@@ -1644,16 +1765,17 @@ private:
             DSPARK_OSC_ROUNDED(d);
             carry = d;
             const Phase x = -(kn.lam * d);
-            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4<false>(x, x * x));
+            corner -= triangleCorner(kn.lead, kn.before, d, trianglePhi4<false>(x, x * x, inc));
         }
         shape = level * corner;
     }
 
+#if DSPARK_EDGES == 0
     /// Interpolate phi4 on each side of the corner separately at
     /// the Chebyshev roots on [-ln 2, 0] and [0, ln 2]. The polynomial
     /// on the positive side also gives phi1 for the integrator drive.
     template <bool After>
-    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2) noexcept
+    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2, Phase) noexcept
     {
 #if DSPARK_ARC_MODE == 1
         constexpr Phase c0 = After ? 0x1.555555e27a5d0p-5 : 0x1.555554f1896fcp-5;
@@ -1672,6 +1794,13 @@ private:
         return c0 + x * c1 + x2 * (c2 + x * c3 + x2 * (c4 + x * c5));
 #endif
     }
+#else
+    template <bool After>
+    static DSPARK_OSC_INLINE Phase trianglePhi4(Phase x, Phase x2, Phase inc) noexcept
+    {
+        return detail::TriangleCurve::phi4<After>(x, x2, inc);
+    }
+#endif
 
     /** @brief s^3 (@p lead + s @p p4 @p factor), rounded on its own: the
      *         output's correction of a corner reached by @p s (see
@@ -3128,12 +3257,8 @@ private:
             run += d;
             const std::uint64_t next = run & kMask;
             const Phase inc = phaseOf(d);
-            [[maybe_unused]] const int row = Shared ? common : detail::TriangleCurve::rowFor(d);
-#if DSPARK_PROFILE != 1 && DSPARK_PROFILE != 7
+            const int row = Shared ? common : detail::TriangleCurve::rowFor(d);
             norm = static_cast<T>(detail::TriangleCurve::inRow<false>(row, inc));
-#else
-            norm = triNorm_;
-#endif
             // Next to the wrap or to the half cycle (where two increments
             // are at most a sixteenth of a cycle, both by the phase within a
             // half).
@@ -3142,19 +3267,14 @@ private:
             const Phase level = (u < kHalf) ? 1.0 : -1.0;
             Phase raw = level;
             Phase shape = 0.0;
-            // Diagnostic builds remove one part of this block. Only the
-            // complete builds can be checked against the integral.
-            if (nearEdge && DSPARK_PROFILE != 6 && DSPARK_PROFILE != 7) [[unlikely]]
+            if (nearEdge) [[unlikely]]
             {
-                const Phase ell = DSPARK_PROFILE == 2 ? triEll_ : detail::TriangleCurve::inRow<true>(row, inc);
-                const Phase weight = DSPARK_PROFILE == 3 ? triBlend_ :
-                                     Shared && DSPARK_PIECE == 2 ? detail::TriangleCurve::weightIn(inc, mix)
+                const Phase ell = detail::TriangleCurve::inRow<true>(row, inc);
+                const Phase weight = Shared && DSPARK_PIECE == 2 ? detail::TriangleCurve::weightIn(inc, mix)
                                                                : detail::TriangleCurve::triangleBlendAt(inc, triBand_);
                 triangleCorners<false>(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
                                        triangleKernel(inc, ell, weight, row),
                                        level, carry, raw, shape);
-                if constexpr (DSPARK_PROFILE == 4) shape = 0.0;
-                if constexpr (DSPARK_PROFILE == 5) raw = level;
             }
             else
                 carry = -1.0;
@@ -6642,6 +6762,9 @@ private:
      *         increment @p inc up to the phase now: the start of a stream. */
     void seedLinePast(Phase inc) noexcept
     {
+#if DSPARK_TEST_KEEP
+        triKept_ = false;
+#endif
         for (std::size_t k = 0; k < past_.size(); ++k)
         {
             Phase ph = phaseNow() - static_cast<Phase>(k + 1) * inc;   // exact on the phase grid
@@ -6823,7 +6946,10 @@ private:
         }
         // The windows' reach in units (none where polyBlep() corrects none).
         const std::uint64_t reach = (du >= kLeastWhole) ? du : 0;
-        const Phase perUnit = (du != 0) ? 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du)) : 0.0;
+        // The increment is already on the grid. At rest the quotient
+        // is unused, but an unconditional division still needs a divisor.
+        constexpr Phase unit = 1.0 / kGridUnits;
+        const Phase perUnit = unit / std::max(unit, inc);
         size_t i = 0;
         while (i < n)
         {
@@ -7994,6 +8120,9 @@ private:
     {
         static_assert(kLineLateWhole + 1 == 4, "past_ is a ring of four, lateAt_ its place");
         lateAt_ = 0;
+#if DSPARK_TEST_KEEP
+        triKept_ = false;
+#endif
         // blepDelay_, as the steps take it (see lateSpot()).
         const Phase back = static_cast<Phase>(kLineLateWhole + 1) - lateSpot();
         for (std::size_t k = 0; k < past_.size(); ++k)

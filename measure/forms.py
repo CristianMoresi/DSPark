@@ -1,29 +1,37 @@
+"""Write the selected, independently checked paths into separate include trees."""
 from pathlib import Path
 import shutil
 
-# The first three forms use complete formulas, followed by diagnostics
-# of the shared block, then two full evaluations with native multiply-add.
-variants = [
-    ("tgt", 0, 0, 0, 0),
-    ("p", 0, 2, 0, 0),
-    ("mw", 1, 2, 0, 0),
-    ("gain", 0, 2, 1, 0),
-    ("decay", 0, 2, 2, 0),
-    ("weight", 0, 2, 3, 0),
-    ("shape", 0, 2, 4, 0),
-    ("raw", 0, 2, 5, 0),
-    ("none", 0, 2, 6, 0),
-    ("flat", 0, 2, 7, 0),
-    ("fused", 0, 0, 0, 1),
-    ("fshare", 0, 2, 0, 1),
-]
-names = ("ARC_MODE", "SERIES", "DRIVE", "PIECE", "STEP_KEY", "FOLD", "ANCHOR", "PROFILE", "CURVE_FMA")
-master = Path("Core/Oscillator.h").read_text()
+groups = ("k", "w", "g")
+labels = "abcdefgh"
+cells = (0, 1, 2, 6, 5, 8, 12, 16)
+names = ("ARC_MODE", "SERIES", "STEP_KEY", "FOLD", "ANCHOR",
+         "DRIVE", "PIECE", "EDGES", "TEST_WINDOW", "TEST_GRID",
+         "TEST_KEEP", "TEST_MOVE", "MESH", "CURVE_FMA", "PROFILE")
+common = (1, 3, 1, 1, 0)
 assert Path("vprev/Core/Oscillator.h").exists()
-for label, drive, piece, profile, fused in variants:
-    target = Path("v" + label) / "Core"
-    shutil.copytree("Core", target)
-    values = (1, 3, drive, piece, 1, 1, 0, profile, fused)
-    prefix = "".join(f"#define DSPARK_{name} {value}\n" for name, value in zip(names, values))
-    (target / "Oscillator.h").write_text(prefix + master)
-    print("prepared", label, *values)
+
+
+def prefix(target, values):
+    header = target / "Oscillator.h"
+    data = header.read_text(encoding="utf-8")
+    assert len(values) == len(names)
+    text = "".join(f"#define DSPARK_{key} {v}\n" for key, v in zip(names, values))
+    header.write_text(text + data, encoding="utf-8")
+    print("prepared", target.parent.name, *values)
+
+
+prefix(Path("vtgt/Core"), common + (0, 2, 0, 0, 0, 0, 0, 0, 1, 0))
+for group in groups:
+    for index, suffix in enumerate(labels):
+        target = Path("v" + group + suffix) / "Core"
+        shutil.copytree("Core", target)
+        grid = int(group == "g")
+        drive = int(group == "w")
+        keep = int(grid or index >= 4)
+        move = 3 if grid else index % 4
+        if not grid:
+            shutil.copyfile("measure/coefficients.inl", target / "detail/TriangleCurve.inl")
+        prefix(target, common + (drive, 2 * (drive + grid), 4 * drive,
+                                 keep, keep, keep, move, cells[index] if grid else 0,
+                                 grid, 0))

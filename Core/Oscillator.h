@@ -1299,8 +1299,8 @@ private:
     /** @brief The factors of triangleKernel() an oscillator keeps (see
      *         keptTriangleKernel()), @p lam the decay over a sample
      *         @p ell @p inc. */
-    [[nodiscard]] static DSPARK_OSC_INLINE TriangleKept triangleKeptAt(Phase inc, Phase ell, Phase blend,
-                                                                      Phase lam) noexcept
+    [[nodiscard]] static DSPARK_OSC_INLINE TriangleKept triangleKeptAt(Phase inc, [[maybe_unused]] Phase ell,
+                                                                      Phase blend, Phase lam) noexcept
     {
         TriangleKept kept;
         const Phase lead = (3.0 - blend) * lam;

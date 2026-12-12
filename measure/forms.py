@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and compare the preparation of delayed phases."""
+"""Compare two bounds for the windows of the linear triangle."""
 import json
 from pathlib import Path
 import shutil

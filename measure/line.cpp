@@ -190,7 +190,7 @@ void returnToCurve(bool wide)
             for (auto* p : all) p->prepare(rate);
             for (const double pitch : pitches)
                 for (const auto n : lengths)
-                    for (int path = 0; path < 12; ++path)
+                    for (int path = 0; path < 20; ++path)
                     {
                         const T ratio = (kind >= 2) ? T(1.75) : T(0);
                         for (auto* p : all)
@@ -213,6 +213,22 @@ void returnToCurve(bool wide)
                             if (path == 2 && k == n / 2) hz[k] = T(0);
                             if (path == 3 && k == n / 2) hz[k] = T(0.5 * rate);
                             if (path == 4 && k == n / 2) hz[k] = std::numeric_limits<T>::quiet_NaN();
+                            if (path >= 12)
+                            {
+                                // Test either side of the window, at and beside
+                                // integer multiples of one thousand grid units.
+                                using I = std::int64_t;
+                                const I base = static_cast<I>(pitch * 1.01 * 0x1p52 / rate / 1000.0) * 1000;
+                                const I sign = path & 1 ? -1 : 1;
+                                const I offset = static_cast<I>((path - 12) / 2) - 1;
+                                const I first = base + offset;
+                                const I jump = path >= 18 ? first / 1024 : first / 1000;
+                                I dest = first;
+                                if (k % 64 != 0)
+                                    dest = first + sign * (jump + offset + static_cast<I>(k % 3) - 1);
+                                if (path < 18 && k > n / 2 && k % 7 == 0) dest += sign * (first / 500);
+                                hz[k] = T(static_cast<double>(dest) * 0x1p-52 * rate);
+                            }
                         }
                         if (path == 5)
                         {

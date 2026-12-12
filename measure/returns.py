@@ -10,7 +10,7 @@ def read(path):
             continue
         key = tuple(p[1:4])
         assert key not in out
-        assert p[5] == "294912" and p[7] == "0" and p[13] == "0", p
+        assert p[5] == "491520" and p[7] == "0" and p[13] == "0", p
         assert p[3] in ("0", "1", "2", "3") and p[1] in ("4", "8")
         out[key] = p
     assert len(out) in (8, 16)

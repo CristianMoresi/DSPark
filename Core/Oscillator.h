@@ -6040,33 +6040,46 @@ private:
     /// lineLatePhase() reads its phases that far back for.
     static constexpr int kLineLateWhole = 3;
 
-    /**
-     * @brief The phase blepDelay_ samples before the sample of phase @p now,
-     *        where the linear triangle on the table is read: the corrections
-     *        of its corners settle against its segments that much late (see
-     *        MinBlepTable::addDelayedRampAt()). Then the history moves on by
-     *        that sample.
-     *
-     * From the phases the four samples before kept (past_): the one
-     * kLineLateWhole samples back, less the rest of the delay at the
-     * increment it was reached with. A pitch that moves is read late as it
-     * was played, a step of it as well: no late segment takes the
-     * increment of a later one.
-     */
-    [[nodiscard]] DSPARK_OSC_INLINE Phase lineLatePhase(Phase now) noexcept
+    /** @brief The point inside this step that is read four samples later.
+     *         The step ends at @p end. Subtract the fractional part of
+     *         the table delay after wrapping, just as when reading the
+     *         difference of two saved phases. */
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase linePoint(Phase end, Phase step, Phase fraction) noexcept
     {
-        const Phase back3 = past_[kLineLateWhole - 1];
-        Phase step = back3 - past_[kLineLateWhole];
-        if (step < 0.0) step += 1.0;
-        Phase rest = step * (blepDelay_ - static_cast<Phase>(kLineLateWhole));
+        Phase rest = step * fraction;
         DSPARK_OSC_ROUNDED(rest);
-        Phase late = back3 - rest;
+        Phase late = end - rest;
         if (late < 0.0) late += 1.0;
+        return late;
+    }
+
+    /** @brief Read the oldest delayed phase and save this step's point.
+     *         Master phases and increments are on the same grid. Their
+     *         wrapped difference is the exact step we have now. */
+    [[nodiscard]] DSPARK_OSC_INLINE Phase lineLatePhase(Phase next, Phase inc) noexcept
+    {
+        const Phase late = past_[3];
         past_[3] = past_[2];
         past_[2] = past_[1];
         past_[1] = past_[0];
-        past_[0] = now;
+        past_[0] = linePoint(next >= 1.0 ? next - 1.0 : next, inc, blepDelay_ - static_cast<Phase>(kLineLateWhole));
         return late;
+    }
+
+    /** @brief Prepare the four reads at the start of a line, including
+     *         the history left by a synchronized voice at a stop. */
+    void queueLinePast() noexcept
+    {
+        Phase end = phase_;
+        const Phase fraction = blepDelay_ - static_cast<Phase>(kLineLateWhole);
+        for (auto& start : past_)
+        {
+            Phase step = end - start;
+            if (step < 0.0) step += 1.0;
+            const Phase late = linePoint(end, step, fraction);
+            end = start;
+            start = late;
+        }
     }
 
     /** @brief The history lineLatePhase() reads, for a pitch held at the
@@ -6079,6 +6092,7 @@ private:
             ph -= std::floor(ph);
             past_[k] = ph;
         }
+        queueLinePast();
     }
 
     /** @brief The linear triangle's segments at the phase @p ph in [0, 1):
@@ -6100,7 +6114,7 @@ private:
         const Phase inc = phaseInc_;
         const Phase next = old + inc;
         phase_ = next;
-        const T out = static_cast<T>(lineNaive(lineLatePhase(old))) + pending;
+        const T out = static_cast<T>(lineNaive(lineLatePhase(next, inc))) + pending;
         if (next >= ((old < 0.5) ? 0.5 : 1.0)) [[unlikely]] lineCrossCorner(old);
         return out;
     }
@@ -6176,29 +6190,25 @@ private:
         if (pending) m = std::min(m, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - corrHead_));
         const T* const slots = corrBase() + corrHead_;
         const Phase rests = blepDelay_ - static_cast<Phase>(kLineLateWhole);
+        // A run ends at the first corner. The next one stays fixed.
+        const Phase corner = phase_ < 0.5 ? 0.5 : 1.0;
         Phase p0 = past_[0], p1 = past_[1], p2 = past_[2], p3 = past_[3];
         Phase ph = phase_;
         Phase inc = phaseInc_;
         for (size_t k = 0; k < m; ++k)
         {
             if constexpr (Moving) inc = phaseOf(du[k]);
-            // lineLatePhase(), its history in registers.
-            Phase step = p2 - p3;
-            if (step < 0.0) step += 1.0;
-            Phase rest = step * rests;
-            DSPARK_OSC_ROUNDED(rest);
-            Phase late = p2 - rest;
-            if (late < 0.0) late += 1.0;
-            p3 = p2;
-            p2 = p1;
-            p1 = p0;
-            p0 = ph;
             const Phase old = ph;
             const Phase next = old + inc;
             ph = next;
+            const Phase late = p3;
+            p3 = p2;
+            p2 = p1;
+            p1 = p0;
+            p0 = linePoint(next >= 1.0 ? next - 1.0 : next, inc, rests);
             const T value = pending ? slots[k] : T(0);
             out[k] = static_cast<T>(lineNaive(late)) + value;
-            if (next >= ((old < 0.5) ? 0.5 : 1.0)) [[unlikely]]
+            if (next >= corner) [[unlikely]]
             {
                 past_ = { p0, p1, p2, p3 };
                 phase_ = next;
@@ -7652,6 +7662,8 @@ private:
         // previous sync run and the slave phase is stale -- re-seed both.
         if (syncOn_ && !wasOn)
             reseedSlave();
+        else if (!syncOn_ && wasOn && lineOn())
+            queueLinePast();
     }
 
     /**
@@ -8002,8 +8014,8 @@ private:
     /// Under hard sync, for the synced sine and linear triangle: the phase
     /// the slave had at the instant each of the next four samples reads, a
     /// ring whose slot lateAt_ the next sample takes (see lateSpot()). The
-    /// free-running linear triangle on the table: its phase at the last
-    /// four samples, the newest first (see lineLatePhase()).
+    /// free-running linear triangle on the table: the point read from
+    /// each of the last four steps, newest first (see lineLatePhase()).
     std::array<Phase, 4> past_{};
     /// Slots kept free beyond the store's last one: a correction is added
     /// in whole groups of 32 bytes counted from slot 0.

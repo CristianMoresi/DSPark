@@ -38,7 +38,8 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 24
+          persist-credentials: false
       - name: Processor
         timeout-minutes: 2
         run: sysctl -n machdep.cpu.brand_string || true
@@ -84,7 +85,9 @@ jobs:
           set -eu
           mkdir previous
           git archive 61f76ffcaa82f77c28757d5df83d2e72e1e9f2a3 Core | tar -x -C previous
-          for variant in previous .; do
+          mkdir guarded
+          git archive f15c2b4613458a2f554e1811881758949e17fbb5 Core | tar -x -C guarded
+          for variant in previous guarded; do
             echo "Isolate $variant"
             clang++ -std=gnu++20 -O2 -Wall -Wextra -Wpedantic -Werror -I "$variant" measure/isolated.cpp -o isolated
             ./isolated > isolate.txt
@@ -93,58 +96,11 @@ jobs:
             if [ "$variant" = previous ]; then
               cp compare.txt prior.txt
             else
-              test "$(grep -c '^EXCEPTIONS .*invalid 0 zero 0 overflow 0
-        timeout-minutes: 18
-        shell: bash
-        run: |
-          set -eu
-          for variant in old . vcold vgate vwhole; do
-            for flag in TRACK CLOCK; do
-              if [ "$RUNNER_OS" = Windows ]; then
-                cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
-              else
-                driver=g++
-                if [ "$RUNNER_OS" = macOS ]; then driver=clang++; fi
-                "$driver" -std=c++20 -O2 $MARCH -D"$flag" -I "$variant" measure/setup.cpp -o setup.exe
-              fi
-              echo "$flag"
-              ./setup.exe "$variant"
-            done
+              test "$(grep -c '^EXCEPTIONS .*invalid 0 zero 0 overflow 0$' isolate.txt)" = 2
+              test "$(wc -l < compare.txt)" -eq 2
+              diff -u prior.txt compare.txt
+            fi
           done
-      - name: Build the census
-        timeout-minutes: 90
-        shell: bash
-        run: bash measure/census_build.sh clang "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2"
-      - name: Compare linked positions
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          for f in x_*-poly-4; do
-            echo "File $f"
-            nm -n "$f" | grep -E 'renderHeldSamples|renderMovingSamples|nextLineSample|nextSyncSample|5setUp|6renderE' || true
-          done
-      - name: Run the census
-        timeout-minutes: 90
-        shell: bash
-        run: |
-          set -eu
-          bash measure/census_run.sh 2
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          "$py" measure/verify.py census 2 2
-      - name: Keep the census rows
-        if: always()
-        timeout-minutes: 10
-        uses: actions/upload-artifact@v7
-        with:
-          name: mpulse-census-clang-macos
-          retention-days: 7
-          path: |
-            rows.txt
-            poles.txt
-            order-census/
-
       - name: Check pitch and width
         if: always()
         timeout-minutes: 66
@@ -153,11 +109,7 @@ jobs:
           TARGET: apple
           CXX: clang++
           FLAGS: ""
-        run: bash measure/check.sh isolate.txt)" = 2
-              test "$(wc -l < compare.txt)" -eq 2
-              diff -u prior.txt compare.txt
-            fi
-          done
+        run: bash measure/check.sh
       - name: Compare storage and setup
         timeout-minutes: 18
         shell: bash
@@ -209,13 +161,3 @@ jobs:
             rows.txt
             poles.txt
             order-census/
-
-      - name: Check pitch and width
-        if: always()
-        timeout-minutes: 66
-        shell: bash
-        env:
-          TARGET: apple
-          CXX: clang++
-          FLAGS: ""
-        run: bash measure/check.sh

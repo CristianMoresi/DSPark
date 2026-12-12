@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and vary the guard between crossings."""
+"""Compare the head limit and history for a read with no tail."""
 import json
 from pathlib import Path
 import shutil

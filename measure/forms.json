@@ -1,86 +1,238 @@
 {
   "cold": [
     [
-      "        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ |= key ^ step;\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && steadyChanges_ == 0;",
-      "#if defined(DSPARK_SIMD_SSE2)\n        const __m128d changed = _mm_xor_pd(_mm_load_sd(&steadyInc_), _mm_load_sd(&phaseInc_));\n        const __m128d history = _mm_load_sd(&steadyChanges_);\n        _mm_store_sd(&steadyChanges_, _mm_or_pd(history, changed));\n#elif defined(DSPARK_SIMD_NEON) && (defined(__aarch64__) || defined(_M_ARM64))\n        const uint64x1_t key = vreinterpret_u64_f64(vld1_f64(&steadyInc_));\n        const uint64x1_t step = vreinterpret_u64_f64(vld1_f64(&phaseInc_));\n        const uint64x1_t history = vreinterpret_u64_f64(vld1_f64(&steadyChanges_));\n        vst1_f64(&steadyChanges_, vreinterpret_f64_u64(vorr_u64(history, veor_u64(key, step))));\n#else\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ = std::bit_cast<Phase>(std::bit_cast<std::uint64_t>(steadyChanges_) | (key ^ step));\n#endif\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && std::bit_cast<std::uint64_t>(steadyChanges_) == 0;"
+      "                const int stop = std::min(count, k + (std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const int stop = std::min(count, k + (static_cast<int>(corrStop_) - head));"
     ],
     [
-      "    std::uint64_t steadyChanges_ = 0; ///< Bits which changed on any rendered step.",
-      "    Phase steadyChanges_ = 0; ///< Bits which changed on any rendered step."
+      "            if (head + m > std::min(corrEnd_, kCorrHeadEnd)) return false;",
+      "            if (head + m > static_cast<int>(corrStop_)) return false;"
+    ],
+    [
+      "                const size_t span = std::min(n - i, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const size_t span = std::min(n - i, static_cast<size_t>(static_cast<int>(corrStop_) - head));"
+    ],
+    [
+      "            corrEnd_ = slot + kCorrLen;",
+      "            corrEnd_ = slot + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "            corrEnd_ = corrHead_ + kCorrLen;",
+      "            corrEnd_ = corrHead_ + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;",
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (pending) m = std::min(m, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - corrHead_));",
+      "        if (pending) m = std::min(m, static_cast<size_t>(static_cast<int>(corrStop_) - corrHead_));"
+    ],
+    [
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;",
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;\n        corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "                corrEnd_ = s.end;",
+      "                corrEnd_ = s.end;\n                corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (corrEnd_ == 0) return T(0);",
+      "        if (corrStop_ == 0) return T(0);"
+    ],
+    [
+      "        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        corrHead_ += count;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        corrHead_ += count;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;",
+      "            corrStop_ = static_cast<std::uint8_t>(std::min(corrEnd_, kCorrHeadEnd));\n        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;\n            corrStop_ = 0;"
+    ],
+    [
+      "        corrHead_ = 0;\n        corrEnd_ = 0;",
+      "        corrHead_ = 0;\n        corrEnd_ = 0;\n        corrStop_ = 0;"
+    ],
+    [
+      "    [[maybe_unused]] bool storePad_ = false;",
+      "    std::uint8_t corrStop_ = 0;      ///< First slot the reader cannot consume before settling the store."
+    ],
+    [
+      "    static constexpr int kCorrHeadEnd = kCorrLen;",
+      "    static constexpr int kCorrHeadEnd = kCorrLen;\n    static_assert(kCorrHeadEnd <= 255);"
     ]
   ],
   "gate": [
     [
-      "        // The slot is zeroed as it is read, so a store read this way alone\n        // needs no clearing at its end (see settleCorrections()).\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corr_[slot] = T(0);",
-      "        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];"
+      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);",
+      "        const bool counted = !(sameTablePitch() && steadyNeed_ == kNeverSteady);"
     ],
     [
-      "    {\n        storeRead_ = true;",
-      "    {"
+      "    {\n        steadyInc_ = phaseInc_;",
+      "    {\n        steadyInc_ = phaseInc_;\n        steadyChanges_ = 0;"
     ],
     [
-      "            // Slots one sample read are zero already; those a block read\n            // are not.\n            if (storeRead_) detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            storeRead_ = false;",
-      "            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));"
+      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);",
+      "     *         Collect every bit which differs from the original step.\n     *         The value is only read as bits, never as a floating-point\n     *         number: even the lowest bit can indicate a change. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n#if defined(DSPARK_SIMD_SSE2)\n        const __m128d changed = _mm_xor_pd(_mm_load_sd(&steadyInc_), _mm_load_sd(&phaseInc_));\n        const __m128d history = _mm_load_sd(&steadyChanges_);\n        _mm_store_sd(&steadyChanges_, _mm_or_pd(history, changed));\n#elif defined(DSPARK_SIMD_NEON) && (defined(__aarch64__) || defined(_M_ARM64))\n        const uint64x1_t key = vreinterpret_u64_f64(vld1_f64(&steadyInc_));\n        const uint64x1_t step = vreinterpret_u64_f64(vld1_f64(&phaseInc_));\n        const uint64x1_t history = vreinterpret_u64_f64(vld1_f64(&steadyChanges_));\n        vst1_f64(&steadyChanges_, vreinterpret_f64_u64(vorr_u64(history, veor_u64(key, step))));\n#else\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ = std::bit_cast<Phase>(std::bit_cast<std::uint64_t>(steadyChanges_) | (key ^ step));\n#endif\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && std::bit_cast<std::uint64_t>(steadyChanges_) == 0;"
     ],
     [
-      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));\n        storeRead_ = false;",
-      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));"
+      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;",
+      "        if (!sameTablePitch()) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyChanges_ = 0;"
     ],
     [
-      "    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).",
-      "    [[maybe_unused]] bool storePad_ = false;"
+      "    [[maybe_unused]] T steadyPad_ = T(-1);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);",
+      "    Phase steadyChanges_ = 0; ///< Bits which changed on any rendered step.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf."
     ]
   ],
   "whole": [
     [
-      "        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ |= key ^ step;\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && steadyChanges_ == 0;",
-      "#if defined(DSPARK_SIMD_SSE2)\n        const __m128d changed = _mm_xor_pd(_mm_load_sd(&steadyInc_), _mm_load_sd(&phaseInc_));\n        const __m128d history = _mm_load_sd(&steadyChanges_);\n        _mm_store_sd(&steadyChanges_, _mm_or_pd(history, changed));\n#elif defined(DSPARK_SIMD_NEON) && (defined(__aarch64__) || defined(_M_ARM64))\n        const uint64x1_t key = vreinterpret_u64_f64(vld1_f64(&steadyInc_));\n        const uint64x1_t step = vreinterpret_u64_f64(vld1_f64(&phaseInc_));\n        const uint64x1_t history = vreinterpret_u64_f64(vld1_f64(&steadyChanges_));\n        vst1_f64(&steadyChanges_, vreinterpret_f64_u64(vorr_u64(history, veor_u64(key, step))));\n#else\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ = std::bit_cast<Phase>(std::bit_cast<std::uint64_t>(steadyChanges_) | (key ^ step));\n#endif\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && std::bit_cast<std::uint64_t>(steadyChanges_) == 0;"
+      "                const int stop = std::min(count, k + (std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const int stop = std::min(count, k + (static_cast<int>(corrStop_) - head));"
     ],
     [
-      "        // The slot is zeroed as it is read, so a store read this way alone\n        // needs no clearing at its end (see settleCorrections()).\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corr_[slot] = T(0);",
-      "        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];"
+      "            if (head + m > std::min(corrEnd_, kCorrHeadEnd)) return false;",
+      "            if (head + m > static_cast<int>(corrStop_)) return false;"
     ],
     [
-      "    {\n        storeRead_ = true;",
-      "    {"
+      "                const size_t span = std::min(n - i, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - head));",
+      "                const size_t span = std::min(n - i, static_cast<size_t>(static_cast<int>(corrStop_) - head));"
     ],
     [
-      "            // Slots one sample read are zero already; those a block read\n            // are not.\n            if (storeRead_) detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            storeRead_ = false;",
-      "            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));"
+      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);",
+      "        const bool counted = !(sameTablePitch() && steadyNeed_ == kNeverSteady);"
     ],
     [
-      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));\n        storeRead_ = false;",
-      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));"
+      "            corrEnd_ = slot + kCorrLen;",
+      "            corrEnd_ = slot + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
     ],
     [
-      "    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).",
-      "    [[maybe_unused]] bool storePad_ = false;"
+      "            corrEnd_ = corrHead_ + kCorrLen;",
+      "            corrEnd_ = corrHead_ + kCorrLen;\n            corrStop_ = kCorrHeadEnd;"
     ],
     [
-      "    std::uint64_t steadyChanges_ = 0; ///< Bits which changed on any rendered step.",
-      "    Phase steadyChanges_ = 0; ///< Bits which changed on any rendered step."
+      "    {\n        steadyInc_ = phaseInc_;",
+      "    {\n        steadyInc_ = phaseInc_;\n        steadyChanges_ = 0;"
+    ],
+    [
+      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);",
+      "     *         Collect every bit which differs from the original step.\n     *         The value is only read as bits, never as a floating-point\n     *         number: even the lowest bit can indicate a change. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n#if defined(DSPARK_SIMD_SSE2)\n        const __m128d changed = _mm_xor_pd(_mm_load_sd(&steadyInc_), _mm_load_sd(&phaseInc_));\n        const __m128d history = _mm_load_sd(&steadyChanges_);\n        _mm_store_sd(&steadyChanges_, _mm_or_pd(history, changed));\n#elif defined(DSPARK_SIMD_NEON) && (defined(__aarch64__) || defined(_M_ARM64))\n        const uint64x1_t key = vreinterpret_u64_f64(vld1_f64(&steadyInc_));\n        const uint64x1_t step = vreinterpret_u64_f64(vld1_f64(&phaseInc_));\n        const uint64x1_t history = vreinterpret_u64_f64(vld1_f64(&steadyChanges_));\n        vst1_f64(&steadyChanges_, vreinterpret_f64_u64(vorr_u64(history, veor_u64(key, step))));\n#else\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ = std::bit_cast<Phase>(std::bit_cast<std::uint64_t>(steadyChanges_) | (key ^ step));\n#endif\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && std::bit_cast<std::uint64_t>(steadyChanges_) == 0;"
+    ],
+    [
+      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;",
+      "        if (!sameTablePitch()) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyChanges_ = 0;"
+    ],
+    [
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;",
+      "        }\n        corrEnd_ = corrHead_ + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (pending) m = std::min(m, static_cast<size_t>(std::min(corrEnd_, kCorrHeadEnd) - corrHead_));",
+      "        if (pending) m = std::min(m, static_cast<size_t>(static_cast<int>(corrStop_) - corrHead_));"
+    ],
+    [
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;",
+      "        corrHead_ = s.head;\n        corrEnd_ = s.end;\n        corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "                corrEnd_ = s.end;",
+      "                corrEnd_ = s.end;\n                corrStop_ = static_cast<std::uint8_t>(std::min(s.end, kCorrHeadEnd));"
+    ],
+    [
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().addStepAt(corrBase(), slot, jump, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;",
+      "        MinBlepTable<T>::instance().template addEdgeAt<Sign>(corrBase(), slot, frac, waveform_ == Waveform::Triangle);\n        corrEnd_ = slot + kCorrLen;\n        corrStop_ = kCorrHeadEnd;"
+    ],
+    [
+      "        if (corrEnd_ == 0) return T(0);",
+      "        if (corrStop_ == 0) return T(0);"
+    ],
+    [
+      "        corrHead_ += 1;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        corrHead_ += 1;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        corrHead_ += count;\n        if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();",
+      "        corrHead_ += count;\n        if (corrHead_ >= static_cast<int>(corrStop_)) [[unlikely]] settleCorrections();"
+    ],
+    [
+      "        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;",
+      "            corrStop_ = static_cast<std::uint8_t>(std::min(corrEnd_, kCorrHeadEnd));\n        }\n        else\n        {\n            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            corrHead_ = 0;\n            corrEnd_ = 0;\n            corrStop_ = 0;"
+    ],
+    [
+      "        corrHead_ = 0;\n        corrEnd_ = 0;",
+      "        corrHead_ = 0;\n        corrEnd_ = 0;\n        corrStop_ = 0;"
+    ],
+    [
+      "    [[maybe_unused]] bool storePad_ = false;",
+      "    std::uint8_t corrStop_ = 0;      ///< First slot the reader cannot consume before settling the store."
+    ],
+    [
+      "    [[maybe_unused]] T steadyPad_ = T(-1);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);",
+      "    Phase steadyChanges_ = 0; ///< Bits which changed on any rendered step.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf."
+    ],
+    [
+      "    static constexpr int kCorrHeadEnd = kCorrLen;",
+      "    static constexpr int kCorrHeadEnd = kCorrLen;\n    static_assert(kCorrHeadEnd <= 255);"
     ]
   ],
   "prior": [
     [
-      "        const bool counted = !(sameTablePitch() && steadyNeed_ == kNeverSteady);",
+      "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);",
       "        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady);"
     ],
     [
-      "        steadyInc_ = phaseInc_;\n        steadyChanges_ = 0;",
-      "        steadyInc_ = phaseInc_;"
+      "    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {",
+      "    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {\n        if constexpr (!Observed) observeTableStep();"
     ],
     [
-      "     *         Collect every bit which differs from the original step.\n     *         The value is only read as bits, never as a floating-point\n     *         number: even the lowest bit can indicate a change. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyChanges_ |= key ^ step;\n    }\n\n    /// Check bits, including the lowest bit of a step one grid unit away.\n    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept\n    {\n        return phaseInc_ == steadyInc_ && steadyChanges_ == 0;",
+      "        const T pending = takeCorrection<Observed>();",
+      "        const T pending = takeCorrection();"
+    ],
+    [
+      "     *         A negative count restarts it at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyCrossings_ |= -static_cast<int>(key != step);",
       "     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;"
     ],
     [
-      "        if (!sameTablePitch()) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyChanges_ = 0;",
-      "        if (phaseInc_ != steadyInc_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;"
+      "        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]",
+      "        if (phaseInc_ != steadyInc_) [[unlikely]]"
     ],
     [
-      "    std::uint64_t steadyChanges_ = 0; ///< Bits which changed on any rendered step.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.",
-      "    [[maybe_unused]] T steadyPad_ = T(-1);\n    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.\n    detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.\n\n    // Hard sync (slave) and minBLEP correction state.\n    static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;\n\n    T        syncRatio_  = T(0);"
+      "        const T pending = takeCorrection<false>();",
+      "        observeTableStep();\n        const T pending = takeCorrection();"
+    ],
+    [
+      "    template <bool Observed>\n    [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept\n    {\n        if (corrEnd_ == 0) return T(0);\n        // Each pitch that can enter the sum of harmonics wraps within\n        // one correction. Priming and every crossing leave a full tail.\n        // If such a pitch changed, the first different step therefore\n        // still read the store. A later empty read has nothing to mark.\n        static_assert(kCorrLen * kHarmonicEnd > 2 * kMaxHarmonics + 1);\n        if constexpr (!Observed) observeTableStep();\n        // Each read advances without writing. Clear or slide once the\n        // last slot or the end of the first half has been reached.\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];",
+      "    [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept\n    {\n        if (corrEnd_ == 0) return T(0);\n        // The slot is zeroed as it is read, so a store read this way alone\n        // needs no clearing at its end (see settleCorrections()).\n        const auto slot = static_cast<size_t>(corrHead_);\n        const T value = corr_[slot];\n        corr_[slot] = T(0);"
+    ],
+    [
+      "    DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept\n    {",
+      "    DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept\n    {\n        storeRead_ = true;"
+    ],
+    [
+      "            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));",
+      "            // Slots one sample read are zero already; those a block read\n            // are not.\n            if (storeRead_) detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));\n            storeRead_ = false;"
+    ],
+    [
+      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));",
+      "            detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));\n        storeRead_ = false;"
+    ],
+    [
+      "    [[maybe_unused]] bool storePad_ = false;",
+      "    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection())."
     ]
   ]
 }

@@ -4539,7 +4539,7 @@ private:
         const bool exact = waveform_ == Waveform::Triangle;
         // Nothing to count towards a steady waveform while this pitch and
         // width cannot be one (see steadyAfterCrossing()).
-        const bool counted = !(sameTablePitch() && steadyNeed_ == kNeverSteady);
+        const bool counted = !(phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady && steadyCrossings_ >= 0);
         // The phase a discontinuity is next met at: the wrap for the saw,
         // the falling edge and then the wrap for the pulse and the triangle.
         const auto limitFrom = [edgeUnits](std::uint64_t at) noexcept {
@@ -4988,7 +4988,6 @@ private:
     template <Waveform W, bool Observed = false>
     [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept
     {
-        if constexpr (!Observed) observeTableStep();
         // Each waveform is a straight run: this is the path of every sample.
         // The interval's discontinuities are handled out of line (an edge
         // comes once or twice a cycle; an increment of zero crosses nothing,
@@ -4996,7 +4995,7 @@ private:
         // with a single comparison: against their falling edge while the
         // phase is below it (which takes in the wrap too), against the wrap
         // after it.
-        const T pending = takeCorrection();
+        const T pending = takeCorrection<Observed>();
         const Phase old = phase_;
         const Phase next = old + phaseInc_;
         phase_ = next;
@@ -5282,7 +5281,6 @@ private:
     void markPrimed() noexcept
     {
         steadyInc_ = phaseInc_;
-        steadyChanges_ = 0;
         steadyCrossings_ = 0;
         steadyNeed_ = steadyCount(true);
     }
@@ -5290,20 +5288,12 @@ private:
     /** @brief A pitch can leave and return to the same value between
      *         discontinuities. A single rendered step at another pitch
      *         ends the current run, even if the next edge is at the old one.
-     *         Collect every bit which differs from the original step.
-     *         The value is only read as bits, never as a floating-point
-     *         number: even the lowest bit can indicate a change. */
+     *         A negative count restarts it at the next crossing. */
     DSPARK_OSC_INLINE void observeTableStep() noexcept
     {
         const auto key = std::bit_cast<std::uint64_t>(steadyInc_);
         const auto step = std::bit_cast<std::uint64_t>(phaseInc_);
-        steadyChanges_ |= key ^ step;
-    }
-
-    /// Check bits, including the lowest bit of a step one grid unit away.
-    [[nodiscard]] DSPARK_OSC_INLINE bool sameTablePitch() const noexcept
-    {
-        return phaseInc_ == steadyInc_ && steadyChanges_ == 0;
+        steadyCrossings_ |= -static_cast<int>(key != step);
     }
 
     /** @brief Check all steps since the last crossing or piece boundary.
@@ -5343,10 +5333,9 @@ private:
     [[nodiscard]] bool steadyAfterCrossing() noexcept
     {
         // A width change has already invalidated the pitch in setPulseWidth().
-        if (!sameTablePitch()) [[unlikely]]
+        if (phaseInc_ != steadyInc_ || steadyCrossings_ < 0) [[unlikely]]
         {
             steadyInc_ = phaseInc_;
-            steadyChanges_ = 0;
             // The first crossing after a change cannot finish the run.
             // Work out its length only if a second one agrees.
             steadyCrossings_ = 1;
@@ -6114,8 +6103,7 @@ private:
      */
     [[nodiscard]] DSPARK_OSC_INLINE T lineTableSample() noexcept
     {
-        observeTableStep();
-        const T pending = takeCorrection();
+        const T pending = takeCorrection<false>();
         const Phase old = phase_;
         const Phase inc = phaseInc_;
         const Phase next = old + inc;
@@ -7280,14 +7268,20 @@ private:
 
     /** @brief The correction pending for the sample being emitted (0 when
      *         none is), moving on to the next sample's. */
+    template <bool Observed>
     [[nodiscard]] DSPARK_OSC_INLINE T takeCorrection() noexcept
     {
         if (corrEnd_ == 0) return T(0);
-        // The slot is zeroed as it is read, so a store read this way alone
-        // needs no clearing at its end (see settleCorrections()).
+        // Each pitch that can enter the sum of harmonics wraps within
+        // one correction. Priming and every crossing leave a full tail.
+        // If such a pitch changed, the first different step therefore
+        // still read the store. A later empty read has nothing to mark.
+        static_assert(kCorrLen * kHarmonicEnd > 2 * kMaxHarmonics + 1);
+        if constexpr (!Observed) observeTableStep();
+        // Each read advances without writing. Clear or slide once the
+        // last slot or the end of the first half has been reached.
         const auto slot = static_cast<size_t>(corrHead_);
         const T value = corr_[slot];
-        corr_[slot] = T(0);
         corrHead_ += 1;
         if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();
         return value;
@@ -7297,7 +7291,6 @@ private:
      *         (and left as they were). */
     DSPARK_OSC_INLINE void advanceCorrections(int count) noexcept
     {
-        storeRead_ = true;
         corrHead_ += count;
         if (corrHead_ >= std::min(corrEnd_, kCorrHeadEnd)) [[unlikely]] settleCorrections();
     }
@@ -7324,10 +7317,7 @@ private:
         }
         else
         {
-            // Slots one sample read are zero already; those a block read
-            // are not.
-            if (storeRead_) detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
-            storeRead_ = false;
+            detail::clearBlepStore(base, (std::max(corrEnd_, 0) + kGroup - 1) & ~(kGroup - 1));
             corrHead_ = 0;
             corrEnd_ = 0;
         }
@@ -7338,7 +7328,6 @@ private:
     {
         if (corrEnd_ != 0)
             detail::clearBlepStore(corrBase(), (corrEnd_ + kCorrMargin - 1) & ~(kCorrMargin - 1));
-        storeRead_ = false;
         corrHead_ = 0;
         corrEnd_ = 0;
     }
@@ -7886,7 +7875,7 @@ private:
     T        pulseDc_    = T(0);     ///< 2 * pulseWidth_ - 1, removed from the Square.
     int      corrHead_   = 0;        ///< Slot of the next output sample (see corr_).
     int      corrEnd_    = 0;        ///< One past the last slot that may be non-zero (0: none pending).
-    bool     storeRead_  = false;    ///< processBlock() has read slots without zeroing them (see takeCorrection()).
+    [[maybe_unused]] bool storePad_ = false;
     bool     triKept_    = false;    ///< tri_ keeps the kernel's factors for the increment, the decay and the blend as they are (see keptTriangleKernel()).
     std::uint8_t lateAt_ = 0;        ///< Under hard sync, the slot of past_ the next sample reads and then writes (in the padding before waveform_).
     std::uint8_t syncPath_ = 0;      ///< Hard sync on, and its correction (see kSyncOnBit), in the last byte of that padding.
@@ -7954,14 +7943,14 @@ private:
     int      steadyNeed_ = kNeverSteady; ///< How many of them make the waveform steady.
     int      harmGroups_ = 0;        ///< Groups written since the harmonics were last seeded.
     Phase    steadyInc_  = -1.0;     ///< The increment the crossings were counted for.
-    std::uint64_t steadyChanges_ = 0; ///< Bits which changed on any rendered step.
+    [[maybe_unused]] T steadyPad_ = T(-1);
+    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.
     detail::Boxed<HarmonicBank> harm_;   ///< The sum's state (see HarmonicBank); none until prepare() makes it.
 
     // Hard sync (slave) and minBLEP correction state.
     static constexpr int kCorrLen  = MinBlepTable<T>::kTaps;
 
     T        syncRatio_  = T(0);
-    T        harmLast_   = T(0);     ///< Last sample of the group before the one in harm_->buf.
     Phase    slavePhase_ = 0.0;
     Phase    slaveInc_   = 0.0;
     Phase    syncSquareDc_ = 0.0;      ///< Analytic duty-cycle DC of the synced square, current while the Triangle plays (see updateSync()).

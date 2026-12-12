@@ -1,4 +1,4 @@
-"""Hold the public controls fixed and compare two ways of using the grid steps."""
+"""Hold the public controls fixed and compare the preparation of delayed phases."""
 import json
 from pathlib import Path
 import shutil

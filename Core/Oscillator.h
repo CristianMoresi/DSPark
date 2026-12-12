@@ -5986,6 +5986,45 @@ private:
         return u;
     }
 
+    // A crossing can only be at the end of the current half-cycle.
+    // The correction carried from the previous step is at its start.
+    // Keep the addition at the wrap ahead of the subtraction at the peak
+    // even if both steps span a corner.
+    static DSPARK_OSC_INLINE std::uint64_t lineMovingCarry(T* out, size_t n, std::uint64_t u,
+                                                           const std::uint64_t* du, std::uint64_t lag) noexcept
+    {
+        constexpr std::uint64_t kMask = kCycleUnits - 1;
+        constexpr std::uint64_t kHalf = kCycleUnits / 2;
+        const std::uint64_t start = u & (kHalf - 1);
+        Phase carry = 0.0;
+        bool carried = start < lag;
+        if (carried) [[unlikely]]
+            carry = lineAfter(phaseOf(start) / phaseOf(lag), phaseOf(lag));
+        std::uint64_t run = u;
+        for (size_t k = 0; k < n; ++k)
+        {
+            const std::uint64_t d = du[k];
+            run += d;
+            const std::uint64_t distance = run & (kHalf - 1);
+            const bool edge = distance < d;
+            const Phase naive = lineNaiveUnits(u);
+            if (edge || carried) [[unlikely]]
+            {
+                Phase after = 0.0;
+                const Phase before = edge ? lineAround(distance, d, after) : 0.0;
+                const Phase atWrap = (u < kHalf) ? carry : before;
+                const Phase atHalf = (u < kHalf) ? before : carry;
+                out[k] = static_cast<T>((naive + atWrap) - atHalf);
+                carry = after;
+                carried = edge;
+            }
+            else
+                out[k] = static_cast<T>(naive);
+            u = run & kMask;
+        }
+        return u;
+    }
+
     /** @brief getNextSample() for the linear triangle under PolyBLEP. */
     [[nodiscard]] DSPARK_OSC_INLINE T linePlainSample() noexcept
     {
@@ -6163,7 +6202,7 @@ private:
             {
                 past_ = { p0, p1, p2, p3 };
                 phase_ = next;
-                if constexpr (Moving) takeFrequency<Waveform::Square>(f[k]);
+                if constexpr (Moving) takeMovingLast(f[k], du[k]);
                 if (pending) advanceCorrections(static_cast<int>(k + 1));
                 lineCrossCorner(old);
                 return k + 1;
@@ -6320,7 +6359,7 @@ private:
                 {
                     // The step into the first sample carries its residual.
                     const std::uint64_t lag = movingReach(unitsOnGrid(phaseInc_));
-                    phase_ = phaseOf(lineCarry<false>(o, m, unitsOf(phase_), du, lag));
+                    phase_ = phaseOf(lineMovingCarry(o, m, unitsOf(phase_), du, lag));
                     takeMovingLast(f[m - 1], du[m - 1]);
                     rememberLinePiece(du, m, range);
                     continue;

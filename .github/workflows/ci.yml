@@ -30,7 +30,7 @@ permissions:
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Moving linear corners (${{ matrix.target }})
+    name: Delayed triangle points (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -46,7 +46,7 @@ jobs:
         timeout-minutes: 4
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 14
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
@@ -63,7 +63,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Moving linear corners (${{ matrix.target }})
+    name: Delayed triangle points (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -78,7 +78,7 @@ jobs:
         timeout-minutes: 4
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 14
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
@@ -95,7 +95,7 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Moving linear corners (${{ matrix.target }})
+    name: Delayed triangle points (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -112,7 +112,7 @@ jobs:
         timeout-minutes: 4
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 14
       - uses: ilammy/msvc-dev-cmd@v1
         if: matrix.cxx == 'cl'
         timeout-minutes: 4
@@ -150,7 +150,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 14
       - name: Processor
         timeout-minutes: 2
         run: grep -m1 -P "model name\t:" /proc/cpuinfo
@@ -234,7 +234,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: span-census-gcc-x64-${{ matrix.march }}
+          name: lag-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -259,7 +259,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 14
       - uses: ilammy/msvc-dev-cmd@v1
         timeout-minutes: 5
         with:
@@ -348,7 +348,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: span-census-msvc-x64
+          name: lag-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -374,7 +374,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 14
       - name: Processor
         timeout-minutes: 2
         run: lscpu | grep -i "model name" || true
@@ -458,7 +458,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: span-census-gcc-arm64
+          name: lag-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -484,7 +484,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 14
       - name: Processor
         timeout-minutes: 2
         run: sysctl -n machdep.cpu.brand_string || true
@@ -568,7 +568,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: span-census-clang-macos
+          name: lag-census-clang-macos
           retention-days: 7
           path: |
             rows.txt
@@ -609,7 +609,7 @@ jobs:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          fetch-depth: 10
+          fetch-depth: 14
       - name: Processor
         timeout-minutes: 2
         run: grep -m1 -P "model name\t:" /proc/cpuinfo
@@ -693,7 +693,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: span-census-clang-x64-${{ matrix.march }}
+          name: lag-census-clang-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt

@@ -335,6 +335,85 @@ void movingLine(bool wide)
                     static_cast<unsigned long long>(hash));
     }
 }
+
+// Read the first four delayed points at every position of the sync
+// history, after a stop, at a reset and on leaving a harmonic run.
+template<class T>
+void lineHistory(bool wide)
+{
+    using O = dspark::Oscillator<T>;
+    using A = typename O::AntiAliasing;
+    using W = typename O::Waveform;
+    const A choices[] = { A::MinBLEP, A::PolyBLEP };
+    std::array<T, 128> y{};
+    std::size_t count = 0, states = 0, flags = 0, bad = 0;
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&](T x) {
+        hash = (hash ^ std::bit_cast<Bits<T>>(x)) * 1099511628211ull;
+    };
+    O a, b;
+    O* const pair[] = {&a, &b};
+    const auto read = [&](std::size_t n) {
+        std::feclearexcept(FE_ALL_EXCEPT);
+        b.processBlock(y.data(), n);
+        for (std::size_t k = 0; k < n; ++k)
+        {
+            const T x = a.getNextSample();
+            mix(x);
+            mix(y[k]);
+            if (!equal(x, y[k]) || !std::isfinite(x)) ++bad;
+        }
+        count += n;
+        if (std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW)) ++flags;
+        if (!equal(a.getPhase(), b.getPhase()) || !equal(a.getFrequency(), b.getFrequency())) ++states;
+    };
+    for (double rate : rates)
+    {
+        for (auto* p : pair)
+        {
+            p->prepare(rate);
+            p->setWaveform(W::Triangle);
+            p->setTriangleShape(O::TriangleShape::Linear);
+            p->setAntiAliasing(A::MinBLEP);
+        }
+        for (A sync : choices)
+        for (double pos : starts)
+        for (std::size_t j = 0; j < 256; ++j)
+        {
+            for (auto* p : pair)
+            {
+                p->setSyncRatio(T(0));
+                p->setFrequency(T(rate * ((j & 1) ? 0.125 : (j & 2) ? unit : 0.113)));
+                p->setPhase(T(pos));
+                p->setSyncAntiAliasing(sync);
+                p->setSyncRatio(T((j & 4) ? 2.375 : 1.113));
+            }
+            read(j & 7);
+            for (auto* p : pair)
+            {
+                if (j & 8) p->setFrequency(T(0));
+                else p->setSyncRatio(T(0));
+            }
+            read((j >> 4) & 7);
+            for (auto* p : pair)
+            {
+                p->setSyncRatio(T(0));
+                p->setFrequency(T(rate * ((j & 128) ? 0.5 : 0.125)));
+            }
+            read(128);
+            for (auto* p : pair)
+            {
+                p->setFrequency(T(rate * (0.25 + unit)));
+                if (j & 32) p->reset();
+                if (j & 64) p->setPhase(T(pos));
+            }
+            read(17);
+        }
+    }
+    std::printf("HISTORY %zu %d count %zu differences %zu states %zu flagged %zu hash %llu\n",
+                sizeof(T), int(wide), count, bad, states, flags,
+                static_cast<unsigned long long>(hash));
+}
 } // namespace edges
 
 int main()
@@ -349,6 +428,8 @@ int main()
         edges::line<double>(set != 0);
         edges::movingLine<float>(set != 0);
         edges::movingLine<double>(set != 0);
+        edges::lineHistory<float>(set != 0);
+        edges::lineHistory<double>(set != 0);
         edges::returnToCurve<float>(set != 0);
         edges::returnToCurve<double>(set != 0);
     }

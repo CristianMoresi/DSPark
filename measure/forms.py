@@ -1,4 +1,4 @@
-"""Check the width calculation and the pulse reader independently."""
+"""Check the pulse side test and the placement of the falling edge."""
 import json
 from pathlib import Path
 import shutil

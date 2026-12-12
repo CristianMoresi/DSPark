@@ -836,10 +836,11 @@ public:
         pulseWidth_ = w;
         pulseDc_ = T(2) * w - T(1);
         if (waveform_ != Waveform::Square) return;
-        refreshEdgeUnits();
-        // The fall can now be within a step of the phase, even when
-        // neither old edge was. Use the actual step into this sample.
-        if (stepWatch_ && stepInc_ != phaseInc_) watchStep(stepInc_);
+        // A clamped float width lies on the phase grid. Only the
+        // waveform sets the quiet reach and it has not changed.
+        if constexpr (std::is_same_v<T, float>) edgeUnits_ = unitsOnGrid(static_cast<Phase>(w));
+        else edgeUnits_ = fallingEdgeUnits();
+        if (!syncOn_ && antiAliasing_ == AntiAliasing::PolyBLEP) return;
 
         // The falling edge moved across the current phase: the naive value
         // flips at this very sample. Queue that flip as a minBLEP edge whose
@@ -954,11 +955,16 @@ private:
         Phase next = ph + inc;
         if (next >= 1.0) [[unlikely]] next -= 1.0;
         phase_ = next;
-        if constexpr (W == Waveform::Square) stepInc_ = inc;
+        if constexpr (W == Waveform::Square)
+        {
+            const Phase in = stepInc_;
+            stepInc_ = inc;
+            return stepValue<W>(ph, inc, in, pulseWidth_, pulseDc_);
+        }
         // The triangle's formula takes its integrator, its decay and its
         // kernel besides (see triangleValue()): the other waveforms' stays
         // clear of them, in what it is handed too.
-        if constexpr (W == Waveform::Triangle)
+        else if constexpr (W == Waveform::Triangle)
             return triangleValueHeld(ph, inc);
         else
             return plainValue<W>(ph, inc, pulseWidth_, pulseDc_);
@@ -2328,7 +2334,14 @@ private:
         {
             case Waveform::Saw:      renderPolyOf<Waveform::Saw>(out, n); break;
             case Waveform::Square:
-                if (n != 0) stepInc_ = phaseInc_;
+                if (n == 0) return;
+                if (stepInc_ != phaseInc_)
+                {
+                    out[0] = plainSample<Waveform::Square>();
+                    if (n == 1) return;
+                    ++out;
+                    --n;
+                }
                 renderPolyOf<Waveform::Square>(out, n);
                 break;
 #if DSPARK_OSC_TRIANGLE_APART
@@ -2455,8 +2468,8 @@ private:
             case Waveform::Square:
             {
                 Phase level = 0.0;
+                if (stepInc_ != inc) return 0;
                 q = polyZone(fallingEdge(), level);
-                stepInc_ = inc;
                 // Short runs at any pitch worth a block: written in place,
                 // with no kernel to call.
                 std::fill_n(out, q, static_cast<T>(level - static_cast<Phase>(pulseDc_)));
@@ -3341,6 +3354,12 @@ private:
                 freq = std::clamp(f, T(0), top);
                 inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));
             }
+            else if constexpr (W == Waveform::Square)
+            {
+                // A NaN keeps the requested pitch. The incoming step
+                // can still belong to an earlier one on the first sample.
+                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));
+            }
             const std::uint64_t du = unitsOnGrid(inc);
             const std::uint64_t lead = movingReach(du);
             const std::uint64_t next = (u + du) & kMask;
@@ -3758,7 +3777,7 @@ private:
     {
         const MovingPulse p = movingPulse();
         T freq = frequency_;
-        Phase inc = phaseInc_;
+        Phase inc = W == Waveform::Square ? stepInc_ : phaseInc_;
         std::uint64_t u = unitsOf(phase_);
         const detail::MovingBlepSetup s = movingBlepSetup<W>(p);
         size_t i = 0;
@@ -3799,7 +3818,7 @@ private:
         // it, and the pulse on Apple's cores ran up to a third slower).
         const MovingPulse p = movingPulse();
         T freq = frequency_;
-        Phase inc = phaseInc_;
+        Phase inc = W == Waveform::Square ? stepInc_ : phaseInc_;
         std::uint64_t u = unitsOf(phase_);
         const double scale = invSampleRate_ * kGridUnits;
         // du[-1]: the lag of a piece's first sample, the units of the step
@@ -4262,7 +4281,8 @@ private:
         const bool poly = antiAliasing_ == AntiAliasing::PolyBLEP && waveform_ != Waveform::Sine;
         if (!poly || syncOn_ || harmonic_) stepPending_ = false;
         const bool plain = !(syncOn_ || harmonic_ || stepPending_);
-        stepWatch_ = poly && plain;
+        // The pulse carries its last step into the reader at every width.
+        stepWatch_ = poly && plain && waveform_ != Waveform::Square;
         // The linear triangle's samples and blocks have paths of their own,
         // which the special way reaches (see nextSpecialSample()).
         special_ = !plain || lineOn();
@@ -5748,7 +5768,7 @@ private:
         // itself), so with the step pending refreshBlockPath() would come to
         // this and leave the rest as it is; nextStepSample() refreshes all
         // of it. A pitch moved every sample reaches here at every edge.
-        if (waveform_ != Waveform::Square) stepInc_ = held;
+        stepInc_ = held;
         stepPending_ = true;
         stepWatch_ = false;
         special_ = true;

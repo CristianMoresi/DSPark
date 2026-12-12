@@ -246,6 +246,82 @@ void resume(bool wide)
                 sizeof(T), int(wide), count, errors, states, disagreements, flags, worst,
                 static_cast<unsigned long long>(hash), invalid);
 }
+// Both sides of the minimum active correction step, at the wrap,
+// at the falling edge and where the two correction intervals touch.
+template<class T>
+void reach(bool wide)
+{
+    using O = dspark::Oscillator<T>;
+    constexpr double unit = 0x1p-52;
+    constexpr double rates[] = {44100, 48000, 65536, 192000};
+    constexpr double steps[] = {0, unit, 450358 * unit, 450359 * unit,
+        450360 * unit, 450361 * unit, 0.125, 0.25, 0.5 - unit, 0.5};
+    constexpr std::size_t lengths[] = {1, 16, 63, 64, 65};
+    const T widths[] = {T(0.01), T(0.0625), T(0.1), std::nextafter(T(0.5), T(0)), T(0.5),
+                        std::nextafter(T(0.5), T(1)), T(0.9375), T(0.99)};
+    O a, b;
+    O* const all[] = {&a, &b};
+    std::array<T, 65> hz{}, y{};
+    std::size_t count = 0, states = 0, bad = 0, flags = 0;
+    std::uint64_t hash = 1469598103934665603ull;
+    for (double rate : rates)
+    {
+        for (auto* p : all)
+        {
+            p->prepare(rate);
+            p->setWaveform(O::Waveform::Square);
+            p->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+        }
+        for (T width : widths)
+        {
+            const T starts[] = {T(0), T(unit), T(0.25), T(0.5), T(0.75), std::nextafter(T(1), T(0)),
+                                width, std::nextafter(width, T(0)), std::nextafter(width, T(1)),
+                                T(double(width) + 450359 * unit), T(double(width) - 450360 * unit),
+                                T(1.0 - 450359 * unit)};
+            for (T pos : starts)
+            for (double incoming : steps)
+            for (double outgoing : steps)
+            for (std::size_t n : lengths)
+            {
+                const T f = T(outgoing * rate);
+                for (auto* p : all)
+                {
+                    p->setPulseWidth(width == T(0.5) ? T(0.25) : T(0.5));
+                    p->setFrequency(T(incoming * rate));
+                    p->setPhase(pos);
+                }
+                std::feclearexcept(FE_ALL_EXCEPT);
+                a.setPulseWidth(width);
+                a.setFrequency(f);
+                b.setFrequency(f);
+                b.setPulseWidth(width);
+                hz.fill(f);
+                if (n == 16 || n == 64) b.processBlock(y.data(), n, hz.data());
+                else b.processBlock(y.data(), n);
+                for (std::size_t j = 0; j < n; ++j)
+                {
+                    const T v = a.getNextSample();
+                    if (!equal(v, y[j]) || !std::isfinite(v))
+                    {
+                        if (bad < 3)
+                            std::printf("DIFF reach %zu %.0f %.16g %.16g %.16g %.16g %zu %zu %.16g %.16g\n",
+                                sizeof(T), rate, double(width), double(pos), incoming, outgoing, n, j,
+                                double(v), double(y[j]));
+                        ++bad;
+                    }
+                    hash = (hash ^ std::bit_cast<Bits<T>>(v)) * 1099511628211ull;
+                    ++count;
+                }
+                if (!equal(a.getPhase(), b.getPhase()) || !equal(a.getFrequency(), b.getFrequency()) ||
+                    !equal(a.getPulseWidth(), b.getPulseWidth())) ++states;
+                if (std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW)) ++flags;
+            }
+        }
+    }
+    std::printf("REACH %zu %d count %zu differences %zu states %zu flagged %zu hash %016llx\n",
+                sizeof(T), int(wide), count, bad, states, flags,
+                static_cast<unsigned long long>(hash));
+}
 }
 
 int main()
@@ -258,6 +334,8 @@ int main()
         edges::check<double>(i != 0);
         edges::resume<float>(i != 0);
         edges::resume<double>(i != 0);
+        edges::reach<float>(i != 0);
+        edges::reach<double>(i != 0);
     }
     dspark::simd::setRuntimeDispatch(wide);
 }

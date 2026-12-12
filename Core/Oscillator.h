@@ -2538,7 +2538,6 @@ public:
         }
         if (path == kPathTable)
         {
-            if (numSamples != 0) observeTableStep();
             // A block more likely than not to hold no discontinuity tries
             // the short way; the others go straight to the general one.
             if (static_cast<std::uint64_t>(numSamples) * laneSteps_[1] < quietReach_) renderTableBlock(buffer, numSamples);
@@ -3100,9 +3099,9 @@ private:
     DSPARK_NOINLINE T movingTableEdge(T freq, const std::uint64_t* steps, size_t count) noexcept
     {
         takeMovingLast(freq, steps[count - 1]);
-        observeTableSpan(steps, count);
+        observeTableSpan<true>(steps, count);
         if constexpr (W == Waveform::Triangle) updateTriNormAt(phaseInc_, false);
-        return tableSample<W>();
+        return tableSample<W, true>();
     }
 
     /**
@@ -4352,10 +4351,12 @@ private:
     DSPARK_NOINLINE void renderTableBlock(T* out, size_t n) noexcept
     {
         if (!quietTableBlock(out, n)) renderMinBlepBlock(out, n);
+        else if (n != 0) observeTableStep();
     }
 
     void renderMinBlepBlock(T* out, size_t n) noexcept
     {
+        if (n != 0) observeTableStep();
         constexpr int kGroup = detail::kBlepGroup<T>;
         const Phase inc = phaseInc_;
         const std::uint64_t du = unitsOf(inc);
@@ -4984,10 +4985,10 @@ private:
     }
 
     /** @brief nextMinBlepSample() for the waveform @p W. */
-    template <Waveform W>
+    template <Waveform W, bool Observed = false>
     [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept
     {
-        observeTableStep();
+        if constexpr (!Observed) observeTableStep();
         // Each waveform is a straight run: this is the path of every sample.
         // The interval's discontinuities are handled out of line (an edge
         // comes once or twice a cycle; an increment of zero crosses nothing,
@@ -5298,13 +5299,20 @@ private:
     /** @brief Check all steps since the last crossing or piece boundary.
      *         The last pitch is already in phaseInc_. Only a match there
      *         can require checking any of the preceding steps. */
+    template <bool Crossing = false>
     DSPARK_OSC_INLINE void observeTableSpan(const std::uint64_t* steps, size_t count) noexcept
     {
         if (phaseInc_ != steadyInc_)
         {
-            steadyInc_ = -1.0;
+            // At a crossing the counter itself will latch a different step.
+            if constexpr (!Crossing) steadyInc_ = -1.0;
             return;
         }
+        if (count > 1) observeInterior(steps, count);
+    }
+
+    DSPARK_NOINLINE void observeInterior(const std::uint64_t* steps, size_t count) noexcept
+    {
         const std::uint64_t last = steps[count - 1];
         for (size_t i = 0; i + 1 < count; ++i)
             if (steps[i] != last)
@@ -6207,7 +6215,7 @@ private:
                 if constexpr (Moving)
                 {
                     takeFrequency<Waveform::Square>(f[k]);
-                    observeTableSpan(du, k + 1);
+                    observeTableSpan<true>(du, k + 1);
                 }
                 if (pending) advanceCorrections(static_cast<int>(k + 1));
                 lineCrossCorner(old);

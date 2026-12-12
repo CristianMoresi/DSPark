@@ -28,7 +28,7 @@ permissions:
 jobs:
   shapes:
     if: inputs.part == 'trial'
-    name: Runs between crossings (${{ matrix.target }})
+    name: Pitch history and control paths (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -59,7 +59,7 @@ jobs:
 
   baseline:
     if: inputs.part == 'baseline'
-    name: Runs between crossings (${{ matrix.target }})
+    name: Pitch history and control paths (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -90,7 +90,7 @@ jobs:
 
   portable:
     if: inputs.part == 'portable'
-    name: Runs between crossings (${{ matrix.target }})
+    name: Pitch history and control paths (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 145
@@ -197,7 +197,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          for variant in old . vcold vgate vwhole; do
+          for variant in old . vcold vgate vwhole vprior; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -213,7 +213,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 130
         shell: bash
-        run: bash measure/census_build.sh gcc "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2 main3 mainc3 tgt3 cold3 gate3 whole3 main4 mainc4 tgt4 cold4 gate4 whole4"
+        run: bash measure/census_build.sh gcc "main mainc tgt cold gate whole prior main2 mainc2 tgt2 cold2 gate2 whole2 prior2 main3 mainc3 tgt3 cold3 gate3 whole3 prior3 main4 mainc4 tgt4 cold4 gate4 whole4 prior4"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
@@ -236,7 +236,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: scost-census-gcc-x64-${{ matrix.march }}
+          name: mcost-census-gcc-x64-${{ matrix.march }}
           retention-days: 7
           path: |
             rows.txt
@@ -321,7 +321,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          for variant in old . vcold vgate vwhole; do
+          for variant in old . vcold vgate vwhole vprior; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -337,7 +337,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 170
         shell: bash
-        run: bash measure/census_build.sh msvc "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2 main3 mainc3 tgt3 cold3 gate3 whole3 main4 mainc4 tgt4 cold4 gate4 whole4"
+        run: bash measure/census_build.sh msvc "main mainc tgt cold gate whole prior main2 mainc2 tgt2 cold2 gate2 whole2 prior2 main3 mainc3 tgt3 cold3 gate3 whole3 prior3 main4 mainc4 tgt4 cold4 gate4 whole4 prior4"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
@@ -360,7 +360,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: scost-census-msvc-x64
+          name: mcost-census-msvc-x64
           retention-days: 7
           path: |
             rows.txt
@@ -441,7 +441,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          for variant in old . vcold vgate vwhole; do
+          for variant in old . vcold vgate vwhole vprior; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -457,7 +457,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 130
         shell: bash
-        run: bash measure/census_build.sh gcc "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2 main3 mainc3 tgt3 cold3 gate3 whole3 main4 mainc4 tgt4 cold4 gate4 whole4"
+        run: bash measure/census_build.sh gcc "main mainc tgt cold gate whole prior main2 mainc2 tgt2 cold2 gate2 whole2 prior2 main3 mainc3 tgt3 cold3 gate3 whole3 prior3 main4 mainc4 tgt4 cold4 gate4 whole4 prior4"
       - name: Compare linked positions
         if: runner.os == 'Linux'
         timeout-minutes: 2
@@ -480,7 +480,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: scost-census-gcc-arm64
+          name: mcost-census-gcc-arm64
           retention-days: 7
           path: |
             rows.txt
@@ -561,7 +561,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          for variant in old . vcold vgate vwhole; do
+          for variant in old . vcold vgate vwhole vprior; do
             for flag in TRACK CLOCK; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cl -nologo -std:c++20 -EHsc -O2 -bigobj -D"$flag" -I "$variant" measure/setup.cpp -Fesetup.exe
@@ -577,7 +577,7 @@ jobs:
       - name: Build the census
         timeout-minutes: 90
         shell: bash
-        run: bash measure/census_build.sh clang "main mainc tgt cold gate whole main2 mainc2 tgt2 cold2 gate2 whole2"
+        run: bash measure/census_build.sh clang "main mainc tgt cold gate whole prior main2 mainc2 tgt2 cold2 gate2 whole2 prior2"
       - name: Compare linked positions
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 2
@@ -600,7 +600,7 @@ jobs:
         timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
-          name: scost-census-clang-macos
+          name: mcost-census-clang-macos
           retention-days: 7
           path: |
             rows.txt

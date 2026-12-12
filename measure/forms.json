@@ -1,64 +1,70 @@
 {
   "cold": [
     [
-      "    /** @brief A pitch can leave and return to the same value between\n     *         discontinuities. A single rendered step at another pitch\n     *         ends the current run, even if the next edge is at the old one.\n     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;\n    }\n\n    /** @brief Check all steps since the last crossing or piece boundary.\n     *         The last pitch is already in phaseInc_. Only a match there\n     *         can require checking any of the preceding steps. */\n    DSPARK_OSC_INLINE void observeTableSpan(const std::uint64_t* steps, size_t count) noexcept\n    {\n        if (phaseInc_ != steadyInc_)\n        {\n            steadyInc_ = -1.0;\n            return;\n        }\n        const std::uint64_t last = steps[count - 1];\n        for (size_t i = 0; i + 1 < count; ++i)\n            if (steps[i] != last)\n            {\n                steadyInc_ = -1.0;\n                break;\n            }\n    }",
-      "    /** @brief A pitch can leave and return to the same value between\n     *         discontinuities. A single rendered step at another pitch\n     *         ends the current run, even if the next edge is at the old one.\n     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;\n    }\n\n    /** @brief Check all steps since the last crossing or piece boundary.\n     *         The last pitch is already in phaseInc_. Only a match there\n     *         can require checking any of the preceding steps. */\n    DSPARK_OSC_INLINE void observeTableSpan(const std::uint64_t* steps, size_t count) noexcept\n    {\n        if (phaseInc_ != steadyInc_)\n        {\n            steadyInc_ = -1.0;\n            return;\n        }\n        if (count > 1) observeInterior(steps, count);\n    }\n\n    DSPARK_NOINLINE void observeInterior(const std::uint64_t* steps, size_t count) noexcept\n    {\n        const std::uint64_t last = steps[count - 1];\n        for (size_t i = 0; i + 1 < count; ++i)\n            if (steps[i] != last)\n            {\n                steadyInc_ = -1.0;\n                break;\n            }\n    }"
+      "     *         A negative key restarts the count at the next crossing. */",
+      "     *         A nonpositive key cannot match a crossing. */"
+    ],
+    [
+      "        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;",
+      "        // A stopped step cannot itself reach a crossing. Remember zero\n        // whenever the pitch changed, including a change back to rest.\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyInc_ = std::bit_cast<Phase>(key == step ? key : std::uint64_t(0));"
     ]
   ],
   "gate": [
     [
-      "    template <Waveform W>\n    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {\n        observeTableStep();",
-      "    template <Waveform W, bool Observed = false>\n    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {\n        if constexpr (!Observed) observeTableStep();"
+      "phaseInc_ == steadyInc_ && pulseWidth_ == steadyWidth_ && steadyNeed_ == kNeverSteady",
+      "phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady"
     ],
     [
-      "        return tableSample<W>();\n    }",
-      "        return tableSample<W, true>();\n    }"
+      "        steadyWidth_ = pulseWidth_;\n        steadyCrossings_ = 0;",
+      "        steadyCrossings_ = 0;"
     ],
     [
-      "        observeTableSpan(steps, count);",
-      "        observeTableSpan<true>(steps, count);"
+      "        if (phaseInc_ != steadyInc_ || pulseWidth_ != steadyWidth_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyWidth_ = pulseWidth_;",
+      "        // A width change has already invalidated the pitch in setPulseWidth().\n        if (phaseInc_ != steadyInc_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;"
     ],
     [
-      "                    observeTableSpan(du, k + 1);",
-      "                    observeTableSpan<true>(du, k + 1);"
-    ],
-    [
-      "    DSPARK_OSC_INLINE void observeTableSpan(",
-      "    template <bool Crossing = false>\n    DSPARK_OSC_INLINE void observeTableSpan("
-    ],
-    [
-      "        if (phaseInc_ != steadyInc_)\n        {\n            steadyInc_ = -1.0;\n            return;\n        }",
-      "        if (phaseInc_ != steadyInc_)\n        {\n            // At a crossing the counter itself will latch a different step.\n            if constexpr (!Crossing) steadyInc_ = -1.0;\n            return;\n        }"
+      "    Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.\n    T        steadyWidth_ = T(-1);",
+      "    Phase    steadyInc_  = -1.0;     ///< The increment the crossings were counted for.\n    [[maybe_unused]] T steadyPad_ = T(-1);"
     ]
   ],
   "whole": [
     [
-      "    /** @brief A pitch can leave and return to the same value between\n     *         discontinuities. A single rendered step at another pitch\n     *         ends the current run, even if the next edge is at the old one.\n     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;\n    }\n\n    /** @brief Check all steps since the last crossing or piece boundary.\n     *         The last pitch is already in phaseInc_. Only a match there\n     *         can require checking any of the preceding steps. */\n    DSPARK_OSC_INLINE void observeTableSpan(const std::uint64_t* steps, size_t count) noexcept\n    {\n        if (phaseInc_ != steadyInc_)\n        {\n            steadyInc_ = -1.0;\n            return;\n        }\n        const std::uint64_t last = steps[count - 1];\n        for (size_t i = 0; i + 1 < count; ++i)\n            if (steps[i] != last)\n            {\n                steadyInc_ = -1.0;\n                break;\n            }\n    }",
-      "    /** @brief A pitch can leave and return to the same value between\n     *         discontinuities. A single rendered step at another pitch\n     *         ends the current run, even if the next edge is at the old one.\n     *         A negative key restarts the count at the next crossing. */\n    DSPARK_OSC_INLINE void observeTableStep() noexcept\n    {\n        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;\n    }\n\n    /** @brief Check all steps since the last crossing or piece boundary.\n     *         The last pitch is already in phaseInc_. Only a match there\n     *         can require checking any of the preceding steps. */\n    DSPARK_OSC_INLINE void observeTableSpan(const std::uint64_t* steps, size_t count) noexcept\n    {\n        if (phaseInc_ != steadyInc_)\n        {\n            steadyInc_ = -1.0;\n            return;\n        }\n        if (count > 1) observeInterior(steps, count);\n    }\n\n    DSPARK_NOINLINE void observeInterior(const std::uint64_t* steps, size_t count) noexcept\n    {\n        const std::uint64_t last = steps[count - 1];\n        for (size_t i = 0; i + 1 < count; ++i)\n            if (steps[i] != last)\n            {\n                steadyInc_ = -1.0;\n                break;\n            }\n    }"
+      "     *         A negative key restarts the count at the next crossing. */",
+      "     *         A nonpositive key cannot match a crossing. */"
     ],
     [
-      "    template <Waveform W>\n    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {\n        observeTableStep();",
-      "    template <Waveform W, bool Observed = false>\n    [[nodiscard]] DSPARK_OSC_OUTLINE DSPARK_OSC_GNU_INLINE T tableSample() noexcept\n    {\n        if constexpr (!Observed) observeTableStep();"
+      "        if (phaseInc_ != steadyInc_) steadyInc_ = -1.0;",
+      "        // A stopped step cannot itself reach a crossing. Remember zero\n        // whenever the pitch changed, including a change back to rest.\n        const auto key = std::bit_cast<std::uint64_t>(steadyInc_);\n        const auto step = std::bit_cast<std::uint64_t>(phaseInc_);\n        steadyInc_ = std::bit_cast<Phase>(key == step ? key : std::uint64_t(0));"
     ],
     [
-      "        return tableSample<W>();\n    }",
-      "        return tableSample<W, true>();\n    }"
+      "phaseInc_ == steadyInc_ && pulseWidth_ == steadyWidth_ && steadyNeed_ == kNeverSteady",
+      "phaseInc_ == steadyInc_ && steadyNeed_ == kNeverSteady"
     ],
     [
-      "        observeTableSpan(steps, count);",
-      "        observeTableSpan<true>(steps, count);"
+      "        steadyWidth_ = pulseWidth_;\n        steadyCrossings_ = 0;",
+      "        steadyCrossings_ = 0;"
     ],
     [
-      "                    observeTableSpan(du, k + 1);",
-      "                    observeTableSpan<true>(du, k + 1);"
+      "        if (phaseInc_ != steadyInc_ || pulseWidth_ != steadyWidth_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;\n            steadyWidth_ = pulseWidth_;",
+      "        // A width change has already invalidated the pitch in setPulseWidth().\n        if (phaseInc_ != steadyInc_) [[unlikely]]\n        {\n            steadyInc_ = phaseInc_;"
     ],
     [
-      "    DSPARK_OSC_INLINE void observeTableSpan(",
-      "    template <bool Crossing = false>\n    DSPARK_OSC_INLINE void observeTableSpan("
+      "    Phase    steadyInc_  = -1.0;     ///< The increment and the width they were counted for.\n    T        steadyWidth_ = T(-1);",
+      "    Phase    steadyInc_  = -1.0;     ///< The increment the crossings were counted for.\n    [[maybe_unused]] T steadyPad_ = T(-1);"
+    ]
+  ],
+  "prior": [
+    [
+      "        if (!quietTableBlock(out, n)) renderMinBlepBlock(out, n);\n        else if (n != 0) observeTableStep();",
+      "        if (!quietTableBlock(out, n)) renderMinBlepBlock(out, n);"
     ],
     [
-      "        if (phaseInc_ != steadyInc_)\n        {\n            steadyInc_ = -1.0;\n            return;\n        }",
-      "        if (phaseInc_ != steadyInc_)\n        {\n            // At a crossing the counter itself will latch a different step.\n            if constexpr (!Crossing) steadyInc_ = -1.0;\n            return;\n        }"
+      "    void renderMinBlepBlock(T* out, size_t n) noexcept\n    {\n        if (n != 0) observeTableStep();",
+      "    void renderMinBlepBlock(T* out, size_t n) noexcept\n    {"
+    ],
+    [
+      "        if (path == kPathTable)\n        {\n",
+      "        if (path == kPathTable)\n        {\n            if (numSamples != 0) observeTableStep();\n"
     ]
   ]
 }

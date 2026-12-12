@@ -10,7 +10,7 @@ passes, layouts = map(int, sys.argv[2:])
 one = kind == "one"
 assert kind in ("one", "census") and passes >= 2 and layouts >= 2
 source = Path("ones.txt" if one else "rows.txt")
-families = ("main", "mainc", "tgt", "cold", "gate", "whole")
+families = ("main", "mainc", "tgt", "cold", "gate", "whole", "prior")
 expected = {f + suffix for f in families for suffix in ("", "2", "3", "4")[:layouts]}
 pitch = {110, 440, 880, 1760, 2640, 3520, 5280, 7040, 10560, 11900, 14080, 375, 750, 1500, 3000, 6000, 12000}
 end = Counter()

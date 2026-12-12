@@ -740,8 +740,59 @@ struct TriangleCurve
         return evaluate<pitchDegree>(pitch[row] + (Decay ? pitchDegree + 1 : 0), x);
     }
 
+    // In the moving block the integer step is already available.
+    // Avoid waiting for its double-precision phase before locating the row.
+    template <bool Decay>
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase gridAt(std::uint64_t d, Phase inc) noexcept
+    {
+        constexpr int bits = std::countr_zero(static_cast<unsigned>(pitchScale));
+        const int row = std::min(static_cast<int>(d >> (52 - bits)), pitchScale / 2 - 1);
+        const Phase x = inc * pitchScale - (static_cast<Phase>(row) + 0.5);
+        return evaluate<pitchDegree>(pitch[row] + (Decay ? pitchDegree + 1 : 0), x);
+    }
+
+    // Find the least positive double d whose rounded quotient low / d
+    // is at most the specified harmonic. Recheck the two neighbours of
+    // the rounded inverse at setup, including the case of a tie.
+    static constexpr Phase firstAt(Phase low, Phase harmonic) noexcept
+    {
+        const Phase at = low / harmonic;
+        const auto bits = std::bit_cast<std::uint64_t>(at);
+        if (low / at > harmonic) return std::bit_cast<Phase>(bits + 1);
+        const Phase prior = std::bit_cast<Phase>(bits - 1);
+        return low / prior <= harmonic ? prior : at;
+    }
+
+    struct Band
+    {
+        Phase low, three, five, seven;
+    };
+
+    static constexpr Band bandFor(double rate) noexcept
+    {
+        const Phase low = rate <= 40000.0 ? 0.5 : 1.0 - 20000.0 / rate;
+        return {low, firstAt(low, 3.0), firstAt(low, 5.0), firstAt(low, 7.0)};
+    }
+
+    static DSPARK_OSC_INLINE Phase folded(Phase inc, const Band& band) noexcept
+    {
+        if (inc >= band.three) return 3.0 * inc;
+        if (inc >= band.five) return 5.0 * inc;
+        if (inc >= band.seven) return 7.0 * inc;
+        const auto first = static_cast<std::int64_t>(std::ceil(band.low / inc));
+        return static_cast<Phase>(first | 1) * inc;
+    }
+
     // Only the first negative lobe contributes to the mix. The stored
     // coefficients cover [11/16, 5/4] including the roots on both sides.
+#if DSPARK_FOLD
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase triangleBlendAt(Phase inc, const Band& band) noexcept
+    {
+        if (!(inc > 0.0 && inc < 0.5)) return 0.0;
+        const Phase low = band.low;
+        if (low + 2.0 * inc < 0.6875) return 0.0;
+        const Phase f = folded(inc, band);
+#else
     [[nodiscard]] static DSPARK_OSC_INLINE Phase triangleBlendAt(Phase inc, double sampleRate) noexcept
     {
         if (!(inc > 0.0 && inc < 0.5)) return 0.0;
@@ -749,6 +800,7 @@ struct TriangleCurve
         if (low + 2.0 * inc < 0.6875) return 0.0;
         const auto first = static_cast<std::int64_t>(std::ceil(low / inc));
         const Phase f = static_cast<Phase>(first | 1) * inc;
+#endif
         if (!(f > 0.7 && f <= 2.0 - low && f < 1.25)) return 0.0;
         const Phase t = f * weightScale;
         const int row = static_cast<int>(t);

@@ -585,6 +585,13 @@ public:
         if (harmonic_) leaveHarmonic(phaseInc_);
         invSampleRate_ = 1.0 / sampleRate;
         gridRate_ = invSampleRate_ * kGridUnits;
+#if DSPARK_FOLD
+        // Use the effective rate also used by the direct path. At
+        // extreme rates the lower bound is exactly 0.5 or exactly 1.
+        const double bandRate = sampleRate >= 40000.0 && sampleRate < 0x1p72
+                                  ? 1.0 / invSampleRate_ : sampleRate;
+        triBand_ = detail::TriangleCurve::bandFor(bandRate);
+#endif
         nyquist_ = static_cast<T>(sampleRate * 0.5);
         // Touch the shared minBLEP table here so its one-time FFT build runs
         // on the control thread, never inside the audio callback.
@@ -3109,7 +3116,11 @@ private:
             run += d;
             const std::uint64_t next = run & kMask;
             const Phase inc = phaseOf(d);
+#if DSPARK_STEP_KEY
+            norm = static_cast<T>(detail::TriangleCurve::gridAt<false>(d, inc));
+#else
             norm = static_cast<T>(detail::TriangleCurve::triangleCurveAt<false>(inc));
+#endif
             // Next to the wrap or to the half cycle (where two increments
             // are at most a sixteenth of a cycle, both by the phase within a
             // half).
@@ -3120,8 +3131,16 @@ private:
             Phase shape = 0.0;
             if (nearEdge) [[unlikely]]
             {
+#if DSPARK_STEP_KEY
+                const Phase ell = detail::TriangleCurve::gridAt<true>(d, inc);
+#else
                 const Phase ell = detail::TriangleCurve::triangleCurveAt<true>(inc);
+#endif
+#if DSPARK_FOLD
+                const Phase weight = detail::TriangleCurve::triangleBlendAt(inc, triBand_);
+#else
                 const Phase weight = detail::TriangleCurve::triangleBlendAt(inc, 1.0 / invSampleRate_);
+#endif
                 triangleCorners<false>(phaseOf(u & (kHalf - 1)), inc, phaseOf(lag),
                                        triangleKernel(inc, ell, weight),
                                        level, carry, raw, shape);
@@ -3206,7 +3225,11 @@ private:
                 const std::uint64_t next = run + d;
                 if (next >= limit) break;
                 const Phase inc = phaseOf(d);
+#if DSPARK_STEP_KEY
+                norm = static_cast<T>(detail::TriangleCurve::gridAt<false>(d, inc));
+#else
                 norm = static_cast<T>(detail::TriangleCurve::triangleCurveAt<false>(inc));
+#endif
                 T raw = level;
                 if constexpr (Pending) raw = level + slots[e - k];
                 out[e] = static_cast<T>(tri.step(inc, 1.0 - inc, static_cast<double>(raw))) * norm;
@@ -8267,7 +8290,11 @@ private:
         if (inc > 0.0 && inc < 1.0)
         {
             triEll_ = detail::TriangleCurve::triangleCurveAt<true>(inc);
+#if DSPARK_FOLD
+            triBlend_ = detail::TriangleCurve::triangleBlendAt(inc, triBand_);
+#else
             triBlend_ = detail::TriangleCurve::triangleBlendAt(inc, 1.0 / invSampleRate_);
+#endif
         }
         else
         {
@@ -8422,6 +8449,9 @@ private:
     /// taps a group moves along their row's slope alone are the same ones
     /// on both paths.
     alignas(32) std::array<T, kCorrHeadEnd + kCorrLen + kCorrMargin> corr_{};
+#if DSPARK_FOLD
+    detail::TriangleCurve::Band triBand_ = detail::TriangleCurve::bandFor(48000.0);
+#endif
 };
 
 } // namespace dspark

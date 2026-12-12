@@ -15,7 +15,7 @@ permissions:
 jobs:
   trial:
     if: inputs.part == 'trial'
-    name: Interval integral (${{ matrix.target }})
+    name: Harmonic bounds and phase rows (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -49,22 +49,24 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
+          mkdir cell
+          cp -R Core tests cell/
+          cp measure/Cell.h cell/Core/Oscillator.h
           for variant in old 1 2 3 4 5 6 7 8 9 10; do
-            inc=.
             case "$variant" in
-              old) inc=old; arc=0; series=3 ;;
-              1) arc=1; series=3 ;;
-              2) arc=1; series=5 ;;
-              3) arc=1; series=8 ;;
-              4) arc=1; series=1 ;;
-              5) arc=1; series=11 ;;
-              6) arc=3; series=3 ;;
-              7) arc=3; series=5 ;;
-              8) arc=3; series=8 ;;
-              9) arc=3; series=1 ;;
-              10) arc=3; series=11 ;;
+              old) inc=old; arc=0; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              1) inc=.; arc=1; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              2) inc=.; arc=1; series=3; key=1; fold=0; anchor=0; shift=43 ;;
+              3) inc=.; arc=1; series=3; key=0; fold=1; anchor=0; shift=43 ;;
+              4) inc=.; arc=1; series=3; key=1; fold=1; anchor=0; shift=43 ;;
+              5) inc=.; arc=3; series=8; key=0; fold=0; anchor=0; shift=43 ;;
+              6) inc=.; arc=3; series=8; key=1; fold=0; anchor=0; shift=43 ;;
+              7) inc=.; arc=3; series=8; key=0; fold=1; anchor=0; shift=43 ;;
+              8) inc=.; arc=3; series=8; key=1; fold=1; anchor=0; shift=43 ;;
+              9) inc=cell; arc=1; series=8; key=0; fold=0; anchor=1; shift=43 ;;
+              10) inc=cell; arc=3; series=8; key=0; fold=0; anchor=1; shift=41 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series"
+            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_STEP_KEY=$key -DDSPARK_FOLD=$fold -DDSPARK_ANCHOR=$anchor -DDSPARK_CELL_SHIFT=$shift -DDSPARK_BEND=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -89,6 +91,11 @@ jobs:
             # All other sample streams have to agree with the unmodified step paths.
             awk '/^GRID / && $7 != 3 || /^HOLD / && $7 != 2 || /^MIX / && $7 == 0 || /^UNCHANGED /' "rows$variant.txt" > "common$variant.txt"
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
+            awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
+            case "$variant" in
+              2|3|4) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
+              6|7|8) diff -u signals5.txt "signals$variant.txt" || status=1 ;;
+            esac
           done
           exit "$status"
       - name: Run generator tests across the combinations
@@ -107,6 +114,7 @@ jobs:
             args=$(cat "args$variant.txt")
             inc=.
             if [ "$variant" = old ]; then inc=old; fi
+            if [ "$variant" = 9 ] || [ "$variant" = 10 ]; then inc=cell; fi
             if [ "$CXX" = cl ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $args -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fe"test$variant.exe"
             else
@@ -126,7 +134,7 @@ jobs:
           exit "$status"
   baseline:
     if: inputs.part == 'baseline'
-    name: Interval integral (${{ matrix.target }})
+    name: Harmonic bounds and phase rows (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -160,22 +168,24 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
+          mkdir cell
+          cp -R Core tests cell/
+          cp measure/Cell.h cell/Core/Oscillator.h
           for variant in old 1 2 3 4 5 6 7 8 9 10; do
-            inc=.
             case "$variant" in
-              old) inc=old; arc=0; series=3 ;;
-              1) arc=1; series=3 ;;
-              2) arc=1; series=5 ;;
-              3) arc=1; series=8 ;;
-              4) arc=1; series=1 ;;
-              5) arc=1; series=11 ;;
-              6) arc=3; series=3 ;;
-              7) arc=3; series=5 ;;
-              8) arc=3; series=8 ;;
-              9) arc=3; series=1 ;;
-              10) arc=3; series=11 ;;
+              old) inc=old; arc=0; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              1) inc=.; arc=1; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              2) inc=.; arc=1; series=3; key=1; fold=0; anchor=0; shift=43 ;;
+              3) inc=.; arc=1; series=3; key=0; fold=1; anchor=0; shift=43 ;;
+              4) inc=.; arc=1; series=3; key=1; fold=1; anchor=0; shift=43 ;;
+              5) inc=.; arc=3; series=8; key=0; fold=0; anchor=0; shift=43 ;;
+              6) inc=.; arc=3; series=8; key=1; fold=0; anchor=0; shift=43 ;;
+              7) inc=.; arc=3; series=8; key=0; fold=1; anchor=0; shift=43 ;;
+              8) inc=.; arc=3; series=8; key=1; fold=1; anchor=0; shift=43 ;;
+              9) inc=cell; arc=1; series=8; key=0; fold=0; anchor=1; shift=43 ;;
+              10) inc=cell; arc=3; series=8; key=0; fold=0; anchor=1; shift=41 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series"
+            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_STEP_KEY=$key -DDSPARK_FOLD=$fold -DDSPARK_ANCHOR=$anchor -DDSPARK_CELL_SHIFT=$shift -DDSPARK_BEND=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -200,6 +210,11 @@ jobs:
             # All other sample streams have to agree with the unmodified step paths.
             awk '/^GRID / && $7 != 3 || /^HOLD / && $7 != 2 || /^MIX / && $7 == 0 || /^UNCHANGED /' "rows$variant.txt" > "common$variant.txt"
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
+            awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
+            case "$variant" in
+              2|3|4) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
+              6|7|8) diff -u signals5.txt "signals$variant.txt" || status=1 ;;
+            esac
           done
           exit "$status"
       - name: Run generator tests across the combinations
@@ -218,6 +233,7 @@ jobs:
             args=$(cat "args$variant.txt")
             inc=.
             if [ "$variant" = old ]; then inc=old; fi
+            if [ "$variant" = 9 ] || [ "$variant" = 10 ]; then inc=cell; fi
             if [ "$CXX" = cl ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $args -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fe"test$variant.exe"
             else
@@ -237,7 +253,7 @@ jobs:
           exit "$status"
   portable:
     if: inputs.part == 'portable'
-    name: Interval integral (${{ matrix.target }})
+    name: Harmonic bounds and phase rows (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -272,22 +288,24 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
+          mkdir cell
+          cp -R Core tests cell/
+          cp measure/Cell.h cell/Core/Oscillator.h
           for variant in old 1 2 3 4 5 6 7 8 9 10; do
-            inc=.
             case "$variant" in
-              old) inc=old; arc=0; series=3 ;;
-              1) arc=1; series=3 ;;
-              2) arc=1; series=5 ;;
-              3) arc=1; series=8 ;;
-              4) arc=1; series=1 ;;
-              5) arc=1; series=11 ;;
-              6) arc=3; series=3 ;;
-              7) arc=3; series=5 ;;
-              8) arc=3; series=8 ;;
-              9) arc=3; series=1 ;;
-              10) arc=3; series=11 ;;
+              old) inc=old; arc=0; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              1) inc=.; arc=1; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              2) inc=.; arc=1; series=3; key=1; fold=0; anchor=0; shift=43 ;;
+              3) inc=.; arc=1; series=3; key=0; fold=1; anchor=0; shift=43 ;;
+              4) inc=.; arc=1; series=3; key=1; fold=1; anchor=0; shift=43 ;;
+              5) inc=.; arc=3; series=8; key=0; fold=0; anchor=0; shift=43 ;;
+              6) inc=.; arc=3; series=8; key=1; fold=0; anchor=0; shift=43 ;;
+              7) inc=.; arc=3; series=8; key=0; fold=1; anchor=0; shift=43 ;;
+              8) inc=.; arc=3; series=8; key=1; fold=1; anchor=0; shift=43 ;;
+              9) inc=cell; arc=1; series=8; key=0; fold=0; anchor=1; shift=43 ;;
+              10) inc=cell; arc=3; series=8; key=0; fold=0; anchor=1; shift=41 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series"
+            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_STEP_KEY=$key -DDSPARK_FOLD=$fold -DDSPARK_ANCHOR=$anchor -DDSPARK_CELL_SHIFT=$shift -DDSPARK_BEND=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -312,6 +330,11 @@ jobs:
             # All other sample streams have to agree with the unmodified step paths.
             awk '/^GRID / && $7 != 3 || /^HOLD / && $7 != 2 || /^MIX / && $7 == 0 || /^UNCHANGED /' "rows$variant.txt" > "common$variant.txt"
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
+            awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
+            case "$variant" in
+              2|3|4) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
+              6|7|8) diff -u signals5.txt "signals$variant.txt" || status=1 ;;
+            esac
           done
           exit "$status"
       - name: Run generator tests across the combinations
@@ -330,6 +353,7 @@ jobs:
             args=$(cat "args$variant.txt")
             inc=.
             if [ "$variant" = old ]; then inc=old; fi
+            if [ "$variant" = 9 ] || [ "$variant" = 10 ]; then inc=cell; fi
             if [ "$CXX" = cl ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $args -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fe"test$variant.exe"
             else
@@ -349,7 +373,7 @@ jobs:
           exit "$status"
   mac:
     if: inputs.part == 'mac'
-    name: Interval integral (${{ matrix.target }})
+    name: Harmonic bounds and phase rows (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 120
@@ -382,22 +406,24 @@ jobs:
           FLAGS: ${{ matrix.options }}
         run: |
           set -eu
+          mkdir cell
+          cp -R Core tests cell/
+          cp measure/Cell.h cell/Core/Oscillator.h
           for variant in old 1 2 3 4 5 6 7 8 9 10; do
-            inc=.
             case "$variant" in
-              old) inc=old; arc=0; series=3 ;;
-              1) arc=1; series=3 ;;
-              2) arc=1; series=5 ;;
-              3) arc=1; series=8 ;;
-              4) arc=1; series=1 ;;
-              5) arc=1; series=11 ;;
-              6) arc=3; series=3 ;;
-              7) arc=3; series=5 ;;
-              8) arc=3; series=8 ;;
-              9) arc=3; series=1 ;;
-              10) arc=3; series=11 ;;
+              old) inc=old; arc=0; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              1) inc=.; arc=1; series=3; key=0; fold=0; anchor=0; shift=43 ;;
+              2) inc=.; arc=1; series=3; key=1; fold=0; anchor=0; shift=43 ;;
+              3) inc=.; arc=1; series=3; key=0; fold=1; anchor=0; shift=43 ;;
+              4) inc=.; arc=1; series=3; key=1; fold=1; anchor=0; shift=43 ;;
+              5) inc=.; arc=3; series=8; key=0; fold=0; anchor=0; shift=43 ;;
+              6) inc=.; arc=3; series=8; key=1; fold=0; anchor=0; shift=43 ;;
+              7) inc=.; arc=3; series=8; key=0; fold=1; anchor=0; shift=43 ;;
+              8) inc=.; arc=3; series=8; key=1; fold=1; anchor=0; shift=43 ;;
+              9) inc=cell; arc=1; series=8; key=0; fold=0; anchor=1; shift=43 ;;
+              10) inc=cell; arc=3; series=8; key=0; fold=0; anchor=1; shift=41 ;;
             esac
-            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series"
+            args="-DDSPARK_ARC_MODE=$arc -DDSPARK_SERIES=$series -DDSPARK_STEP_KEY=$key -DDSPARK_FOLD=$fold -DDSPARK_ANCHOR=$anchor -DDSPARK_CELL_SHIFT=$shift -DDSPARK_BEND=0"
             echo "$variant $args"
             printf '%s\n' "$args" > "args$variant.txt"
             if [ "$CXX" = cl ]; then
@@ -422,6 +448,11 @@ jobs:
             # All other sample streams have to agree with the unmodified step paths.
             awk '/^GRID / && $7 != 3 || /^HOLD / && $7 != 2 || /^MIX / && $7 == 0 || /^UNCHANGED /' "rows$variant.txt" > "common$variant.txt"
             if [ "$variant" != old ]; then diff -u commonold.txt "common$variant.txt" || status=1; fi
+            awk '/^SIZE / && ($3 > 1536 || $5 > 2624) {exit 1} !/^SIZE /' "rows$variant.txt" > "signals$variant.txt" || status=1
+            case "$variant" in
+              2|3|4) diff -u signals1.txt "signals$variant.txt" || status=1 ;;
+              6|7|8) diff -u signals5.txt "signals$variant.txt" || status=1 ;;
+            esac
           done
           exit "$status"
       - name: Run generator tests across the combinations
@@ -440,6 +471,7 @@ jobs:
             args=$(cat "args$variant.txt")
             inc=.
             if [ "$variant" = old ]; then inc=old; fi
+            if [ "$variant" = 9 ] || [ "$variant" = 10 ]; then inc=cell; fi
             if [ "$CXX" = cl ]; then
               cl -nologo -std:c++20 -EHsc -O2 -bigobj -W4 -WX -wd4324 $args -I "$inc" "$inc/tests/main.cpp" "$inc/tests/TestCoreGenerators.cpp" -Fe"test$variant.exe"
             else

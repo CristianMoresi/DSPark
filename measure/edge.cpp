@@ -417,8 +417,47 @@ bool check()
 }
 } // namespace sweep
 
+#if DSPARK_ARC_MODE != 0 && !DSPARK_ANCHOR
+namespace frequency_test {
+using Curve = dspark::detail::TriangleCurve;
+using U = std::uint64_t;
+bool check() {
+    U comparisons = 0, differences = 0;
+    for (U j = 0; j < 65536; ++j) {
+        const double rate = j < 4 ? (j == 0 ? 40000.0 : j == 1 ? 44100.0 : j == 2 ? 48000.0 : 96000.0)
+                                  : 32000.0 + static_cast<double>(j) * 13.193417;
+        const double inverse = 1.0 / rate;
+        const auto band = Curve::bandFor(1.0 / inverse);
+        for (const int k : {3, 5, 7, 9, 11}) {
+            const U center = std::bit_cast<U>(band.low / k);
+            for (U bits = center - 3; bits <= center + 3; ++bits) {
+                const double d = std::bit_cast<double>(bits);
+                const auto harmonic = static_cast<std::int64_t>(std::ceil(band.low / d)) | 1;
+                const double target = static_cast<double>(harmonic) * d;
+                differences += target != Curve::folded(d, band);
+                ++comparisons;
+            }
+        }
+        const U random = (j * 0x7f4a7c159e3779b9ULL) & ((U(1) << 51) - 1);
+        for (const U step : {random, U(1) << 51, U(1), U(j % 256) << 43}) {
+            const double d = static_cast<double>(step) * 0x1p-52;
+            differences += Curve::triangleCurveAt<false>(d) != Curve::gridAt<false>(step, d);
+            differences += Curve::triangleCurveAt<true>(d) != Curve::gridAt<true>(step, d);
+            comparisons += 2;
+        }
+    }
+    std::printf("BOUNDARY %llu differences %llu\n", static_cast<unsigned long long>(comparisons),
+                static_cast<unsigned long long>(differences));
+    return differences == 0;
+}
+} // namespace frequency_test
+#endif
+
 int main()
 {
+#if DSPARK_ARC_MODE != 0 && !DSPARK_ANCHOR
+    if (!frequency_test::check()) return 2;
+#endif
     const bool wide = dspark::simd::isRuntimeDispatchActive();
     for (int set = 0; set <= int(wide); ++set)
     {

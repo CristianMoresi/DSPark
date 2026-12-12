@@ -112,7 +112,7 @@ jobs:
       matrix:
         march: ["${{ endsWith(inputs.part, '-v3') && '-march=x86-64-v3' || '-march=x86-64' }}"]
     env:
-      RAMP_SETS: none
+      RAMP_SETS: disabled
       REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
       REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
       REF_LD: c3RtbGli
@@ -236,7 +236,7 @@ jobs:
     continue-on-error: true
     timeout-minutes: 355
     env:
-      RAMP_SETS: none
+      RAMP_SETS: disabled
       REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
       REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
       REF_LD: c3RtbGli
@@ -364,7 +364,7 @@ jobs:
     continue-on-error: true
     timeout-minutes: 355
     env:
-      RAMP_SETS: none
+      RAMP_SETS: disabled
       REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
       REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
       REF_LD: c3RtbGli
@@ -488,7 +488,7 @@ jobs:
     continue-on-error: true
     timeout-minutes: 355
     env:
-      RAMP_SETS: none
+      RAMP_SETS: disabled
       REF_A: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL2V1cm9yYWNr
       REF_L: aHR0cHM6Ly9naXRodWIuY29tL3BpY2hlbmV0dGVzL3N0bWxpYg==
       REF_LD: c3RtbGli

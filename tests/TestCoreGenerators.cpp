@@ -4034,6 +4034,54 @@ DSPARK_TEST(Oscillator_stopped_linear_triangle_avoids_division_by_zero)
     EXPECT_EQ(bad, 0L);
 }
 
+namespace {
+// At 65536 Hz, 0.375 Hz moves the phase by exactly 3/8 of a cycle
+// in 65536 samples. Put each corner at that boundary, then move it
+// slightly to either side. Check the first samples after the corner too.
+template <typename T>
+long lineRampBoundaryErrors()
+{
+    using O = Oscillator<T>;
+    std::vector<T> out(65536 + 3);
+    long bad = 0;
+    for (T phase : { T(0.125), T(0.625) })
+        for (T pitch : { T(0.375 - 0x1p-24), T(0.375), T(0.375 + 0x1p-24) })
+        {
+            O single, block;
+            for (auto* osc : { &single, &block })
+            {
+                osc->prepare(65536.0);
+                osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                osc->setWaveform(O::Waveform::Triangle);
+                osc->setTriangleShape(O::TriangleShape::Linear);
+                osc->setFrequency(pitch);
+                osc->setPhase(phase);
+            }
+            block.processBlock(out.data(), out.size());
+            for (T value : out)
+                if (sampleBits(value) != sampleBits(single.getNextSample())) ++bad;
+            if (sampleBits(single.getPhase()) != sampleBits(block.getPhase())) ++bad;
+            if (sampleBits(single.getNextSample()) != sampleBits(block.getNextSample())) ++bad;
+        }
+    return bad;
+}
+} // namespace
+
+DSPARK_TEST(Oscillator_linear_triangle_ramps_cross_long_block_boundaries)
+{
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        bad += lineRampBoundaryErrors<float>();
+        bad += lineRampBoundaryErrors<double>();
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::printf("  long linear triangle ramps, %ld differences\n", bad);
+    EXPECT_EQ(bad, 0L);
+}
+
 // A waveform that has held its pitch is written as the sum of its harmonics
 // (Oscillator::enterHarmonic()), each the ideal waveform's times the
 // correction kernel's response: the same samples as the correction table

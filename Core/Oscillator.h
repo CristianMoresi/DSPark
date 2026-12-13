@@ -153,6 +153,17 @@
 #if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__) && defined(DSPARK_SIMD_NEON)
   #define DSPARK_OSC_NEON_LIMITS 1
 #endif
+// Clang on x64 can evaluate the linear triangle's reciprocal even at
+// zero pitch. The AVX2 build reuses the guarded period and keeps the
+// table loop out of the one-sample path. The baseline build counts
+// samples in bounded spans and divides only at a corner.
+#if defined(__clang__) && defined(__x86_64__) && !defined(_MSC_VER)
+  #if defined(__AVX2__) && defined(__FMA__)
+    #define DSPARK_OSC_LINE_PERIOD 1
+  #else
+    #define DSPARK_OSC_LINE_SPAN 1
+  #endif
+#endif
 // The four-lane kernels can check a whole block without scalar extrema.
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__) && defined(DSPARK_SIMD_SSE2)
   #define DSPARK_OSC_AVX2_LIMITS 1
@@ -6225,9 +6236,24 @@ private:
     {
         if (antiAliasing_ == AntiAliasing::PolyBLEP)
         {
+#if defined(DSPARK_OSC_LINE_PERIOD)
+            if (n == 1)
+            {
+                out[0] = linePlainSample();
+                return;
+            }
+#endif
             renderLinePoly(out, n);
             return;
         }
+#if defined(DSPARK_OSC_LINE_PERIOD)
+        renderLineTable(out, n);
+    }
+
+    /** @brief Render a held linear triangle with table corrections. */
+    DSPARK_NOINLINE void renderLineTable(T* out, size_t n) noexcept
+    {
+#endif
         size_t i = 0;
         while (i < n)
         {
@@ -6323,6 +6349,13 @@ private:
      */
     DSPARK_NOINLINE void renderLinePoly(T* out, size_t n) noexcept
     {
+#if defined(DSPARK_OSC_LINE_SPAN)
+        if (n == 1)
+        {
+            out[0] = linePlainSample();
+            return;
+        }
+#endif
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         constexpr std::uint64_t kHalf = kCycleUnits / 2;
         const Phase inc = phaseInc_;
@@ -6335,7 +6368,19 @@ private:
         }
         // The windows' reach in units (none where polyBlep() corrects none).
         const std::uint64_t reach = (du >= kLeastWhole) ? du : 0;
+#if defined(DSPARK_OSC_LINE_PERIOD)
+        // The cached period is zero at rest. The phase grid makes
+        // scaling it by 2^-52 exact for every nonzero increment.
+        const Phase perUnit = samplesPerCycle() * (1.0 / kGridUnits);
+#elif defined(DSPARK_OSC_LINE_SPAN)
+        if (du == 0)
+        {
+            std::fill_n(out, n, static_cast<T>(lineNaive(phaseOf(u))));
+            return;
+        }
+#else
         const Phase perUnit = (du != 0) ? 1.0 / static_cast<Phase>(static_cast<std::int64_t>(du)) : 0.0;
+#endif
         size_t i = 0;
         while (i < n)
         {
@@ -6349,6 +6394,13 @@ private:
             }
             // The samples from this one on whose units stay at or below
             // half less the reach: the least s with r + s du beyond it.
+#if defined(DSPARK_OSC_LINE_SPAN)
+            // Below kLineCarryUnits, du is less than 2^48. The last
+            // offset of a piece of up to 2^16 samples fits in 64 bits.
+            const std::uint64_t room = kHalf - reach - r;
+            std::uint64_t m = std::min<size_t>(n - i, 65536);
+            if ((m - 1) * du > room) m = room / du + 1;
+#else
             std::uint64_t m = n - i;
             if (du != 0)
             {
@@ -6358,6 +6410,7 @@ private:
                 while (s * du <= room) ++s;
                 m = std::min<std::uint64_t>(m, s);
             }
+#endif
             const auto count = static_cast<int>(m);
             const Phase ph = phaseOf(u);
             const Phase v0 = (u < kHalf) ? 4.0 * ph - 1.0 : 3.0 - 4.0 * ph;
@@ -8094,6 +8147,8 @@ private:
 #undef DSPARK_OSC_X86_KERNELS
 #undef DSPARK_OSC_APPLE_KERNELS
 #undef DSPARK_OSC_NEON_LIMITS
+#undef DSPARK_OSC_LINE_PERIOD
+#undef DSPARK_OSC_LINE_SPAN
 #undef DSPARK_OSC_AVX2_LIMITS
 #undef DSPARK_OSC_STEPS_OUTLINE
 #undef DSPARK_OSC_BLOCKS_INLINE

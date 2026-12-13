@@ -1259,6 +1259,40 @@ DSPARK_TEST(Oscillator_polyblep_mode_stays_within_unit_range)
     }
 }
 
+namespace {
+
+template <typename T>
+bool checkMinBlepFirstUse()
+{
+    int flags = 0;
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+    std::fenv_t saved{};
+    if (std::feholdexcept(&saved) != 0) return false;
+#endif
+    const auto& table = MinBlepTable<T>::instance();
+    double re = 0.0, im = 0.0;
+    table.response(0.0, re, im);
+#if defined(FE_INVALID) && defined(FE_DIVBYZERO) && defined(FE_OVERFLOW)
+    flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+    if (std::fesetenv(&saved) != 0) return false;
+#endif
+    std::cout << "  table, sample bytes " << sizeof(T) << ", flags " << flags
+              << ", DC error " << re - 1.0 << ", imaginary " << im << "\n";
+    return flags == 0 && std::abs(re - 1.0) < 1e-12 && im == 0.0;
+}
+
+} // namespace
+
+// CTest also runs this case in a fresh process. Earlier oscillator tests
+// can already have built both tables when the full suite reaches it.
+DSPARK_TEST(MinBlepTable_first_use_has_a_finite_DC_response)
+{
+    const bool floatOk = checkMinBlepFirstUse<float>();
+    const bool doubleOk = checkMinBlepFirstUse<double>();
+    EXPECT_TRUE(floatOk);
+    EXPECT_TRUE(doubleOk);
+}
+
 DSPARK_TEST(MinBlepTable_residual_shape)
 {
     const auto& tab = MinBlepTable<float>::instance();

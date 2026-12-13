@@ -113,6 +113,7 @@ endforeach()
 
 add_test(NAME suite         COMMAND dspark_tests
          WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME minblep_first_use COMMAND dspark_tests --prefix MinBlepTable_first_use_has_a_finite_DC_response)
 add_test(NAME alloc_failure COMMAND dspark_alloc_failure)
 add_test(NAME reverb_publication COMMAND dspark_reverb_publication)
 add_test(NAME smoke         COMMAND dspark_smoke)

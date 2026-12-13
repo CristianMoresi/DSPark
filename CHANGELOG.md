@@ -632,6 +632,9 @@ All notable user-facing changes to DSPark are documented here.
   rounding of `setFrequency()`. At a stop, the PolyBLEP pulse and analog
   triangle can finish an edge without dividing by zero. The same holds
   for pending corrections on the MinBLEP saw.
+- `Oscillator` avoids a floating-point division by zero in `processBlock()`
+  when a PolyBLEP linear triangle stops on x64 with Clang. It still plays
+  any incoming corner correction before holding the phase.
 - `WavetableBank`, `ResonanceSuppressor`, `Saturation` (exciter) and
   `PitchFollower`: the six loops over constant braced lists now run over
   named arrays or an index. One compiler (GCC 13 on arm64, GNU mode) was

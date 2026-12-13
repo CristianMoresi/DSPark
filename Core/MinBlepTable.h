@@ -866,15 +866,23 @@ private:
             cep[static_cast<size_t>(i)] = x[static_cast<size_t>(i)] / settle;
         fft.forward(cep.data(), spec.data());
         double piece[6][refined];
+        double dcWeight = 0.0;
         for (int p = 0; p < 6; ++p)
         {
             double unit[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
             unit[p] = 1.0;
             for (int s = 0; s < refined; ++s)
+            {
                 piece[p][s] = refine(unit, static_cast<double>(s) / refined);
+                dcWeight += piece[p][s] / refined;
+            }
         }
         response_.assign(static_cast<size_t>(2 * kResponseBins), 0.0);
-        for (int k = 0; k < kResponseBins; ++k)
+        // At DC the factor j theta / (1 - exp(-j theta)) tends to one.
+        // Start the quotient at bin one so even a speculative division
+        // has a nonzero denominator. The imaginary part at DC stays zero.
+        response_[0] = spec[0] * dcWeight;
+        for (int k = 1; k < kResponseBins; ++k)
         {
             const double theta = 2.0 * pi * static_cast<double>(k) / static_cast<double>(fftSize);
             // Sample p of the six is p - 2 coarse points from the interval's
@@ -888,7 +896,7 @@ private:
                     ki += piece[p][s] * std::sin(angle) / refined;
                 }
             const double half = 0.5 * theta;
-            const double gain = (k == 0) ? 1.0 : half / std::sin(half);
+            const double gain = half / std::sin(half);
             const double dr = gain * std::cos(half), di = gain * std::sin(half);
             const double xr = spec[static_cast<size_t>(2 * k)], xi = spec[static_cast<size_t>(2 * k + 1)];
             const double ar = xr * dr - xi * di, ai = xr * di + xi * dr;

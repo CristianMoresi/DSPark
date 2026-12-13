@@ -943,7 +943,7 @@ def binding_errors(root: Path,
         cmake, re.S)
     if test_match is None:
         errors.append("VALIDATION_OUTER_BINDING_CTEST")
-    if len(re.findall(r"add_test\(NAME", cmake)) != 15:
+    if len(re.findall(r"add_test\(NAME", cmake)) != 16:
         errors.append("VALIDATION_OUTER_CTEST_LOCAL_CARDINALITY")
     root_cmake = (root / "CMakeLists.txt").read_text(encoding="ascii")
     if len(re.findall(r"add_test\(NAME", root_cmake)) != 2:

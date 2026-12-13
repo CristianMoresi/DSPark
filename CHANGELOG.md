@@ -621,6 +621,9 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `MinBlepTable` now evaluates the response at zero frequency separately.
+  Building a table for the first time could raise the invalid floating-point
+  exception on macOS even though the stored response was correct.
 - `Oscillator` keeps a saw or pulse's PolyBLEP correction across a change
   of the inactive triangle shape. Losing the second half of a correction
   could move the next sample by 0.25 at a pitch change. Changing the shape

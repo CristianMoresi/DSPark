@@ -215,17 +215,18 @@ inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<doub
 }
 
 #if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
-#if defined(DSPARK_OSC_AVX2_LIMITS)
-// The last phase before the wrap and the current phase are exact on
-// the grid. Subtract the width only after selecting the interval.
-template <bool Held>
-inline Vec<double, kVecWidth<double>>::V spanFall(Vec<double, kVecWidth<double>>::V q,
-                                                   Vec<double, kVecWidth<double>>::V edge,
-                                                   Vec<double, kVecWidth<double>>::V inc,
-                                                   Vec<double, kVecWidth<double>>::V in) noexcept
+#if defined(DSPARK_OSC_PULSE_AVX2)
+// A lane may hold the wrap (edge zero) or the falling edge. The phase
+// and step are exact on the grid. Subtract the edge after selecting
+// the interval so an off-grid width stays on the correct side.
+template <bool Held, int Width = kVecWidth<double>>
+inline typename Vec<double, Width>::V pulseResidual(typename Vec<double, Width>::V q,
+                                                   typename Vec<double, Width>::V edge,
+                                                   typename Vec<double, Width>::V inc,
+                                                   typename Vec<double, Width>::V in) noexcept
 {
-    using L = Vec<double, kVecWidth<double>>;
-    using V = L::V;
+    using L = Vec<double, Width>;
+    using V = typename L::V;
     const V one = L::set1(1.0);
     const V at = L::add(q, L::keep(L::lt(q, edge), one));
     const V top = L::sub(one, inc);
@@ -235,7 +236,7 @@ inline Vec<double, kVecWidth<double>>::V spanFall(Vec<double, kVecWidth<double>>
     {
         // A lane outside both intervals has distance at least inc.
         // Its value at the end of the incoming polynomial is zero.
-        const V t = _mm256_min_pd(one, L::div(distance, inc));
+        const V t = L::minNum(one, L::div(distance, inc));
         V square = L::mul(t, t);
         DSPARK_OSC_ROUNDED(square);
         const V after = L::sub(L::sub(L::add(t, t), square), one);
@@ -392,7 +393,7 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
                 const V raw = L::add(level, plainBlepOf(q, inc, top));
 #endif
 #if defined(DSPARK_OSC_AVX2_LIMITS)
-                return L::sub(L::sub(raw, spanFall<true>(q, edge, inc, inc)), off);
+                return L::sub(L::sub(raw, pulseResidual<true>(q, edge, inc, inc)), off);
 #elif defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
                 return L::sub(L::sub(raw, windowPulse<true>(q, edge, inc, inc)), off);
 #else
@@ -454,7 +455,7 @@ inline Vec<double, kVecWidth<double>>::V plainBlepStepValue(Vec<double, kVecWidt
                 const V raw = L::add(level, plainBlepStepOf(q, inc, top, in));
 #endif
 #if defined(DSPARK_OSC_AVX2_LIMITS)
-                return L::sub(L::sub(raw, spanFall<false>(q, edge, inc, in)), off);
+                return L::sub(L::sub(raw, pulseResidual<false>(q, edge, inc, in)), off);
 #elif defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
                 return L::sub(L::sub(raw, windowPulse<true>(q, edge, inc, in)), off);
 #else

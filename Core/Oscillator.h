@@ -1157,24 +1157,28 @@ private:
             if constexpr (std::is_same_v<T, double>)
             {
 #if defined(DSPARK_OSC_PULSE_AVX2)
-                Phase raw = (ph < width) ? 1.0 : -1.0;
+                const bool high = ph < width;
+                Phase raw = high ? 1.0 : -1.0;
                 if (inc < 1e-10) return raw - dc;
                 const Phase end = ph + inc;
                 DSPARK_OSC_ROUNDED(inc);
-                // A fall across a wrap needs the rising correction as well.
+                // If the fall is between this sample and a wrap inside
+                // the step, both edges need correction on the same side.
                 if (ph < inc) [[unlikely]]
                 {
                     raw += blepAfter(ph / inc);
+                    if (!high) return (raw - blepAfter((ph - width) / inc)) - dc;
                     if ((ph - inc) + 1.0 < width)
                         return (raw - blepAfter(((ph + 1.0) - width) / inc)) - dc;
                 }
                 else if (end > 1.0) [[unlikely]]
                 {
                     raw += blepAhead((end - 1.0) / inc);
+                    if (high) return (raw - blepAhead((end - width) / inc)) - dc;
                     if (end - 1.0 > width)
                         return (raw - blepAhead(((end - 1.0) - width) / inc)) - dc;
                 }
-                if (ph < width)
+                if (high)
                 {
                     if (end > width) raw -= blepAhead((end - width) / inc);
                 }

@@ -4484,19 +4484,20 @@ private:
         // into it (see movingReach()); the units stay aligned.
         alignas(32) std::uint64_t units[kMovingPiece + 4];
         std::uint64_t* const du = units + 4;
-        for (size_t m = 0; n != 0; n -= m, out += m, frequencies += m)
+        for (size_t i = 0; i < n; i += kMovingPiece)
         {
-            m = std::min(kMovingPiece, n);
+            const size_t m = std::min(kMovingPiece, n - i);
             const int count = static_cast<int>(m);
+            const T* f = frequencies + i;
             MovingRange range;
             du[-1] = movingReach(unitsOnGrid(inc));
-            if (!movingPieceTest(frequencies, count, scale, range, du) || range.low < kLeastWhole) [[unlikely]]
+            if (!movingPieceTest(f, count, scale, range, du) || range.low < kLeastWhole) [[unlikely]]
             {
-                movingPolySamples<W>(out, m, frequencies, u, freq, inc, p);
+                movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
                 continue;
             }
 #if defined(DSPARK_OSC_PULSE_SAVE_LAST)
-            if constexpr (W == Waveform::Square && std::is_same_v<T, double>) freq = frequencies[m - 1];
+            if constexpr (W == Waveform::Square && std::is_same_v<T, double>) freq = f[m - 1];
 #endif
 #if defined(DSPARK_OSC_PULSE_FRACTION)
             if ((W == Waveform::Saw || p.fallOnGrid || (std::is_same_v<T, double> && DSPARK_OSC_SHARED_QUOTIENT))
@@ -4504,15 +4505,15 @@ private:
 #else
             if ((W == Waveform::Saw || p.fallOnGrid) && movingCarries<W>(range.high))
 #endif
-                u = movingPolyCarry<W>(out, count, u, du, p);
+                u = movingPolyCarry<W>(out + i, count, u, du, p);
             else
-                u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out, count, u, du, p)
-                                                     : movingPolyRun<W>(out, count, u, du, p);
+                u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
+                                                     : movingPolyRun<W>(out + i, count, u, du, p);
             inc = phaseOf(du[m - 1]);
 #if defined(DSPARK_OSC_PULSE_SAVE_LAST)
-            if constexpr (W != Waveform::Square || !std::is_same_v<T, double>) freq = frequencies[m - 1];
+            if constexpr (W != Waveform::Square || !std::is_same_v<T, double>) freq = f[m - 1];
 #else
-            freq = frequencies[m - 1];
+            freq = f[m - 1];
 #endif
         }
         leaveMovingPoly(freq, inc, u);

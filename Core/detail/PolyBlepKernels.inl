@@ -165,6 +165,213 @@ inline typename Vec<double, W>::V plainBlepLanes(std::uint64_t u, const std::uin
 }
 #endif
 
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+// Between separated edges, at most one window contributes. Clamp
+// a negative departure to zero and keep the sign of the edge separate.
+inline Vec<double, kVecWidth<double>>::V separateLevel(Vec<double, kVecWidth<double>>::V q,
+                                                      Vec<double, kVecWidth<double>>::V edge,
+                                                      Vec<double, kVecWidth<double>>::V inc,
+                                                      Vec<double, kVecWidth<double>>::V level) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0), zero = L::set1(0.0);
+    const auto high = L::lt(q, edge);
+    const V left = L::keepNot(high, edge);
+    const V right = L::select(high, edge, one);
+    const V x = L::sub(q, left);
+    const V y = L::sub(L::add(q, inc), right);
+    const auto past = L::lt(x, inc);
+    const V t = L::div(L::select(past, x, L::maxNum(y, zero)), inc);
+    V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+    const V r = L::sub(L::sub(L::keep(past, L::add(t, t)), square), L::keep(past, one));
+    return L::madd(level, r, level);
+}
+
+#endif
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+// Between separated edges, at most one window contributes. Clamp
+// a negative departure to zero and keep the sign of the edge separate.
+inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<double>>::V q,
+                                                      Vec<double, kVecWidth<double>>::V edge,
+                                                      Vec<double, kVecWidth<double>>::V inc,
+                                                      Vec<double, kVecWidth<double>>::V in) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0), zero = L::set1(0.0);
+    const auto high = L::lt(q, edge);
+    const V left = L::keepNot(high, edge);
+    const V right = L::select(high, edge, one);
+    const V x = L::sub(q, left);
+    const V y = L::sub(L::add(q, inc), right);
+    const auto past = L::lt(x, in);
+    const V den = L::select(past, in, inc);
+    const V t = L::div(L::select(past, x, L::maxNum(y, zero)), den);
+    V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+    const V r = L::sub(L::sub(L::keep(past, L::add(t, t)), square), L::keep(past, one));
+    return L::negateUnless(high, r);
+}
+#else
+// The pulse interval containing q has a left and a right endpoint.
+// This path is used only when the two steps cannot reach both ends.
+// Test the arrival against the left end and departure against the right.
+inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<double>>::V q,
+                                                      Vec<double, kVecWidth<double>>::V edge,
+                                                      Vec<double, kVecWidth<double>>::V inc,
+                                                      Vec<double, kVecWidth<double>>::V in) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0);
+    const auto high = L::lt(q, edge);
+    const V left = L::keepNot(high, edge);
+    const V right = L::select(high, edge, one);
+    const V next = L::add(q, inc);
+    const auto past = L::lt(L::sub(q, in), left);
+    const auto before = L::lt(right, next);
+    const V den = L::select(past, in, inc);
+#if defined(DSPARK_SIMD_NEON) && defined(DSPARK_OSC_APPLE_KERNELS)
+    const V t = L::div(L::sub(q, L::select(past, left, right)), den);
+    const V after = vsubq_f64(vfmsq_f64(L::add(t, t), t, t), one);
+    const V ahead = L::add(L::add(vfmaq_f64(t, t, t), t), one);
+#else
+    const V num = L::sub(L::select(past, q, next), L::select(past, left, right));
+    const V t = L::div(num, den);
+    V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+    const V after = L::sub(L::sub(L::add(t, t), square), one);
+    const V ahead = square;
+#endif
+    const V r = L::sub(L::keep(past, after), L::keep(before, ahead));
+    return L::negateUnless(high, r);
+}
+#endif
+
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+// The last phase before the wrap and the current phase are exact on
+// the grid. Subtract the width only after selecting the interval.
+template <bool Held>
+inline Vec<double, kVecWidth<double>>::V spanFall(Vec<double, kVecWidth<double>>::V q,
+                                                   Vec<double, kVecWidth<double>>::V edge,
+                                                   Vec<double, kVecWidth<double>>::V inc,
+                                                   Vec<double, kVecWidth<double>>::V in) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0);
+    const V at = L::add(q, L::keep(L::lt(q, edge), one));
+    const V top = L::sub(one, inc);
+    const auto before = L::lt(edge, L::sub(at, top));
+    const V distance = L::sub(L::sub(at, L::keep(before, top)), edge);
+    if constexpr (Held)
+    {
+        // A lane outside both intervals has distance at least inc.
+        // Its value at the end of the incoming polynomial is zero.
+        const V t = _mm256_min_pd(one, L::div(distance, inc));
+        V square = L::mul(t, t);
+        DSPARK_OSC_ROUNDED(square);
+        const V after = L::sub(L::sub(L::add(t, t), square), one);
+        return L::select(before, square, after);
+    }
+    else
+    {
+        const auto past = L::lt(L::sub(at, edge), in);
+        const V t = L::div(distance, L::select(past, in, inc));
+        V square = L::mul(t, t);
+        DSPARK_OSC_ROUNDED(square);
+        const V after = L::sub(L::sub(L::add(t, t), square), one);
+        return L::select(past, after, L::keep(before, square));
+    }
+}
+#endif
+
+// Both the phase and the next step are multiples of 2^-52. Keep
+// the phase in [0,2) until the last subtraction so that a width
+// between grid points cannot move the edge across a sample.
+template <bool Fall>
+inline Vec<double, kVecWidth<double>>::V windowPulse(Vec<double, kVecWidth<double>>::V q,
+                                                      Vec<double, kVecWidth<double>>::V edge,
+                                                      Vec<double, kVecWidth<double>>::V inc,
+                                                      Vec<double, kVecWidth<double>>::V in) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0), zero = L::set1(0.0);
+    const V top = L::sub(one, inc);
+    const V at = Fall ? L::add(q, L::keep(L::lt(q, edge), one)) : q;
+    const V x = Fall ? L::sub(at, edge) : at;
+    const auto past = L::lt(x, in);
+#if defined(DSPARK_OSC_PULSE_MASK_STEP)
+    const V next = L::sub(at, L::keepNot(past, top));
+    const V y = Fall ? L::sub(next, edge) : next;
+    const V den = L::select(past, in, inc);
+    const V t = L::div(L::maxNum(zero, y), den);
+#else
+    const V next = L::sub(at, top);
+    const V y = Fall ? L::sub(next, edge) : next;
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+    const V den = L::select(past, in, inc);
+    const V t = L::div(L::select(past, x, L::maxNum(zero, y)), den);
+#else
+    const V den = L::select(past, in, inc);
+    const V t = L::div(L::maxNum(zero, L::select(past, x, y)), den);
+#endif
+#endif
+    V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+#if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+    // Multiplication by two is exact before the subtraction.
+    const V after = L::sub(L::msub(t, L::set1(2.0), square), one);
+    return L::select(past, after, square);
+#else
+    const V after = L::sub(L::sub(L::add(t, t), square), one);
+    return L::select(past, after, square);
+#endif
+}
+#endif
+#if !defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+
+// The first grid point on or after the fall is at g. Keep its
+// small distance from the edge separate until the side is known.
+// The fraction is in [0, 2^-52), so comparisons on the grid decide
+// the two windows. Equality at the upper end may add an exact zero.
+inline Vec<double, kVecWidth<double>>::V fallingResidualOf(Vec<double, kVecWidth<double>>::V q,
+                                                         Vec<double, kVecWidth<double>>::V edge,
+                                                         Vec<double, kVecWidth<double>>::V inc,
+                                                         Vec<double, kVecWidth<double>>::V in) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0), zero = L::set1(0.0);
+    const V nearest = L::sub(L::add(one, edge), one);
+    const V g = L::add(nearest, L::keep(L::lt(nearest, edge), L::set1(0x1p-52)));
+    const V shift = L::select(L::lt(q, edge), L::sub(one, g), L::sub(zero, g));
+    const V top = L::sub(one, inc);
+    const V h = L::add(q, shift);
+    const V fraction = L::sub(g, edge);
+    const auto past = L::lt(h, in);
+    const auto before = L::le(top, h);
+    const V den = L::select(past, in, inc);
+#if defined(DSPARK_SIMD_NEON) && defined(DSPARK_OSC_APPLE_KERNELS)
+    const V d = L::add(L::sub(h, L::keep(before, one)), fraction);
+    const V t = L::div(d, den);
+    const V after = vsubq_f64(vfmsq_f64(L::add(t, t), t, t), one);
+    const V ahead = L::add(L::add(vfmaq_f64(t, t, t), t), one);
+#else
+    const V t = L::div(L::add(L::sub(h, L::keep(before, top)), fraction), den);
+    V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+    const V after = L::sub(L::sub(L::add(t, t), square), one);
+    const V ahead = square;
+#endif
+    return L::select(past, after, L::keep(before, ahead));
+}
+#endif
+
 /**
  * @brief One register of a PolyBLEP waveform at the phases `q`: Kind 0 the
  *        saw, 1 the pulse of the edge `edge` (its width) less `off`, 2 the
@@ -179,7 +386,7 @@ inline typename Vec<double, W>::V plainBlepLanes(std::uint64_t u, const std::uin
  * the level too). The wrap of the falling edge's phase subtracts 1 or 0,
  * which is the same sum.
  */
-template <int Kind>
+template <int Kind, typename Out>
 inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<double>>::V q, Vec<double, kVecWidth<double>>::V inc,
                                                         [[maybe_unused]] Vec<double, kVecWidth<double>>::V edge,
                                                         [[maybe_unused]] Vec<double, kVecWidth<double>>::V off) noexcept
@@ -195,18 +402,59 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
     else
     {
         const V level = L::select(L::lt(q, edge), one, L::set1(-1.0));
-        V half = L::add(q, L::sub(one, edge));
-        half = L::sub(half, L::keepNot(L::lt(half, one), one));
-        if constexpr (Kind == 1)
+        if constexpr (std::is_same_v<Out, double>)
         {
-            const V raw = L::add(level, plainBlepOf(q, inc, top));
-            return L::sub(L::sub(raw, plainBlepOf(half, inc, top)), off);
+            if constexpr (Kind == 2)
+            {
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+                return L::sub(separateLevel(q, edge, inc, level), off);
+#else
+                return L::sub(L::add(level, pulseBetween(q, edge, inc, inc)), off);
+#endif
+            }
+            else
+            {
+#if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+                if constexpr (Kind == 4)
+                {
+                    // A step ending or starting exactly on a boundary contributes
+                    // zero on its outer side. Compare unshifted grid points.
+                    const auto low = L::lt(edge, L::set1(0.5));
+                    const V left = L::keep(low, edge);
+                    const V right = L::select(low, one, edge);
+                    const auto active = L::either(L::lt(L::sub(q, inc), left), L::lt(right, L::add(q, inc)));
+                    if (!L::any(active)) return L::sub(level, off);
+                }
+#endif
+#if defined(DSPARK_OSC_PULSE_HOLD_RISE)
+                const V raw = L::add(level, windowPulse<false>(q, edge, inc, inc));
+#else
+                const V raw = L::add(level, plainBlepOf(q, inc, top));
+#endif
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+                return L::sub(L::sub(raw, spanFall<true>(q, edge, inc, inc)), off);
+#elif defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+                return L::sub(L::sub(raw, windowPulse<true>(q, edge, inc, inc)), off);
+#else
+                return L::sub(L::sub(raw, fallingResidualOf(q, edge, inc, inc)), off);
+#endif
+            }
         }
         else
         {
-            const auto nearWrap = L::either(L::lt(q, inc), L::lt(top, q));
-            const V b = plainBlepOf(L::select(nearWrap, q, half), inc, top);
-            return L::sub(L::add(level, L::negateUnless(nearWrap, b)), off);
+            V half = L::add(q, L::sub(one, edge));
+            half = L::sub(half, L::keepNot(L::lt(half, one), one));
+            if constexpr (Kind == 1)
+            {
+                const V raw = L::add(level, plainBlepOf(q, inc, top));
+                return L::sub(L::sub(raw, plainBlepOf(half, inc, top)), off);
+            }
+            else
+            {
+                const auto nearWrap = L::either(L::lt(q, inc), L::lt(top, q));
+                const V b = plainBlepOf(L::select(nearWrap, q, half), inc, top);
+                return L::sub(L::add(level, L::negateUnless(nearWrap, b)), off);
+            }
         }
     }
 }
@@ -215,7 +463,7 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
 /// residuals by plainBlepStepOf(), `in` the increment of the step into each
 /// lane. Kind 2 needs the edges two increments apart at the lane's own
 /// increment and at `in` alike.
-template <int Kind>
+template <int Kind, typename Out>
 inline Vec<double, kVecWidth<double>>::V plainBlepStepValue(Vec<double, kVecWidth<double>>::V q, Vec<double, kVecWidth<double>>::V inc,
                                                             Vec<double, kVecWidth<double>>::V in,
                                                             [[maybe_unused]] Vec<double, kVecWidth<double>>::V edge,
@@ -232,21 +480,85 @@ inline Vec<double, kVecWidth<double>>::V plainBlepStepValue(Vec<double, kVecWidt
     else
     {
         const V level = L::select(L::lt(q, edge), one, L::set1(-1.0));
-        V half = L::add(q, L::sub(one, edge));
-        half = L::sub(half, L::keepNot(L::lt(half, one), one));
-        if constexpr (Kind == 1)
+        if constexpr (std::is_same_v<Out, double>)
         {
-            const V raw = L::add(level, plainBlepStepOf(q, inc, top, in));
-            return L::sub(L::sub(raw, plainBlepStepOf(half, inc, top, in)), off);
+            if constexpr (Kind == 2)
+            {
+                return L::sub(L::add(level, pulseBetween(q, edge, inc, in)), off);
+            }
+            else
+            {
+#if defined(DSPARK_OSC_PULSE_HOLD_RISE) || defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+                const V raw = L::add(level, windowPulse<false>(q, edge, inc, in));
+#else
+                const V raw = L::add(level, plainBlepStepOf(q, inc, top, in));
+#endif
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+                return L::sub(L::sub(raw, spanFall<false>(q, edge, inc, in)), off);
+#elif defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+                return L::sub(L::sub(raw, windowPulse<true>(q, edge, inc, in)), off);
+#else
+                return L::sub(L::sub(raw, fallingResidualOf(q, edge, inc, in)), off);
+#endif
+            }
         }
         else
         {
-            const auto nearWrap = L::either(L::lt(q, in), L::lt(top, q));
-            const V b = plainBlepStepOf(L::select(nearWrap, q, half), inc, top, in);
-            return L::sub(L::add(level, L::negateUnless(nearWrap, b)), off);
+            V half = L::add(q, L::sub(one, edge));
+            half = L::sub(half, L::keepNot(L::lt(half, one), one));
+            if constexpr (Kind == 1)
+            {
+                const V raw = L::add(level, plainBlepStepOf(q, inc, top, in));
+                return L::sub(L::sub(raw, plainBlepStepOf(half, inc, top, in)), off);
+            }
+            else
+            {
+                const auto nearWrap = L::either(L::lt(q, in), L::lt(top, q));
+                const V b = plainBlepStepOf(L::select(nearWrap, q, half), inc, top, in);
+                return L::sub(L::add(level, L::negateUnless(nearWrap, b)), off);
+            }
         }
     }
 }
+
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+// Shift the counter to wrap at a full turn, then put the 52 bits
+// of phase under the exponent of 1. The subtraction is exact.
+inline __m256d pulsePhase(__m256i count) noexcept
+{
+    const __m256i phase = _mm256_srli_epi64(count, 12);
+    const __m256i bits = _mm256_or_si256(phase, _mm256_set1_epi64x(0x3ff0000000000000LL));
+    return _mm256_sub_pd(_mm256_castsi256_pd(bits), _mm256_set1_pd(1.0));
+}
+
+// Evaluate a held pulse directly from the counter. Each step is
+// an integer multiple of 2^-52. Keep that grid up to the last sum.
+inline __m256d countedLevel(__m256i count, __m256d edge, __m256d inc, __m256d off) noexcept
+{
+    using L = Vec<double, kVecWidth<double>>;
+    using V = L::V;
+    const V one = L::set1(1.0), top = L::sub(one, inc);
+    const V q = pulsePhase(count);
+    const V nearest = L::sub(L::add(one, edge), one);
+    const V grid = L::add(nearest, L::keep(L::lt(nearest, edge), L::set1(0x1p-52)));
+    const auto high = L::lt(q, edge);
+    const V at = L::add(q, L::keep(high, one));
+    const auto before = L::le(L::add(grid, top), at);
+    const V distance = L::sub(L::sub(at, L::keep(before, top)), edge);
+    const auto upcoming = L::lt(top, q);
+    const V reach = L::sub(q, L::keep(upcoming, top));
+    const V a = _mm256_min_pd(one, L::div(reach, inc));
+    V power = L::mul(a, a);
+    DSPARK_OSC_ROUNDED(power);
+    const V rise = L::select(upcoming, power, L::sub(L::sub(L::add(a, a), power), one));
+    const V t = _mm256_min_pd(one, L::div(distance, inc));
+    V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+    const V fall = L::select(before, square, L::sub(L::sub(L::add(t, t), square), one));
+    const V raw = L::add(L::select(high, one, L::set1(-1.0)), rise);
+    return L::sub(L::sub(raw, fall), off);
+}
+#endif
 
 /**
  * @brief n samples of plainBlepValue() from the grid units `u` on, by `du`
@@ -271,6 +583,41 @@ inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, 
     constexpr int kWidth = kVecWidth<double>;
     constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
     const V incV = L::set1(inc), edge = L::set1(width), off = L::set1(dc), one = L::set1(1.0);
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+    if constexpr (Kind == 1 && std::is_same_v<Out, double>)
+    {
+        const __m256i base = _mm256_set1_epi64x(static_cast<long long>(u));
+        const __m256i delta = _mm256_set1_epi64x(static_cast<long long>(du << 15));
+        const __m256i offsets = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(steps));
+        __m256i first = _mm256_add_epi64(base, offsets);
+        first = _mm256_slli_epi64(first, 12);
+        const __m256i upper = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(steps + 4));
+        __m256i second = _mm256_add_epi64(base, upper);
+        second = _mm256_slli_epi64(second, 12);
+        int index = 0;
+        for (; index + 8 <= n; index += 8)
+        {
+            plainBlepStore(out + index, countedLevel(first, edge, incV, off));
+            plainBlepStore(out + index + 4, countedLevel(second, edge, incV, off));
+            first = _mm256_add_epi64(first, delta);
+            second = _mm256_add_epi64(second, delta);
+        }
+        if (index + 4 <= n)
+        {
+            plainBlepStore(out + index, countedLevel(first, edge, incV, off));
+            index += 4;
+            first = second;
+        }
+        if (index < n)
+        {
+            alignas(32) double last[4];
+            plainBlepStore(last, countedLevel(first, edge, incV, off));
+            for (int j = 0; index + j < n; ++j)
+                out[index + j] = last[j];
+        }
+        return;
+    }
+#endif
 #if defined(DSPARK_SIMD_NEON)
     (void) steps;
     V p = plainBlepLanes(u, du), r = plainBlepLanes(u + static_cast<std::uint64_t>(kWidth) * du, du);
@@ -283,8 +630,8 @@ inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, 
     int i = 0;
     for (; i + 2 * kWidth <= n; i += 2 * kWidth)
     {
-        plainBlepStore(out + i, plainBlepValue<Kind>(p, incV, edge, off));
-        plainBlepStore(out + i + kWidth, plainBlepValue<Kind>(r, incV, edge, off));
+        plainBlepStore(out + i, plainBlepValue<Kind, Out>(p, incV, edge, off));
+        plainBlepStore(out + i + kWidth, plainBlepValue<Kind, Out>(r, incV, edge, off));
 #if defined(_MSC_VER) && !defined(__clang__)
         p = L::add(p, step);
         p = L::sub(p, L::keepNot(L::lt(p, one), one));
@@ -299,13 +646,13 @@ inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, 
     }
     if (i + kWidth <= n)
     {
-        plainBlepStore(out + i, plainBlepValue<Kind>(p, incV, edge, off));
+        plainBlepStore(out + i, plainBlepValue<Kind, Out>(p, incV, edge, off));
         i += kWidth;
         p = r;
     }
     if (i < n)
     {
-        L::store(lane, plainBlepValue<Kind>(p, incV, edge, off));
+        L::store(lane, plainBlepValue<Kind, Out>(p, incV, edge, off));
         for (int k = 0; i + k < n; ++k)
             out[i + k] = static_cast<Out>(lane[k]);
     }
@@ -714,6 +1061,38 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
             least = _mm256_min_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mn)), _mm256_cvtps_pd(_mm256_extractf128_ps(mn, 1)));
             most = _mm256_max_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mx)), _mm256_cvtps_pd(_mm256_extractf128_ps(mx, 1)));
         }
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+        else if constexpr (Kind == 1)
+        {
+            // A zero product rejects the whole group. Replace every
+            // frequency outside the range by zero before arithmetic.
+            // A frequency below top * 2^-36 advances by fewer than
+            // 32769 units. A finite scale keeps both bounds normal,
+            // so that shift subtracts 36 from the encoded exponent.
+            if (!std::isfinite(s.scale)) return 0;
+            Wide mn = _mm256_set1_pd(top), mx = _mm256_setzero_pd();
+            for (; i < n; i += 4)
+            {
+                const __m256d v = _mm256_loadu_pd(f + i);
+                const __m256i bits = _mm256_castpd_si256(v);
+                const __m256i sign = _mm256_castpd_si256(_mm256_set1_pd(-0.0));
+                const __m256i last = _mm256_xor_si256(_mm256_castpd_si256(_mm256_set1_pd(top)), sign);
+                const __m256i width = _mm256_xor_si256(_mm256_set1_epi64x(36LL << 52), sign);
+                const __m256i distance = _mm256_sub_epi64(last, bits);
+                const __m256i over = _mm256_cmpgt_epi64(distance, width);
+                const Wide safe = _mm256_castsi256_pd(_mm256_andnot_si256(over, bits));
+                Wide y = _mm256_mul_pd(safe, sc);
+                DSPARK_OSC_ROUNDED(y);
+                mn = _mm256_min_pd(mn, safe);
+                mx = _mm256_max_pd(mx, safe);
+                const Wide whole = _mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+                const __m256i d = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(whole, magic)), magicBits);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i), d);
+            }
+            least = mn;
+            most = mx;
+        }
+#endif
         else
         {
             __m256d mn = _mm256_set1_pd(f[0]), mx = mn, unordered = _mm256_setzero_pd();
@@ -775,9 +1154,11 @@ inline std::uint64_t movingMarksAfter(std::uint64_t bits, int n, std::uint64_t u
  * saw's ramp, any other the pulse's level less its dc) and, in `edges`, the
  * registers with a sample next to an edge: one whose own step takes the
  * phase over the edge (next < du), or the step into it (the sample after
- * such a one), and for the pulse its falling edge's, widened by two units on
- * either side (a register marked once too often only takes the formula,
- * which gives every lane its value). x86 marks the lanes (bit i for the
+ * such a one). A change of level marks a single pulse crossing. When a
+ * step can cover both edges the wrap also marks a double crossing. The
+ * distance test allows a guard of two units on each side. A register
+ * marked once too often still gets the same samples from the formula.
+ * x86 marks the lanes (bit i for the
  * sample i): a lane's own crossing, then the bits moved up by one for the
  * samples after them, and the first sample's step in (du[-1]) on its own.
  * NEON marks the register (bit i / 2) by next < du + lag, lag the units of
@@ -870,6 +1251,23 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
                     const __m256d x = _mm256_castsi256_pd(_mm256_or_si256(qv, oneBits));
                     v = _mm256_sub_pd(_mm256_add_pd(x, x), three);
                 }
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+                else if constexpr (std::is_same_v<Out, double>)
+                {
+                    const __m256i start = _mm256_cmpgt_epi64(below, qv);
+                    if constexpr (Kind == 3)
+                        beside = _mm256_xor_si256(start, _mm256_cmpgt_epi64(below, next));
+                    else
+                    {
+                        const __m256i finish = _mm256_cmpgt_epi64(below, next);
+                        // A change of level marks a single crossing. Two
+                        // crossings also wrap and end on the starting side.
+                        const __m256i crossing = _mm256_xor_si256(start, finish);
+                        beside = _mm256_or_si256(beside, crossing);
+                    }
+                    v = _mm256_blendv_pd(low, high, _mm256_castsi256_pd(start));
+                }
+#endif
                 else
                 {
                     const __m256i h = _mm256_and_si256(_mm256_add_epi64(_mm256_sub_epi64(next, below), two), mask);
@@ -880,7 +1278,18 @@ inline std::uint64_t movingPhases([[maybe_unused]] Out* out, int n, std::uint64_
                 plainBlepStore(out + i, v);
             }
         }
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+        if constexpr (Clear && Kind != 0 && std::is_same_v<Out, double>)
+        {
+            const auto in = du[-1];
+            const auto span = n == 64 ? ~std::uint64_t(0) : (std::uint64_t(1) << n) - 1;
+            const auto first = static_cast<std::uint64_t>(u < in) | static_cast<std::uint64_t>(((u - s.below) & kMask) < in);
+            edges = bits | ((bits << 1) & span) | first;
+        }
+        else if constexpr (Clear) edges = movingMarksAfter<Kind>(bits, n, u, du[-1], s.below);
+#else
         if constexpr (Clear) edges = movingMarksAfter<Kind>(bits, n, u, du[-1], s.below);
+#endif
         else edges = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         (void) held;
@@ -959,7 +1368,7 @@ inline void movingFormulaAt(Out* out, int i, const std::uint64_t* q, const std::
     const float64x2_t ph = vcvtq_n_f64_u64(vld1q_u64(q + i), 52);
     const float64x2_t inc = vcvtq_n_f64_u64(d, 52);
     const float64x2_t in = vcvtq_n_f64_u64(vextq_u64(vld1q_dup_u64(du + i - 1), d, 1), 52);
-    plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+    plainBlepStore(out + i, plainBlepStepValue<Kind, Out>(ph, inc, in, edge, off));
 #else
     // 1 + x 2^-52 from the significand, less 1: x 2^-52 exactly.
     constexpr long long kOneBits = 0x3FF0000000000000LL;
@@ -975,7 +1384,7 @@ inline void movingFormulaAt(Out* out, int i, const std::uint64_t* q, const std::
             _mm256_castsi256_pd(_mm256_or_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(q + i)), oneBits)), one);
         const __m256d inc = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(d, oneBits)), one);
         const __m256d in = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(lag, oneBits)), one);
-        plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+        plainBlepStore(out + i, plainBlepStepValue<Kind, Out>(ph, inc, in, edge, off));
     }
     else
   #endif
@@ -988,7 +1397,7 @@ inline void movingFormulaAt(Out* out, int i, const std::uint64_t* q, const std::
             _mm_castsi128_pd(_mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(q + i)), oneBits)), one);
         const __m128d inc = _mm_sub_pd(_mm_castsi128_pd(_mm_or_si128(d, oneBits)), one);
         const __m128d in = _mm_sub_pd(_mm_castsi128_pd(_mm_or_si128(lag, oneBits)), one);
-        plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+        plainBlepStore(out + i, plainBlepStepValue<Kind, Out>(ph, inc, in, edge, off));
     }
 #endif
 }
@@ -1008,7 +1417,7 @@ inline void movingFormulaRun(Out* out, int n, const std::uint64_t* q, const std:
         const float64x2_t inc = vcvtq_n_f64_u64(vld1q_u64(du + i), 52);
         const float64x2_t in = vextq_f64(before, inc, 1);
         before = inc;
-        plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+        plainBlepStore(out + i, plainBlepStepValue<Kind, Out>(ph, inc, in, edge, off));
     }
 #else
     constexpr long long kOneBits = 0x3FF0000000000000LL;
@@ -1028,7 +1437,7 @@ inline void movingFormulaRun(Out* out, int n, const std::uint64_t* q, const std:
             // (before 2, before 3, inc 0, inc 1), then lanes 3, 0, 1, 2.
             const __m256d in = _mm256_shuffle_pd(_mm256_permute2f128_pd(before, inc, 0x21), inc, 0x5);
             before = inc;
-            plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+            plainBlepStore(out + i, plainBlepStepValue<Kind, Out>(ph, inc, in, edge, off));
         }
     }
     else
@@ -1045,7 +1454,7 @@ inline void movingFormulaRun(Out* out, int n, const std::uint64_t* q, const std:
                 _mm_castsi128_pd(_mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(du + i)), oneBits)), one);
             const __m128d in = _mm_shuffle_pd(before, inc, 0x1);
             before = inc;
-            plainBlepStore(out + i, plainBlepStepValue<Kind>(ph, inc, in, edge, off));
+            plainBlepStore(out + i, plainBlepStepValue<Kind, Out>(ph, inc, in, edge, off));
         }
     }
 #endif
@@ -1117,22 +1526,40 @@ inline void movingFormula(Out* out, int n, std::uint64_t edges, const std::uint6
  * run and at the step into it, as polyApart() decides it (with two doubles
  * at the largest of those: a smaller one only keeps them apart).
  */
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+template <int Kind, bool Single, typename Out, typename F>
+DSPARK_OSC_INLINE int movingBlepPieces(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
+                           std::uint64_t& last) noexcept
+#else
 template <int Kind, typename Out, typename F>
 inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
                            std::uint64_t& last) noexcept
+#endif
 {
     constexpr int kWidth = kVecWidth<double>;
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+    constexpr int kPiece = 64;
+    constexpr int kRun = Single ? kPiece : 256;
+#else
     constexpr int kRun = 256;
     constexpr int kPiece = 64;
+#endif
     // du[-1]: the units of the step into a run's first sample; the units
     // stay aligned.
     alignas(32) std::uint64_t units[kRun + 4];
     std::uint64_t* const du = units + 4;
     alignas(32) std::uint64_t q[kPiece];
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+    const int whole = Single ? n : (n - n % kWidth);
+    for (int c = 0; c < whole; c += (Single ? whole : kRun))
+    {
+        const int m = Single ? whole : ((whole - c < kRun) ? whole - c : kRun);
+#else
     const int whole = n - n % kWidth;
     for (int c = 0; c < whole; c += kRun)
     {
         const int m = (whole - c < kRun) ? whole - c : kRun;
+#endif
         du[-1] = last;
         [[maybe_unused]] bool apart = false;
         bool dense = false;
@@ -1182,9 +1609,15 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             }
             dense = low >= s.dense;
         }
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+        for (int p = 0; p < m; p += (Single ? m : kPiece))
+        {
+            const int len = Single ? m : ((m - p < kPiece) ? m - p : kPiece);
+#else
         for (int p = 0; p < m; p += kPiece)
         {
             const int len = (m - p < kPiece) ? m - p : kPiece;
+#endif
             Out* const o = out + c + p;
             const std::uint64_t* const d = du + p;
             std::uint64_t edges = 0;
@@ -1200,7 +1633,15 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             }
             else
             {
-                u = movingPhases<Kind, true>(o, len, u, d, q, s, edges);
+#if defined(DSPARK_OSC_PULSE_SPLIT_MARKS)
+                if constexpr (Kind != 0 && std::is_same_v<Out, double> && kWidth == 4)
+                {
+                    if (apart) u = movingPhases<3, true>(o, len, u, d, q, s, edges);
+                    else u = movingPhases<Kind, true>(o, len, u, d, q, s, edges);
+                }
+                else
+#endif
+                    u = movingPhases<Kind, true>(o, len, u, d, q, s, edges);
                 if (edges != 0)
                 {
                     if constexpr (Kind == 0)
@@ -1217,5 +1658,29 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
     if constexpr (kWidth == 4) DSPARK_SIMD_AVX2_LEAVE();
     return whole;
 }
+
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+template <int Kind, typename Out, typename F>
+DSPARK_NOINLINE int movingBlepRuns(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
+                           std::uint64_t& last) noexcept
+{
+    return movingBlepPieces<Kind, false>(out, n, f, s, u, last);
+}
+
+template <int Kind, typename Out, typename F>
+inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
+                           std::uint64_t& last) noexcept
+{
+    // The four-lane pulse needs only one pass up to a full piece.
+    if constexpr (Kind == 1 && std::is_same_v<Out, double> && std::is_same_v<F, double> && kVecWidth<double> == 4)
+    {
+        if (n > 0 && n <= 64 && n % 4 == 0)
+            return movingBlepPieces<Kind, true>(out, n, f, s, u, last);
+        return movingBlepRuns<Kind>(out, n, f, s, u, last);
+    }
+    else
+        return movingBlepPieces<Kind, false>(out, n, f, s, u, last);
+}
+#endif
 
 #endif

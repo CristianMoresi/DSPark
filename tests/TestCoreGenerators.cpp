@@ -4032,6 +4032,84 @@ DSPARK_TEST(Oscillator_pulse_resolves_the_falling_edge_between_adjacent_phases)
     EXPECT_LT(peak, 1e-14);
 }
 
+// A held pulse can repeat several times within a block. Moving the
+// increment by a single phase tick can put the repeat past its end.
+DSPARK_TEST(Oscillator_pulse_periods_and_adjacent_steps_match_individual_samples)
+{
+    using O = Oscillator<double>;
+    constexpr double rate = 65536.0;
+    constexpr double unit = 0x1p-52;
+    const double widths[] = { 0.01, 0.2, 0.5, 0.99 };
+    const double steps[] = { 0.0625 - unit, 0.0625, 0.0625 + unit, 0.140625, 0.5 };
+    const size_t lengths[] = { 16, 63, 64, 65, 127, 128, 129, 511, 512, 513 };
+    std::array<double, 515> output{};
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        for (double width : widths)
+        {
+            O sample, block;
+            O* const all[] = { &sample, &block };
+            for (auto* osc : all)
+            {
+                osc->prepare(rate);
+                osc->setWaveform(O::Waveform::Square);
+                osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                osc->setPulseWidth(width);
+                osc->setPhase(1.0 - unit);
+            }
+            for (double step : steps)
+            {
+                sample.setFrequency(rate * step);
+                block.setFrequency(rate * step);
+                for (size_t n : lengths)
+                {
+                    output[0] = output[n + 1] = -9.0;
+                    block.processBlock(output.data() + 1, n);
+                    if (output[0] != -9.0 || output[n + 1] != -9.0) ++bad;
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        const double one = sample.getNextSample();
+                        if (!std::isfinite(one)
+                            || std::bit_cast<std::uint64_t>(one) != std::bit_cast<std::uint64_t>(output[j + 1]))
+                            ++bad;
+                    }
+                    if (block.getPhase() != sample.getPhase() || block.getFrequency() != sample.getFrequency()) ++bad;
+                }
+            }
+            // The input product straddles a half unit. Exercise both
+            // parities of the integral part, including a change of step.
+            std::array<double, 64> pitches{};
+            const int neighbors[] = { -1, 0, 1 };
+            for (int power = 19; power <= 50; ++power)
+            {
+                for (int side : neighbors)
+                {
+                    for (size_t j = 0; j < pitches.size(); ++j)
+                    {
+                        const double ticks = static_cast<double>((std::uint64_t(1) << power) + j) + 0.5;
+                        const double tie = rate * (unit * ticks);
+                        pitches[j] = side == 0 ? tie : std::nextafter(tie, side < 0 ? 0.0 : rate);
+                    }
+                    block.processBlock(output.data(), pitches.size(), pitches.data());
+                    for (size_t j = 0; j < pitches.size(); ++j)
+                    {
+                        sample.setFrequency(pitches[j]);
+                        const double expected = sample.getNextSample();
+                        if (!std::isfinite(expected) || expected != output[j]) ++bad;
+                    }
+                    if (block.getPhase() != sample.getPhase() || block.getFrequency() != sample.getFrequency()) ++bad;
+                }
+            }
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  pulse periods, differences " << bad << "\n";
+    EXPECT_EQ(bad, 0L);
+}
+
 // Just after the fall, the incoming step sets the residual even if
 // the next step stops. Starting from rest needs no incoming quotient.
 DSPARK_TEST(Oscillator_pulse_uses_the_incoming_step_at_an_off_grid_fall)

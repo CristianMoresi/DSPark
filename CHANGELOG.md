@@ -621,6 +621,12 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- The double-precision PolyBLEP pulse in `Oscillator` now uses the same
+  side of the falling edge for its level and its correction. At a width
+  of 0.2 and a step of 1/16 of a cycle, the last phase point before the
+  fall could produce 2.6 instead of 0.6. A change of pitch now preserves
+  the part of the correction from the preceding interval even when the
+  next step is zero.
 - `MinBlepTable` now evaluates the response at zero frequency separately.
   Building a table for the first time could raise the invalid floating-point
   exception on macOS even though the stored response was correct.

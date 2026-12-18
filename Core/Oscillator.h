@@ -168,6 +168,72 @@
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__) && defined(DSPARK_SIMD_SSE2)
   #define DSPARK_OSC_AVX2_LIMITS 1
 #endif
+
+// Compare the phase with each edge before subtracting the pulse width.
+// These switches select the measured order of the scalar operations,
+// the handling of the last pitch and the corresponding vector kernels.
+#if defined(DSPARK_OSC_NEON_LIMITS)
+  #define DSPARK_OSC_PULSE_NO_INLINE_SHIFT 1
+  #define DSPARK_OSC_PULSE_FRACTION 1
+#elif defined(DSPARK_OSC_AVX2_LIMITS)
+  #define DSPARK_OSC_PULSE_GCC_AVX2 1
+  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
+  #define DSPARK_OSC_PULSE_RARE_EDGE 1
+  #define DSPARK_OSC_PULSE_NO_INLINE_SHIFT 1
+  #define DSPARK_OSC_PULSE_FRACTION 1
+  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
+#elif defined(DSPARK_OSC_X86_KERNELS) && defined(__x86_64__) && !defined(__clang__) \
+    && !(defined(__AVX2__) && defined(__FMA__))
+  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
+  #define DSPARK_OSC_PULSE_NO_INLINE_SHIFT 1
+  #define DSPARK_OSC_PULSE_SAVE_LAST 1
+  #define DSPARK_OSC_PULSE_FRACTION 1
+  #define DSPARK_OSC_PULSE_TICK_WRAP 1
+  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
+  #define DSPARK_OSC_PULSE_MASK_STEP 1
+#elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64) && !defined(_M_ARM64EC)
+  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
+  #define DSPARK_OSC_PULSE_TURN 1
+  #define DSPARK_OSC_PULSE_PREVIOUS_LEVEL 1
+  #define DSPARK_OSC_PULSE_SAVE_LAST 1
+  #define DSPARK_OSC_PULSE_FRACTION 1
+  #define DSPARK_OSC_PULSE_HOLD_RISE 1
+  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
+  #define DSPARK_OSC_PULSE_LIMIT_AFTER 1
+#elif defined(DSPARK_OSC_X86_KERNELS) && defined(__x86_64__) && defined(__clang__) \
+    && !(defined(__AVX2__) && defined(__FMA__))
+  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
+  #define DSPARK_OSC_PULSE_TURN 1
+  #define DSPARK_OSC_PULSE_PREVIOUS_LEVEL 1
+  #define DSPARK_OSC_PULSE_GRID_STEP 1
+  #define DSPARK_OSC_PULSE_SAVE_LAST 1
+  #define DSPARK_OSC_PULSE_FRACTION 1
+  #define DSPARK_OSC_PULSE_JOINED_STEP 1
+  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
+  #define DSPARK_OSC_PULSE_MASK_STEP 1
+#elif defined(DSPARK_OSC_X86_KERNELS) && defined(__x86_64__) && defined(__clang__) \
+    && defined(__AVX2__) && defined(__FMA__)
+  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
+  #define DSPARK_OSC_PULSE_CLANG_AVX2 1
+  #define DSPARK_OSC_PULSE_RARE_EDGE 1
+  #define DSPARK_OSC_PULSE_FRACTION 1
+  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
+  #define DSPARK_OSC_PULSE_MASK_STEP 1
+#elif defined(__clang__) && !defined(_MSC_VER) && defined(__aarch64__) && !defined(__APPLE__)
+  #define DSPARK_OSC_PULSE_BRANCH_WRAP 1
+  #define DSPARK_OSC_PULSE_TURN 1
+  #define DSPARK_OSC_PULSE_STEP_TURN 1
+#elif defined(DSPARK_OSC_APPLE_KERNELS)
+  #define DSPARK_OSC_PULSE_BRANCH_WRAP 1
+  #define DSPARK_OSC_PULSE_INTERIOR 1
+  #define DSPARK_OSC_PULSE_TURN 1
+#endif
+#if defined(DSPARK_OSC_PULSE_RARE_EDGE)
+  #define DSPARK_OSC_PULSE_HINT [[unlikely]]
+#else
+  #define DSPARK_OSC_PULSE_HINT
+#endif
+
 // Where processBlock() with frequencies writes the PolyBLEP saw and pulse by
 // the vector kernels (x86, Apple's cores), the per-sample formula on the
 // grid's units, which only some pitches take there, is a function of its own
@@ -984,6 +1050,13 @@ public:
     }
 
 private:
+#if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+    DSPARK_NOINLINE T pulseSample() noexcept
+    {
+        return plainSample<Waveform::Square>();
+    }
+#endif
+
     /** @brief getNextSample() for the PolyBLEP waveform (or the sine) @p W. */
     template <Waveform W>
     [[nodiscard]] DSPARK_OSC_INLINE T plainSample() noexcept
@@ -995,7 +1068,16 @@ private:
         const Phase ph = phase_;
         const Phase inc = phaseInc_;
         Phase next = ph + inc;
+#if defined(DSPARK_OSC_PULSE_BRANCH_WRAP)
+        if (next >= 1.0) [[unlikely]]
+        {
+            next -= 1.0;
+            if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
+                DSPARK_OSC_ROUNDED(next);
+        }
+#else
         if (next >= 1.0) [[unlikely]] next -= 1.0;
+#endif
         phase_ = next;
         // The triangle's formula takes its integrator, its decay and its
         // kernel besides (see triangleValue()): the other waveforms' stays
@@ -1037,6 +1119,43 @@ private:
     }
 #endif
 
+    // A shifted phase may round to the next period just before the fall.
+    // Work in signed distances and choose the step on the same side.
+    template <bool Fixed>
+    static DSPARK_OSC_INLINE Phase fallingResidual(Phase ph, Phase edge, Phase inc, Phase in) noexcept
+    {
+        if constexpr (std::is_same_v<T, float>)
+        {
+            Phase half = ph + (1.0 - edge);
+            if (half >= 1.0) half -= 1.0;
+            if constexpr (Fixed) return polyBlep(half, inc);
+            else return polyBlepStep(half, inc, in);
+        }
+        else
+        {
+            Phase delta = ph - edge;
+            if (delta < -0.5) delta = ph + (1.0 - edge);
+            else if (delta >= 0.5) delta = (ph - 1.0) - edge;
+            const bool before = delta < 0.0;
+            Phase step = before ? inc : in;
+#if DSPARK_OSC_SHARED_QUOTIENT
+            if (step < 1e-10) return 0.0;
+            const Phase numerator = before ? ((ph + inc) - (ph >= edge ? 1.0 : 0.0)) - edge : delta;
+            if (before ? numerator <= 0.0 : numerator >= step) return 0.0;
+#else
+            if (step < 1e-10 || std::abs(delta) >= step) return 0.0;
+#endif
+            DSPARK_OSC_ROUNDED(step);
+#if DSPARK_OSC_SHARED_QUOTIENT
+            const Phase t = numerator / step;
+            return before ? blepAhead(t) : blepAfter(t);
+#else
+            const Phase t = delta / step;
+            return before ? blepBefore(t) : blepAfter(t);
+#endif
+        }
+    }
+
     /**
      * @brief plainSample()'s sine, saw or pulse (W) at the phase @p ph and
      *        the increment @p inc: the pulse of @p width less its @p dc. The
@@ -1063,16 +1182,121 @@ private:
         }
         else
         {
-            Phase raw = (ph < width) ? 1.0 : -1.0;
-            raw += polyBlep(ph, inc);
-
-            // Phase relative to the falling edge at the width (optimized
-            // shift without std::fmod; 0.5 for the symmetric square).
-            Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
-            if (halfPhase >= 1.0) halfPhase -= 1.0;
-
-            raw -= polyBlep(halfPhase, inc);
-            return static_cast<T>(raw - static_cast<Phase>(dc));
+            if constexpr (std::is_same_v<T, double>)
+            {
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+                Phase raw = (ph < width) ? 1.0 : -1.0;
+                if (inc < 1e-10) return raw - dc;
+                const Phase end = ph + inc;
+                DSPARK_OSC_ROUNDED(inc);
+                // A fall across a wrap needs the rising correction as well.
+                if (ph < inc) [[unlikely]]
+                {
+                    raw += blepAfter(ph / inc);
+                    if ((ph - inc) + 1.0 < width)
+                        return (raw - blepAfter(((ph + 1.0) - width) / inc)) - dc;
+                }
+                else if (end > 1.0) [[unlikely]]
+                {
+                    raw += blepAhead((end - 1.0) / inc);
+                    if (end - 1.0 > width)
+                        return (raw - blepAhead(((end - 1.0) - width) / inc)) - dc;
+                }
+                if (ph < width)
+                {
+                    if (end > width) raw -= blepAhead((end - width) / inc);
+                }
+                else if (ph - inc < width) raw -= blepAfter((ph - width) / inc);
+#else
+#if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+                if (inc < 1e-10) [[unlikely]] return (ph < width ? 1.0 : -1.0) - dc;
+                DSPARK_OSC_ROUNDED(inc);
+                Phase raw = (ph < width) ? 1.0 : -1.0;
+#else
+#if defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL)
+                const Phase turn = ph < width ? 1.0 : 0.0;
+                Phase raw = (turn + turn) - 1.0;
+#else
+                Phase raw = (ph < width) ? 1.0 : -1.0;
+#endif
+                if (inc < 1e-10) return raw - dc;
+#if defined(DSPARK_OSC_PULSE_INTERIOR)
+                // The endpoints lie on the phase grid. Only the width
+                // can fall between two consecutive points.
+                const bool upper = ph < width;
+                const Phase lo = upper ? 0.0 : width;
+                const Phase hi = upper ? width : 1.0;
+                if ((ph - inc >= lo) && (ph + inc <= hi))
+                    return (upper ? 1.0 : -1.0) - dc;
+#endif
+                DSPARK_OSC_ROUNDED(inc);
+#endif
+                if (ph < inc) DSPARK_OSC_PULSE_HINT raw += blepAfter(ph / inc);
+                else if (ph > 1.0 - inc) DSPARK_OSC_PULSE_HINT
+                {
+#if DSPARK_OSC_SHARED_QUOTIENT
+                    raw += blepAhead((ph - (1.0 - inc)) / inc);
+#else
+                    raw += blepBefore((ph - 1.0) / inc);
+#endif
+                }
+#if defined(DSPARK_OSC_PULSE_TURN)
+#if !defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL)
+                const Phase turn = ph < width ? 1.0 : 0.0;
+#endif
+                const Phase previous = ph + turn;
+#if defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL)
+                const Phase next = previous - (1.0 - inc);
+#else
+                const Phase next = (ph + inc) - (1.0 - turn);
+#endif
+                if (previous - inc < width) DSPARK_OSC_PULSE_HINT
+                {
+                    raw -= blepAfter((previous - width) / inc);
+                }
+                else if (next > width) DSPARK_OSC_PULSE_HINT
+                {
+#if DSPARK_OSC_SHARED_QUOTIENT
+                    raw -= blepAhead((next - width) / inc);
+#else
+                    raw -= blepBefore(((ph - (1.0 - turn)) - width) / inc);
+#endif
+                }
+#else
+                // Compare with the edge before subtracting the width.
+                // The sum of phase and step is exact on the phase grid.
+                const bool high = ph < width;
+                const Phase past = high ? ph + (1.0 - width) : ph - width;
+                if (past < inc) DSPARK_OSC_PULSE_HINT raw -= blepAfter(past / inc);
+                else
+                {
+                    const Phase next = (ph + inc) - (high ? 0.0 : 1.0);
+                    if (next > width) DSPARK_OSC_PULSE_HINT
+                    {
+#if DSPARK_OSC_SHARED_QUOTIENT
+                        raw -= blepAhead((next - width) / inc);
+#else
+                        raw -= blepBefore(((ph - (high ? 0.0 : 1.0)) - width) / inc);
+#endif
+                    }
+                }
+#endif
+#endif
+                return raw - dc;
+            }
+            else
+            {
+                Phase raw = (ph < width) ? 1.0 : -1.0;
+                raw += polyBlep(ph, inc);
+#if !defined(DSPARK_OSC_PULSE_NO_INLINE_SHIFT)
+                Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
+                if (halfPhase >= 1.0) halfPhase -= 1.0;
+                raw -= polyBlep(halfPhase, inc);
+#else
+                raw -= fallingResidual<true>(ph, static_cast<Phase>(width), inc, inc);
+#endif
+                return static_cast<T>(raw - static_cast<Phase>(dc));
+            }
         }
     }
 
@@ -1836,6 +2060,100 @@ private:
         }
     }
 
+#if defined(DSPARK_OSC_PULSE_RARE_EDGE)
+    // With a fixed nonzero step, a crossing has exactly two sample
+    // positions, clipped at the block ends. The distance at the second
+    // position is less than a step. Advance that distance by the
+    // remainder of one period, with no accumulation of rounding.
+    struct FixedPulseEdge
+    {
+        std::int64_t post;
+        std::uint64_t distance;
+
+        DSPARK_OSC_INLINE void advance(std::int64_t whole, std::uint64_t extra, std::uint64_t du) noexcept
+        {
+            const std::uint64_t sum = distance + extra;
+            const bool early = sum >= du;
+            distance = early ? sum - du : sum;
+            post += whole - static_cast<int>(early);
+        }
+    };
+
+    static DSPARK_OSC_INLINE FixedPulseEdge firstPulseEdge(std::uint64_t h, std::uint64_t du,
+                                                           Phase perUnit, int n) noexcept
+    {
+        if (h < du) return {0, h};
+        if (n <= 4096 && h + static_cast<std::uint64_t>(n) * du < kCycleUnits)
+            return {static_cast<std::int64_t>(n) + 2, 0};
+        const auto steps = toEdgeWindow(h, du, perUnit);
+        return {static_cast<std::int64_t>(steps), h + steps * du - kCycleUnits};
+    }
+
+    template <bool Fall>
+    static DSPARK_OSC_INLINE Phase fixedPulseFraction(std::uint64_t h, [[maybe_unused]] std::uint64_t edge,
+                                                       [[maybe_unused]] Phase width, Phase span) noexcept
+    {
+        if constexpr (Fall)
+            return (static_cast<Phase>(static_cast<std::int64_t>(h + edge)) - width * kGridUnits) / span;
+        return static_cast<Phase>(static_cast<std::int64_t>(h)) / span;
+    }
+
+    template <class Tri>
+    DSPARK_OSC_INLINE void fixedPulseSpans(T* out, int n, std::uint64_t u, std::uint64_t du,
+                                            Phase inc, Phase perUnit, Tri& tri) noexcept
+    {
+        constexpr std::uint64_t mask = kCycleUnits - 1;
+        const std::uint64_t edge = edgeUnits_;
+        const Phase width = static_cast<Phase>(pulseWidth_);
+        const Phase dc = static_cast<Phase>(pulseDc_);
+        const std::int64_t count = n;
+        auto rise = firstPulseEdge(u, du, perUnit, n);
+        auto fall = firstPulseEdge((u - edge) & mask, du, perUnit, n);
+        const auto period = toEdgeWindow(0, du, perUnit);
+        const auto whole = static_cast<std::int64_t>(period);
+        const auto extra = period * du - kCycleUnits;
+        const bool active = du >= kLeastWhole;
+        Phase span = static_cast<Phase>(static_cast<std::int64_t>(du));
+        DSPARK_OSC_ROUNDED(span);
+        std::int64_t k = 0;
+        while (k < count)
+        {
+            const std::int64_t first = std::min(rise.post, fall.post) - 1;
+            if (k < first)
+            {
+                const auto stop = std::min(first, count);
+                const auto at = (u + static_cast<std::uint64_t>(k) * du) & mask;
+                polyStretch<Waveform::Square>(out + k, static_cast<int>(stop - k), phaseOf(at), inc,
+                                              width, pulseDc_, triNorm_, tri);
+                k = stop;
+                if (k == count) return;
+            }
+
+            const auto at = (u + static_cast<std::uint64_t>(k) * du) & mask;
+            Phase raw = (at < edge) ? 1.0 : -1.0;
+            if (rise.post <= k + 1)
+            {
+                if (active)
+                {
+                    const Phase t = fixedPulseFraction<false>(rise.distance, edge, width, span);
+                    raw += (rise.post == k) ? blepAfter(t) : blepAhead(t);
+                }
+                if (rise.post == k) rise.advance(whole, extra, du);
+            }
+            if (fall.post <= k + 1)
+            {
+                if (active)
+                {
+                    const Phase t = fixedPulseFraction<true>(fall.distance, edge, width, span);
+                    raw -= (fall.post == k) ? blepAfter(t) : blepAhead(t);
+                }
+                if (fall.post == k) fall.advance(whole, extra, du);
+            }
+            out[k++] = static_cast<T>(raw - dc);
+        }
+    }
+
+#endif
     /**
      * @brief renderPolyRun() by stretches: @p n samples from the grid units
      *        @p u on, by @p du a sample (at least one unit, an increment below
@@ -1874,9 +2192,9 @@ private:
         [[maybe_unused]] std::int64_t aheadAt = 0;
         [[maybe_unused]] std::int64_t aheadEnd = 0;
         const double edgeAt = (W == Waveform::Square) ? static_cast<double>(width) : 0.5;
-        // The windows: the wrap's (exact, an increment either side), then the
-        // falling edge's (with the guard where the residual can be other than
-        // zero: a phase relative to an edge off the grid is rounded).
+        // The wrap window spans one increment on each side. The guard
+        // widens the second window here. The formula still checks the
+        // exact side of the pulse before it takes a residual.
         const std::uint64_t guard = (inc >= 1e-10) ? kPolyGuardUnits : 0;
         const std::uint64_t span0 = du + du;
         const std::uint64_t reach1 = du + guard, span1 = reach1 + reach1;
@@ -1975,18 +2293,14 @@ private:
                     }
                     else
                     {
-                        Phase halfPhase = ph + (1.0 - edgeAt);
-                        if (halfPhase >= 1.0) halfPhase -= 1.0;
-                        drive = level - polyBlep(halfPhase, inc);
+                        drive = level - fallingResidual<true>(ph, edgeAt, inc, inc);
                     }
                 }
                 else
                 {
                     Phase raw = (ph < edgeAt) ? 1.0 : -1.0;
                     raw += polyBlep(ph, inc);
-                    Phase halfPhase = ph + (1.0 - edgeAt);
-                    if (halfPhase >= 1.0) halfPhase -= 1.0;
-                    drive = raw - polyBlep(halfPhase, inc);
+                    drive = raw - fallingResidual<true>(ph, edgeAt, inc, inc);
                 }
                 out[k] = static_cast<T>(drive - static_cast<Phase>(dc));
             }
@@ -2012,8 +2326,8 @@ private:
      * phase the next sample takes, (u + du) wrapped, lies below 2 du
      * exactly when u lies within an increment of the wrap, and then u below
      * du is the side after it (polyBlep()'s first branch); likewise from
-     * the falling edge, on the grid (a width in double off it goes a few
-     * units wider, and polyBlep() decides). plainValue()'s sums take each
+     * the falling edge. Round its position up to an integer, keeping the
+     * fractional part for the residual. plainValue()'s sums take each
      * residual where the sample lies near its edge: the other, zero, leaves
      * the sum as it is. One division an edge on the grid: the sample before
      * it divides the phase the next sample takes, which is the quotient the
@@ -2110,7 +2424,6 @@ private:
             constexpr bool kOnGrid = std::is_same_v<T, float>;
             const bool fallOnGrid = kOnGrid || phaseOf(below) == static_cast<Phase>(width);
             const Phase edgeAt = static_cast<Phase>(width);
-            const std::uint64_t fallReach = none ? 0 : du + du + 4;
             std::uint64_t h = (u + kCycleUnits - below) & kMask;
             const T highOut = static_cast<T>(1.0 - static_cast<Phase>(dc));
             const T lowOut = static_cast<T>(-1.0 - static_cast<Phase>(dc));
@@ -2120,7 +2433,7 @@ private:
                 const std::uint64_t next = (u + du) & kMask;
                 const std::uint64_t hNext = (h + du) & kMask;
                 const bool nearWrap = next < reach;
-                const bool nearFall = fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < fallReach);
+                const bool nearFall = hNext < reach;
                 if (!(nearWrap || nearFall))
                 {
                     out[i] = (u < below) ? highOut : lowOut;
@@ -2150,9 +2463,7 @@ private:
                     }
                     else
                     {
-                        Phase halfPhase = phaseOf(u) + (1.0 - edgeAt);
-                        if (halfPhase >= 1.0) halfPhase -= 1.0;
-                        raw -= polyBlep(halfPhase, inc);
+                        raw -= fallingResidual<true>(phaseOf(u), edgeAt, inc, inc);
                     }
                 }
                 out[i] = static_cast<T>(raw - static_cast<Phase>(dc));
@@ -2298,7 +2609,20 @@ private:
         constexpr size_t kPiece = size_t(1) << 24;
         for (size_t i = 0; i < n; i += kPiece)
         {
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+            const int count = static_cast<int>(std::min(kPiece, n - i));
+            int m = count;
+            if constexpr (Way == kPolyVector && W == Waveform::Square && std::is_same_v<T, double>)
+            {
+                // In the phase grid modulo 2^52, the order of the step
+                // is 2^52 divided by its largest power-of-two factor.
+                const auto period = kCycleUnits >> std::countr_zero(du | kCycleUnits);
+                if (period < static_cast<std::uint64_t>(m))
+                    m = static_cast<int>(period);
+            }
+#else
             const int m = static_cast<int>(std::min(kPiece, n - i));
+#endif
             const std::uint64_t at = (u + static_cast<std::uint64_t>(i) * du) & (kCycleUnits - 1);
             if constexpr (Way == kPolyStretches)
             {
@@ -2309,7 +2633,12 @@ private:
                 }
                 else
                 {
-                    polyStretches<W>(out + i, m, at, du, inc, perCycle * (1.0 / kGridUnits), apart, tri);
+#if defined(DSPARK_OSC_PULSE_RARE_EDGE)
+                    if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
+                        fixedPulseSpans(out + i, m, at, du, inc, perCycle * (1.0 / kGridUnits), tri);
+                    else
+#endif
+                        polyStretches<W>(out + i, m, at, du, inc, perCycle * (1.0 / kGridUnits), apart, tri);
                 }
             }
             else
@@ -2319,7 +2648,23 @@ private:
                 const std::uint64_t* const steps = laneSteps_.data();
                 if constexpr (W == Waveform::Saw) detail::plainBlepRun<0>(out + i, m, at, du, steps, inc, width, dc);
                 else if (apart) detail::plainBlepRun<2>(out + i, m, at, du, steps, inc, width, dc);
+#if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+                else if constexpr (std::is_same_v<T, double>)
+                {
+                    if (inc * 5.0 < std::max(width, 1.0 - width))
+                        detail::plainBlepRun<4>(out + i, m, at, du, steps, inc, width, dc);
+                    else
+                        detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
+                }
+#endif
                 else detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+                if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
+                {
+                    for (int filled = m; filled < count; filled += filled)
+                        std::copy_n(out + i, std::min(filled, count - filled), out + i + filled);
+                }
+#endif
             }
         }
         phase_ = phaseOf((u + static_cast<std::uint64_t>(n) * du) & (kCycleUnits - 1));
@@ -2522,6 +2867,51 @@ private:
 
             case Waveform::Square:
             {
+                if constexpr (std::is_same_v<T, double>)
+                {
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2) || defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+                    const bool high = ph < pulseWidth_;
+                    if (inc >= 1e-10 && ph - inc < (high ? 0.0 : pulseWidth_)) return 0;
+                    const Phase limit = high ? pulseWidth_ : 1.0;
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+                    q = quietAdvances(ph, inc, limit, n);
+                    std::fill_n(out, q, (high ? 1.0 : -1.0) - pulseDc_);
+                    break;
+#else
+                    int count = static_cast<int>(n);
+                    Phase end = ph + static_cast<Phase>(count) * inc;
+                    if (end >= limit)
+                    {
+                        if (ph + inc >= limit) return 0;
+                        // This quotient is in [1, n], with n at most 4096.
+                        // A quotient rounded up to an integer needs the
+                        // same check as an edge exactly on that integer.
+                        Phase step = inc;
+                        DSPARK_OSC_ROUNDED(step);
+                        const int whole = static_cast<int>((limit - ph) / step);
+                        count = whole - static_cast<int>(ph + static_cast<Phase>(whole) * inc >= limit);
+                        end = ph + static_cast<Phase>(count) * inc;
+                    }
+                    std::fill_n(out, count, (high ? 1.0 : -1.0) - pulseDc_);
+                    phase_ = end;
+                    return static_cast<size_t>(count);
+#endif
+#else
+                    // Neither edge has a residual below the step threshold.
+                    // A strict end test leaves a wrap for the usual loop.
+                    if (inc < 1e-10)
+                    {
+                        const bool high = ph < pulseWidth_;
+                        const Phase end = ph + static_cast<Phase>(n) * inc;
+                        if (end < (high ? pulseWidth_ : 1.0))
+                        {
+                            phase_ = end;
+                            std::fill_n(out, n, (high ? 1.0 : -1.0) - pulseDc_);
+                            return n;
+                        }
+                    }
+#endif
+                }
                 Phase level = 0.0;
                 q = polyZone(fallingEdge(), level);
                 // Short runs at any pitch worth a block: written in place,
@@ -2573,13 +2963,29 @@ public:
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
      */
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+    DSPARK_OSC_INLINE void processBlock(T* buffer, size_t numSamples) noexcept
+#else
     void processBlock(T* buffer, size_t numSamples) noexcept
+#endif
     {
         // Which way a block goes is kept ready (see refreshBlockPath()): a
         // test for each of the two corrections, not one for every setting.
         const std::uint8_t path = blockPath_;
         if (path == kPathPoly)
         {
+            if constexpr (std::is_same_v<T, double>)
+            {
+                if (numSamples == 1 && waveform_ == Waveform::Square)
+                {
+#if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+                    buffer[0] = pulseSample();
+#else
+                    buffer[0] = plainSample<Waveform::Square>();
+#endif
+                    return;
+                }
+            }
             // Above polyLimit_, and a longer block that spans more than
             // polySpan_ cycles (see kPolyBounds), by renderPoly(); the others
             // by stretches found one at a time and the samples next to a
@@ -2671,7 +3077,34 @@ public:
             case kSampleTable + 3: renderMovingTable<Waveform::Triangle>(buffer, numSamples, frequencies); return;
             case kSamplePlain + 0: renderMovingSine(buffer, numSamples, frequencies); return;
             case kSamplePlain + 1: renderMovingPoly<Waveform::Saw>(buffer, numSamples, frequencies); return;
-            case kSamplePlain + 2: renderMovingPoly<Waveform::Square>(buffer, numSamples, frequencies); return;
+            case kSamplePlain + 2:
+#if !defined(DSPARK_OSC_PULSE_GCC_AVX2)
+                if constexpr (std::is_same_v<T, double>)
+                {
+                    if (numSamples == 1)
+                    {
+                        const Phase ph = phase_;
+                        const Phase in = phaseInc_;
+                        takeFrequency<Waveform::Sine>(frequencies[0]);
+                        const Phase inc = phaseInc_;
+                        const Phase sum = ph + inc;
+                        phase_ = (sum >= 1.0) ? sum - 1.0 : sum;
+
+                        // Grid sums are exact. If both steps stay inside
+                        // this half of the pulse, neither edge contributes.
+                        const bool high = ph < pulseWidth_;
+                        const Phase left = high ? 0.0 : pulseWidth_;
+                        const Phase right = high ? pulseWidth_ : 1.0;
+                        if (ph - in >= left && sum <= right)
+                            buffer[0] = (high ? 1.0 : -1.0) - pulseDc_;
+                        else
+                            buffer[0] = stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
+                        return;
+                    }
+                }
+#endif
+                renderMovingPoly<Waveform::Square>(buffer, numSamples, frequencies);
+                return;
             case kSamplePlain + 3: renderMovingTriangle(buffer, numSamples, frequencies); return;
             default: renderMovingSamples(buffer, numSamples, frequencies); return;
         }
@@ -3389,6 +3822,29 @@ private:
 #endif
     }
 
+    // p.below is the first grid point at or after the fall. The
+    // caller has checked that exactly one step covers the edge.
+    [[nodiscard]] static DSPARK_OSC_INLINE Phase coveredFall(std::uint64_t h, std::uint64_t lead,
+                                                             std::uint64_t lag, const MovingPulse& p) noexcept
+    {
+        const bool after = h < lag;
+        const Phase fraction = phaseOf(p.below) - p.edgeAt;
+#if DSPARK_OSC_SHARED_QUOTIENT
+        const Phase delta = phaseOf(after ? h : h + lead - kCycleUnits) + fraction;
+#else
+        const Phase delta = (after ? phaseOf(h) : -phaseOf(kCycleUnits - h)) + fraction;
+#endif
+        Phase step = phaseOf(after ? lag : lead);
+        DSPARK_OSC_ROUNDED(step);
+#if DSPARK_OSC_SHARED_QUOTIENT
+        const Phase t = delta / step;
+        return after ? blepAfter(t) : blepAhead(t);
+#else
+        const Phase t = delta / step;
+        return after ? blepAfter(t) : blepBefore(t);
+#endif
+    }
+
     /**
      * @brief stepValue()'s saw (W Saw) or pulse (W Square, @p p) for the
      *        sample at the grid units @p u, @p next the units of the sample
@@ -3402,7 +3858,11 @@ private:
      * quotient the sample before took: next < lead is the wrap of the own
      * step, u < lag the wrap of the step before.
      */
+#if defined(DSPARK_OSC_PULSE_JOINED_STEP)
+    template <Waveform W, bool Joined = false>
+#else
     template <Waveform W>
+#endif
     static DSPARK_OSC_INLINE T movingPolyValue(std::uint64_t u, std::uint64_t next, std::uint64_t lead,
                                                std::uint64_t lag, [[maybe_unused]] const MovingPulse& p) noexcept
     {
@@ -3418,8 +3878,21 @@ private:
         {
             const std::uint64_t h = (u - p.below) & kMask;
             const std::uint64_t hNext = (next - p.below) & kMask;
+            // The past distance in units is h plus a fraction in
+            // [0,1). Its integer part decides the incoming interval.
+            // A positive lead spans the fall exactly when hNext < lead,
+            // including the zero residual at an exact endpoint.
+#if defined(DSPARK_OSC_PULSE_JOINED_STEP)
+            // A step below the threshold still advances the phase.
+            // Test the windows at u + lead where lead is zero there.
+            const std::uint64_t at = u + lead;
+            const std::uint64_t reach = lag + lead;
+            const bool nearWrap = Joined ? (at & kMask) < reach : (u < lag || next < lead);
+            const bool nearFall = Joined ? ((at - p.below) & kMask) < reach : (h < lag || hNext < lead);
+#else
             const bool nearWrap = u < lag || next < lead;
-            const bool nearFall = p.fallOnGrid ? (h < lag || hNext < lead) : (((hNext + 2) & kMask) < lead + lag + 4);
+            const bool nearFall = h < lag || hNext < lead;
+#endif
             if (!(nearWrap || nearFall)) return (u < p.below) ? p.highOut : p.lowOut;
             Phase raw = (u < p.below) ? 1.0 : -1.0;
             if (nearWrap)
@@ -3435,9 +3908,7 @@ private:
                 }
                 else
                 {
-                    Phase halfPhase = phaseOf(u) + (1.0 - p.edgeAt);
-                    if (halfPhase >= 1.0) halfPhase -= 1.0;
-                    raw -= polyBlepStep(halfPhase, phaseOf(lead), phaseOf(lag));
+                    raw -= coveredFall(h, lead, lag, p);
                 }
             }
             return static_cast<T>(raw - p.dc);
@@ -3463,22 +3934,39 @@ private:
         constexpr std::uint64_t kMask = kCycleUnits - 1;
         const T top = nyquist_;
         const double perSample = invSampleRate_;
-        std::uint64_t lag = movingReach(unitsOnGrid(inc));
+        // Where the clock stays in grid units, convert only at entry and
+        // exit. A missing frequency leaves the last increment in effect.
+#if defined(DSPARK_OSC_PULSE_GRID_STEP)
+        constexpr bool useUnits = W == Waveform::Square && std::is_same_v<T, double>;
+#else
+        constexpr bool useUnits = false;
+#endif
+        std::uint64_t du = unitsOnGrid(inc);
+        std::uint64_t lag = movingReach(du);
         for (size_t i = 0; i < n; ++i)
         {
             const T f = frequencies[i];
             if (f == f)
             {
                 freq = std::clamp(f, T(0), top);
-                inc = toGrid(std::min(static_cast<Phase>(freq) * perSample, 0.5));
+                const Phase step = std::min(static_cast<Phase>(freq) * perSample, 0.5);
+                if constexpr (useUnits)
+                    du = static_cast<std::uint64_t>(static_cast<std::int64_t>(step * kGridUnits + 0.5));
+                else
+                    inc = toGrid(step);
             }
-            const std::uint64_t du = unitsOnGrid(inc);
+            if constexpr (!useUnits) du = unitsOnGrid(inc);
             const std::uint64_t lead = movingReach(du);
             const std::uint64_t next = (u + du) & kMask;
+#if defined(DSPARK_OSC_PULSE_JOINED_STEP)
+            out[i] = movingPolyValue<W, W == Waveform::Square && std::is_same_v<T, double>>(u, next, lead, lag, p);
+#else
             out[i] = movingPolyValue<W>(u, next, lead, lag, p);
+#endif
             u = next;
             lag = lead;
         }
+        if constexpr (useUnits) inc = phaseOf(du);
     }
 
     /** @brief The saw's ramp 2 ph - 1 at the grid units @p u, rounded once
@@ -3545,7 +4033,7 @@ private:
             else
             {
                 const std::uint64_t hNext = (next - p.below) & kMask;
-                const bool nearFall = p.fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < reach + 4);
+                const bool nearFall = hNext < reach;
                 if (next < reach || nearFall) [[unlikely]]
                     *out = movingPolyValue<W>(u, next, d, lag, p);
                 else
@@ -3559,9 +4047,10 @@ private:
 
     /**
      * @brief movingPolyRun() in one pass that carries each edge's residual on
-     *        to the sample after it, for the saw and a pulse whose falling
-     *        edge lies on the grid: one quotient an edge where it is shared
-     *        (DSPARK_OSC_SHARED_QUOTIENT), worked out by the sample before it.
+     *        to the sample after it. The saw and a pulse with an edge on
+     *        the grid can pass the quotient to the next sample. Builds
+     *        that also carry a fall between grid points add the fraction
+     *        of a unit to the distance before dividing.
      *
      * A sample whose own step takes the phase over an edge (the sum of its
      * units and the step's at or past a cycle, the falling edge's on the half
@@ -3582,10 +4071,21 @@ private:
         const std::uint64_t lag = du[-1];
         Phase wrapCarry = 0.0;
         [[maybe_unused]] Phase fallCarry = 0.0;
+#if defined(DSPARK_OSC_PULSE_FRACTION)
+        [[maybe_unused]] const Phase fraction =
+            static_cast<Phase>(static_cast<std::int64_t>(p.below)) - p.edgeAt * kGridUnits;
+#endif
         bool carried = false;
         if (u < lag) [[unlikely]]
         {
+#if defined(DSPARK_OSC_PULSE_TICK_WRAP)
+            if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
+                wrapCarry = blepAfter(static_cast<Phase>(static_cast<std::int64_t>(u)) / static_cast<Phase>(static_cast<std::int64_t>(lag)));
+            else
+                wrapCarry = blepAfter(phaseOf(u) / phaseOf(lag));
+#else
             wrapCarry = blepAfter(phaseOf(u) / phaseOf(lag));
+#endif
             carried = true;
         }
         if constexpr (W != Waveform::Saw)
@@ -3593,7 +4093,18 @@ private:
             const std::uint64_t h = (u - p.below) & kMask;
             if (h < lag) [[unlikely]]
             {
+#if defined(DSPARK_OSC_PULSE_FRACTION)
+                if constexpr (std::is_same_v<T, double> && DSPARK_OSC_SHARED_QUOTIENT)
+                {
+                    Phase span = static_cast<Phase>(static_cast<std::int64_t>(lag));
+                    DSPARK_OSC_ROUNDED(span);
+                    fallCarry = blepAfter((static_cast<Phase>(static_cast<std::int64_t>(h)) + fraction) / span);
+                }
+                else
+                    fallCarry = blepAfter(phaseOf(h) / phaseOf(lag));
+#else
                 fallCarry = blepAfter(phaseOf(h) / phaseOf(lag));
+#endif
                 carried = true;
             }
         }
@@ -3632,9 +4143,46 @@ private:
                 {
                     Phase raw = (u < p.below) ? 1.0 : -1.0;
                     Phase wrapAfter = 0.0, fallAfter = 0.0;
+#if defined(DSPARK_OSC_PULSE_TICK_WRAP)
+                    if constexpr (std::is_same_v<T, double>)
+                    {
+                        if (wrap)
+                        {
+                            const Phase t = static_cast<Phase>(static_cast<std::int64_t>(next)) / static_cast<Phase>(static_cast<std::int64_t>(d));
+                            raw += blepAhead(t);
+                            wrapAfter = blepAfter(t);
+                        }
+                        else raw += wrapCarry;
+                    }
+                    else
+                        raw += wrap ? blepBeforeCarry(phaseOf(u), next, phaseOf(d), wrapAfter) : wrapCarry;
+#else
                     raw += wrap ? blepBeforeCarry(phaseOf(u), next, phaseOf(d), wrapAfter) : wrapCarry;
+#endif
+#if defined(DSPARK_OSC_PULSE_FRACTION)
+                    if constexpr (std::is_same_v<T, double> && DSPARK_OSC_SHARED_QUOTIENT)
+                    {
+                        if (fall)
+                        {
+                            // The phase above the fall is the integer
+                            // distance plus the part below the grid point.
+                            Phase span = static_cast<Phase>(static_cast<std::int64_t>(d));
+                            DSPARK_OSC_ROUNDED(span);
+                            const Phase t = (static_cast<Phase>(static_cast<std::int64_t>(hNext)) + fraction) / span;
+                            raw -= blepAhead(t);
+                            fallAfter = blepAfter(t);
+                        }
+                        else raw -= fallCarry;
+                    }
+                    else
+                    {
+                        raw -= fall ? blepBeforeCarry(phaseOf((u - p.below) & kMask), hNext, phaseOf(d), fallAfter)
+                                    : fallCarry;
+                    }
+#else
                     raw -= fall ? blepBeforeCarry(phaseOf((u - p.below) & kMask), hNext, phaseOf(d), fallAfter)
                                 : fallCarry;
+#endif
                     out[i] = static_cast<T>(raw - p.dc);
                     wrapCarry = wrapAfter;
                     fallCarry = fallAfter;
@@ -3680,7 +4228,7 @@ private:
             else
             {
                 const std::uint64_t hNext = (next - p.below) & kMask;
-                edge = edge || (p.fallOnGrid ? (hNext < reach) : (((hNext + 2) & kMask) < reach + 4));
+                edge = edge || hNext < reach;
                 out[i] = (u < p.below) ? p.highOut : p.lowOut;
             }
             at[i] = u;
@@ -3809,8 +4357,8 @@ private:
 
     /**
      * @brief Whether renderMovingPolySteps() writes a piece whose largest
-     *        increment is @p high units by movingPolyCarry() (the saw, and a
-     *        pulse whose falling edge is on the grid).
+     *        increment is @p high units by movingPolyCarry(). The caller
+     *        checks whether the falling edge is eligible.
      *
      * On x86 always: there the formula takes the pieces where it costs less
      * than the kernels (movingTakesBlocks()), and that is how it was
@@ -3847,9 +4395,8 @@ private:
      * its units worked out several at a time (movingPieceTest()) and is
      * written by the per-sample formula on them: in one pass that carries
      * each edge's residual on where movingCarries() (movingPolyCarry()),
-     * elsewhere and for a pulse whose falling edge is off the grid by
-     * movingPolyRun(), or movingPolyList() from kMovingListUnits on. What
-     * neither takes (a
+     * or by movingPolyRun() and, from kMovingListUnits on, movingPolyList()
+     * where the residual is computed on each side. What neither takes (a
      * frequency that is NaN or out of range, an increment below polyBlep()'s
      * least, samples past the kernels' last whole register) takes its
      * frequencies one by one.
@@ -3862,6 +4409,41 @@ private:
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
     {
+#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+        if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
+        {
+            if (n == 1)
+            {
+                const Phase ph = phase_;
+                const Phase in = phaseInc_;
+                takeFrequency<Waveform::Sine>(frequencies[0]);
+                const Phase inc = phaseInc_;
+                const Phase sum = ph + inc;
+                phase_ = (sum >= 1.0) ? sum - 1.0 : sum;
+
+                // Grid sums are exact. If both steps stay inside
+                // this half of the pulse, neither edge contributes.
+                const bool high = ph < pulseWidth_;
+                const Phase left = high ? 0.0 : pulseWidth_;
+                const Phase right = high ? pulseWidth_ : 1.0;
+                if (ph - in >= left && sum <= right)
+                    out[0] = (high ? 1.0 : -1.0) - pulseDc_;
+                else
+                    out[0] = stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
+                return;
+            }
+        }
+#endif
+#if !defined(DSPARK_OSC_PULSE_SAVE_LAST)
+        if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
+        {
+            if (n != 0 && out == frequencies) [[unlikely]]
+            {
+                renderMovingSamples(out, n, frequencies);
+                return;
+            }
+        }
+#endif
         if (!detail::movingBlepWide() || n == 0 || !movingTakesBlocks<W>(frequencies[0], n, movingPulse()))
             renderMovingPolySteps<W>(out, n, frequencies);
         else
@@ -3874,6 +4456,16 @@ private:
     template <Waveform W>
     DSPARK_OSC_BLOCKS_INLINE void renderMovingPolyBlocks(T* out, size_t n, const T* frequencies) noexcept
     {
+#if defined(DSPARK_OSC_PULSE_SAVE_LAST)
+        if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
+        {
+            if (n != 0 && out == frequencies) [[unlikely]]
+            {
+                renderMovingSamples(out, n, frequencies);
+                return;
+            }
+        }
+#endif
         const MovingPulse p = movingPulse();
         T freq = frequency_;
         Phase inc = phaseInc_;
@@ -3936,13 +4528,25 @@ private:
                 movingPolySamples<W>(out + i, m, f, u, freq, inc, p);
                 continue;
             }
+#if defined(DSPARK_OSC_PULSE_SAVE_LAST)
+            if constexpr (W == Waveform::Square && std::is_same_v<T, double>) freq = f[m - 1];
+#endif
+#if defined(DSPARK_OSC_PULSE_FRACTION)
+            if ((W == Waveform::Saw || p.fallOnGrid || (std::is_same_v<T, double> && DSPARK_OSC_SHARED_QUOTIENT))
+                && movingCarries<W>(range.high))
+#else
             if ((W == Waveform::Saw || p.fallOnGrid) && movingCarries<W>(range.high))
+#endif
                 u = movingPolyCarry<W>(out + i, count, u, du, p);
             else
                 u = (range.high >= kMovingListUnits) ? movingPolyList<W>(out + i, count, u, du, p)
                                                      : movingPolyRun<W>(out + i, count, u, du, p);
             inc = phaseOf(du[m - 1]);
+#if defined(DSPARK_OSC_PULSE_SAVE_LAST)
+            if constexpr (W != Waveform::Square || !std::is_same_v<T, double>) freq = f[m - 1];
+#else
             freq = f[m - 1];
+#endif
         }
         leaveMovingPoly(freq, inc, u);
     }
@@ -5930,9 +6534,40 @@ private:
         {
             Phase raw = (ph < width) ? 1.0 : -1.0;
             raw += polyBlepStep(ph, inc, in);
-            Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
-            if (halfPhase >= 1.0) halfPhase -= 1.0;
-            raw -= polyBlepStep(halfPhase, inc, in);
+#if !defined(DSPARK_OSC_PULSE_NO_INLINE_SHIFT)
+            if constexpr (std::is_same_v<T, float>)
+            {
+                Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
+                if (halfPhase >= 1.0) halfPhase -= 1.0;
+                raw -= polyBlepStep(halfPhase, inc, in);
+            }
+            else
+            {
+#if defined(DSPARK_OSC_PULSE_STEP_TURN)
+                const Phase turn = ph < width ? 1.0 : 0.0;
+                const Phase previous = ph + turn;
+                const Phase next = (ph + inc) - (1.0 - turn);
+                if (previous - in < width && in >= 1e-10)
+                {
+                    DSPARK_OSC_ROUNDED(in);
+                    raw -= blepAfter((previous - width) / in);
+                }
+                else if (next > width && inc >= 1e-10)
+                {
+                    DSPARK_OSC_ROUNDED(inc);
+#if DSPARK_OSC_SHARED_QUOTIENT
+                    raw -= blepAhead((next - width) / inc);
+#else
+                    raw -= blepBefore(((ph - (1.0 - turn)) - width) / inc);
+#endif
+                }
+#else
+                raw -= fallingResidual<false>(ph, static_cast<Phase>(width), inc, in);
+#endif
+            }
+#else
+            raw -= fallingResidual<false>(ph, static_cast<Phase>(width), inc, in);
+#endif
             return static_cast<T>(raw - static_cast<Phase>(dc));
         }
     }
@@ -8145,6 +8780,26 @@ private:
 #undef DSPARK_OSC_MSVC_INLINE
 #undef DSPARK_OSC_ROUNDED
 #undef DSPARK_OSC_X86_KERNELS
+#undef DSPARK_OSC_PULSE_HINT
+#undef DSPARK_OSC_PULSE_GCC_AVX2
+#undef DSPARK_OSC_PULSE_BRANCH_WRAP
+#undef DSPARK_OSC_PULSE_VECTOR_WINDOWS
+#undef DSPARK_OSC_PULSE_CLANG_AVX2
+#undef DSPARK_OSC_PULSE_RARE_EDGE
+#undef DSPARK_OSC_PULSE_INTERIOR
+#undef DSPARK_OSC_PULSE_TURN
+#undef DSPARK_OSC_PULSE_PREVIOUS_LEVEL
+#undef DSPARK_OSC_PULSE_NO_INLINE_SHIFT
+#undef DSPARK_OSC_PULSE_STEP_TURN
+#undef DSPARK_OSC_PULSE_SAVE_LAST
+#undef DSPARK_OSC_PULSE_FRACTION
+#undef DSPARK_OSC_PULSE_JOINED_STEP
+#undef DSPARK_OSC_PULSE_GRID_STEP
+#undef DSPARK_OSC_PULSE_TICK_WRAP
+#undef DSPARK_OSC_PULSE_HOLD_RISE
+#undef DSPARK_OSC_PULSE_SPLIT_MARKS
+#undef DSPARK_OSC_PULSE_LIMIT_AFTER
+#undef DSPARK_OSC_PULSE_MASK_STEP
 #undef DSPARK_OSC_APPLE_KERNELS
 #undef DSPARK_OSC_NEON_LIMITS
 #undef DSPARK_OSC_LINE_PERIOD

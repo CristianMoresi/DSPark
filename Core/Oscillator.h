@@ -200,7 +200,7 @@
 #if defined(DSPARK_OSC_NEON_LIMITS) || defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
   #define DSPARK_OSC_PULSE_FRACTION 1
 #endif
-#if defined(DSPARK_OSC_PULSE_CLANG_ARM)
+#if defined(DSPARK_OSC_PULSE_CLANG_ARM) || defined(DSPARK_OSC_AVX2_LIMITS)
   #define DSPARK_OSC_PULSE_HINT [[unlikely]]
 #else
   #define DSPARK_OSC_PULSE_HINT
@@ -1176,9 +1176,9 @@ private:
                 }
                 if (ph < width)
                 {
-                    if (end > width) raw -= blepAhead((end - width) / inc);
+                    if (end > width) DSPARK_OSC_PULSE_HINT raw -= blepAhead((end - width) / inc);
                 }
-                else if (ph - inc < width) raw -= blepAfter((ph - width) / inc);
+                else if (ph - inc < width) DSPARK_OSC_PULSE_HINT raw -= blepAfter((ph - width) / inc);
 #else
 #if defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL)
                 const Phase turn = ph < width ? 1.0 : 0.0;

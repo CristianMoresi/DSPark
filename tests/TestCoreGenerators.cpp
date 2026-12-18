@@ -4170,6 +4170,26 @@ DSPARK_TEST(Oscillator_pulse_uses_the_incoming_step_at_an_off_grid_fall)
     std::cout << "  pulse step, differences or flags " << bad << ", worst " << peak << "\n";
     EXPECT_EQ(bad, 0L);
     EXPECT_LT(peak, 1e-14);
+
+    // Repeating a pitch must keep the new rate and the sign of zero.
+    O pulse;
+    pulse.prepare(fs);
+    pulse.setWaveform(O::Waveform::Square);
+    pulse.setAntiAliasing(O::AntiAliasing::PolyBLEP);
+    pulse.setFrequency(fs / 16);
+    pulse.prepare(fs / 2);
+    pulse.setPhase(0.0);
+    pulse.setFrequency(fs / 16);
+    (void) pulse.getNextSample();
+    EXPECT_EQ(pulse.getPhase(), 0.125);
+    pulse.setFrequency(0.0);
+    pulse.setFrequency(-0.0);
+    EXPECT_TRUE(std::signbit(pulse.getFrequency()));
+    pulse.setFrequency(0.0);
+    EXPECT_TRUE(!std::signbit(pulse.getFrequency()));
+    pulse.setFrequency(fs / 4);
+    pulse.prepare(fs / 4);
+    EXPECT_EQ(pulse.getFrequency(), fs / 8);
 }
 
 DSPARK_TEST(Oscillator_finite_pitch_blocks_avoid_invalid_division_and_overflow)

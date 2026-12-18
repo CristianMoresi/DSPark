@@ -651,7 +651,7 @@ public:
         // triangleBlendAt()): its anchor is solved again.
         triAnchorInc_ = -1.0;
         triNormInc_ = -1.0;
-        setFrequency(frequency_);
+        applyFrequency(frequency_);
         clearStep();
         if (!syncOn_) primeMinBlep();
         // Under hard sync the slave's late history takes the delay and the
@@ -688,9 +688,18 @@ public:
         // comparisons false), which would poison phaseInc_ and the phase
         // accumulator forever. Matches Phasor/WavetableOscillator guards.
         if (freq != freq) return;
-        // Clamp frequency to valid bounds [0, Nyquist] to prevent aliasing breakdown
-        frequency_ = std::clamp(freq, T(0), nyquist_);
-        updatePhaseInc();
+#if defined(DSPARK_OSC_AVX2_LIMITS)
+        if constexpr (std::is_same_v<T, double>)
+        {
+            // A plain pulse has no pending step or sync to update. Match
+            // both signs of zero separately. Before prepare() the initial
+            // nonzero pitch need not have an increment yet.
+            if (std::bit_cast<std::uint64_t>(freq) == std::bit_cast<std::uint64_t>(frequency_)
+                && samplePath_ == kSamplePlain + 2 && (freq == 0.0 || phaseInc_ != 0.0))
+                return;
+        }
+#endif
+        applyFrequency(freq);
     }
 
     /**
@@ -8250,6 +8259,13 @@ private:
         return 0.0;
     }
 
+
+    /** @brief Apply a pitch at the current rate, even if only the rate changed. */
+    DSPARK_OSC_INLINE void applyFrequency(T freq) noexcept
+    {
+        frequency_ = std::clamp(freq, T(0), nyquist_);
+        updatePhaseInc();
+    }
 
     /** @brief Centralized method to update phase increment and normalization. */
     DSPARK_OSC_INLINE void updatePhaseInc() noexcept

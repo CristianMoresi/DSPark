@@ -486,9 +486,9 @@ inline Vec<double, kVecWidth<double>>::V plainBlepStepValue(Vec<double, kVecWidt
 // of phase under the exponent of 1. The subtraction is exact.
 inline __m256d pulsePhase(__m256i count) noexcept
 {
-    const __m256i phase = _mm256_srli_epi64(count, 12);
-    const __m256i bits = _mm256_or_si256(phase, _mm256_set1_epi64x(0x3ff0000000000000LL));
-    return _mm256_sub_pd(_mm256_castsi256_pd(bits), _mm256_set1_pd(1.0));
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d phase = _mm256_castsi256_pd(_mm256_srli_epi64(count, 12));
+    return _mm256_sub_pd(_mm256_or_pd(phase, one), one);
 }
 
 // Evaluate a held pulse directly from the counter. Each step is

@@ -1157,9 +1157,9 @@ private:
             if constexpr (std::is_same_v<T, double>)
             {
 #if defined(DSPARK_OSC_PULSE_AVX2)
-                if (inc < 1e-10) return ph < width ? 1.0 - dc : -1.0 - dc;
                 const bool high = ph < width;
                 Phase raw = high ? 1.0 : -1.0;
+                if (inc < 1e-10) return raw - dc;
                 const Phase end = ph + inc;
                 DSPARK_OSC_ROUNDED(inc);
                 // If the fall is between this sample and a wrap inside

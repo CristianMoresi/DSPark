@@ -169,66 +169,38 @@
   #define DSPARK_OSC_AVX2_LIMITS 1
 #endif
 
-// Compare the phase with each edge before subtracting the pulse width.
-// These switches select the measured order of the scalar operations,
-// the handling of the last pitch and the corresponding vector kernels.
-#if defined(DSPARK_OSC_NEON_LIMITS)
-  #define DSPARK_OSC_PULSE_NO_INLINE_SHIFT 1
-  #define DSPARK_OSC_PULSE_FRACTION 1
-#elif defined(DSPARK_OSC_AVX2_LIMITS)
-  #define DSPARK_OSC_PULSE_GCC_AVX2 1
-  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
-  #define DSPARK_OSC_PULSE_RARE_EDGE 1
-  #define DSPARK_OSC_PULSE_NO_INLINE_SHIFT 1
-  #define DSPARK_OSC_PULSE_FRACTION 1
-  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
-#elif defined(DSPARK_OSC_X86_KERNELS) && defined(__x86_64__) && !defined(__clang__) \
-    && !(defined(__AVX2__) && defined(__FMA__))
-  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
-  #define DSPARK_OSC_PULSE_NO_INLINE_SHIFT 1
-  #define DSPARK_OSC_PULSE_SAVE_LAST 1
-  #define DSPARK_OSC_PULSE_FRACTION 1
-  #define DSPARK_OSC_PULSE_TICK_WRAP 1
-  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
-  #define DSPARK_OSC_PULSE_MASK_STEP 1
+// The correction uses the same side of the falling edge as the level.
+// Select the measured instruction order and block kernels once per build.
+#if defined(DSPARK_OSC_AVX2_LIMITS)
+  #define DSPARK_OSC_PULSE_AVX2 1
+#elif defined(DSPARK_OSC_X86_KERNELS) && defined(__x86_64__)
+  #if defined(__clang__) && defined(__AVX2__) && defined(__FMA__)
+    #define DSPARK_OSC_PULSE_AVX2 1
+    #define DSPARK_OSC_PULSE_CLANG_AVX2 1
+  #elif defined(__clang__)
+    #define DSPARK_OSC_PULSE_CLANG_BASE 1
+  #elif !defined(__AVX2__) || !defined(__FMA__)
+    #define DSPARK_OSC_PULSE_GCC_BASE 1
+  #endif
 #elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64) && !defined(_M_ARM64EC)
-  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
-  #define DSPARK_OSC_PULSE_TURN 1
-  #define DSPARK_OSC_PULSE_PREVIOUS_LEVEL 1
-  #define DSPARK_OSC_PULSE_SAVE_LAST 1
-  #define DSPARK_OSC_PULSE_FRACTION 1
-  #define DSPARK_OSC_PULSE_HOLD_RISE 1
-  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
-  #define DSPARK_OSC_PULSE_LIMIT_AFTER 1
-#elif defined(DSPARK_OSC_X86_KERNELS) && defined(__x86_64__) && defined(__clang__) \
-    && !(defined(__AVX2__) && defined(__FMA__))
-  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
-  #define DSPARK_OSC_PULSE_TURN 1
-  #define DSPARK_OSC_PULSE_PREVIOUS_LEVEL 1
-  #define DSPARK_OSC_PULSE_GRID_STEP 1
-  #define DSPARK_OSC_PULSE_SAVE_LAST 1
-  #define DSPARK_OSC_PULSE_FRACTION 1
-  #define DSPARK_OSC_PULSE_JOINED_STEP 1
-  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
-  #define DSPARK_OSC_PULSE_MASK_STEP 1
-#elif defined(DSPARK_OSC_X86_KERNELS) && defined(__x86_64__) && defined(__clang__) \
-    && defined(__AVX2__) && defined(__FMA__)
-  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
-  #define DSPARK_OSC_PULSE_CLANG_AVX2 1
-  #define DSPARK_OSC_PULSE_RARE_EDGE 1
-  #define DSPARK_OSC_PULSE_FRACTION 1
-  #define DSPARK_OSC_PULSE_SPLIT_MARKS 1
-  #define DSPARK_OSC_PULSE_MASK_STEP 1
+  #define DSPARK_OSC_PULSE_MSVC 1
 #elif defined(__clang__) && !defined(_MSC_VER) && defined(__aarch64__) && !defined(__APPLE__)
-  #define DSPARK_OSC_PULSE_BRANCH_WRAP 1
-  #define DSPARK_OSC_PULSE_TURN 1
-  #define DSPARK_OSC_PULSE_STEP_TURN 1
-#elif defined(DSPARK_OSC_APPLE_KERNELS)
-  #define DSPARK_OSC_PULSE_BRANCH_WRAP 1
-  #define DSPARK_OSC_PULSE_INTERIOR 1
-  #define DSPARK_OSC_PULSE_TURN 1
+  #define DSPARK_OSC_PULSE_CLANG_ARM 1
 #endif
-#if defined(DSPARK_OSC_PULSE_RARE_EDGE)
+
+#if defined(DSPARK_OSC_PULSE_CLANG_BASE) || defined(DSPARK_OSC_PULSE_MSVC)
+  #define DSPARK_OSC_PULSE_PREVIOUS_LEVEL 1
+#endif
+#if defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL) || defined(DSPARK_OSC_PULSE_GCC_BASE)
+  #define DSPARK_OSC_PULSE_SAVE_LAST 1
+#endif
+#if defined(DSPARK_OSC_PULSE_SAVE_LAST) || defined(DSPARK_OSC_PULSE_AVX2)
+  #define DSPARK_OSC_PULSE_VECTOR_WINDOWS 1
+#endif
+#if defined(DSPARK_OSC_NEON_LIMITS) || defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+  #define DSPARK_OSC_PULSE_FRACTION 1
+#endif
+#if defined(DSPARK_OSC_PULSE_CLANG_ARM)
   #define DSPARK_OSC_PULSE_HINT [[unlikely]]
 #else
   #define DSPARK_OSC_PULSE_HINT
@@ -1068,7 +1040,7 @@ private:
         const Phase ph = phase_;
         const Phase inc = phaseInc_;
         Phase next = ph + inc;
-#if defined(DSPARK_OSC_PULSE_BRANCH_WRAP)
+#if defined(DSPARK_OSC_PULSE_CLANG_ARM) || defined(DSPARK_OSC_APPLE_KERNELS)
         if (next >= 1.0) [[unlikely]]
         {
             next -= 1.0;
@@ -1184,7 +1156,7 @@ private:
         {
             if constexpr (std::is_same_v<T, double>)
             {
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_PULSE_AVX2)
                 Phase raw = (ph < width) ? 1.0 : -1.0;
                 if (inc < 1e-10) return raw - dc;
                 const Phase end = ph + inc;
@@ -1208,11 +1180,6 @@ private:
                 }
                 else if (ph - inc < width) raw -= blepAfter((ph - width) / inc);
 #else
-#if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
-                if (inc < 1e-10) [[unlikely]] return (ph < width ? 1.0 : -1.0) - dc;
-                DSPARK_OSC_ROUNDED(inc);
-                Phase raw = (ph < width) ? 1.0 : -1.0;
-#else
 #if defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL)
                 const Phase turn = ph < width ? 1.0 : 0.0;
                 Phase raw = (turn + turn) - 1.0;
@@ -1220,7 +1187,7 @@ private:
                 Phase raw = (ph < width) ? 1.0 : -1.0;
 #endif
                 if (inc < 1e-10) return raw - dc;
-#if defined(DSPARK_OSC_PULSE_INTERIOR)
+#if defined(DSPARK_OSC_APPLE_KERNELS)
                 // The endpoints lie on the phase grid. Only the width
                 // can fall between two consecutive points.
                 const bool upper = ph < width;
@@ -1230,7 +1197,6 @@ private:
                     return (upper ? 1.0 : -1.0) - dc;
 #endif
                 DSPARK_OSC_ROUNDED(inc);
-#endif
                 if (ph < inc) DSPARK_OSC_PULSE_HINT raw += blepAfter(ph / inc);
                 else if (ph > 1.0 - inc) DSPARK_OSC_PULSE_HINT
                 {
@@ -1240,7 +1206,7 @@ private:
                     raw += blepBefore((ph - 1.0) / inc);
 #endif
                 }
-#if defined(DSPARK_OSC_PULSE_TURN)
+#if defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL) || defined(DSPARK_OSC_PULSE_CLANG_ARM) || defined(DSPARK_OSC_APPLE_KERNELS)
 #if !defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL)
                 const Phase turn = ph < width ? 1.0 : 0.0;
 #endif
@@ -1288,7 +1254,7 @@ private:
             {
                 Phase raw = (ph < width) ? 1.0 : -1.0;
                 raw += polyBlep(ph, inc);
-#if !defined(DSPARK_OSC_PULSE_NO_INLINE_SHIFT)
+#if !defined(DSPARK_OSC_NEON_LIMITS) && !defined(DSPARK_OSC_AVX2_LIMITS) && !defined(DSPARK_OSC_PULSE_GCC_BASE)
                 Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
                 if (halfPhase >= 1.0) halfPhase -= 1.0;
                 raw -= polyBlep(halfPhase, inc);
@@ -2060,7 +2026,7 @@ private:
         }
     }
 
-#if defined(DSPARK_OSC_PULSE_RARE_EDGE)
+#if defined(DSPARK_OSC_PULSE_AVX2)
     // With a fixed nonzero step, a crossing has exactly two sample
     // positions, clipped at the block ends. The distance at the second
     // position is less than a step. Advance that distance by the
@@ -2609,7 +2575,7 @@ private:
         constexpr size_t kPiece = size_t(1) << 24;
         for (size_t i = 0; i < n; i += kPiece)
         {
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
             const int count = static_cast<int>(std::min(kPiece, n - i));
             int m = count;
             if constexpr (Way == kPolyVector && W == Waveform::Square && std::is_same_v<T, double>)
@@ -2633,7 +2599,7 @@ private:
                 }
                 else
                 {
-#if defined(DSPARK_OSC_PULSE_RARE_EDGE)
+#if defined(DSPARK_OSC_PULSE_AVX2)
                     if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
                         fixedPulseSpans(out + i, m, at, du, inc, perCycle * (1.0 / kGridUnits), tri);
                     else
@@ -2651,14 +2617,14 @@ private:
 #if defined(DSPARK_OSC_PULSE_CLANG_AVX2)
                 else if constexpr (std::is_same_v<T, double>)
                 {
-                    if (inc * 5.0 < std::max(width, 1.0 - width))
+                    if (inc * 7.0 < std::max(width, 1.0 - width))
                         detail::plainBlepRun<4>(out + i, m, at, du, steps, inc, width, dc);
                     else
                         detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
                 }
 #endif
                 else detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
                 if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
                 {
                     for (int filled = m; filled < count; filled += filled)
@@ -2869,11 +2835,11 @@ private:
             {
                 if constexpr (std::is_same_v<T, double>)
                 {
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2) || defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+#if defined(DSPARK_OSC_PULSE_AVX2)
                     const bool high = ph < pulseWidth_;
                     if (inc >= 1e-10 && ph - inc < (high ? 0.0 : pulseWidth_)) return 0;
                     const Phase limit = high ? pulseWidth_ : 1.0;
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
                     q = quietAdvances(ph, inc, limit, n);
                     std::fill_n(out, q, (high ? 1.0 : -1.0) - pulseDc_);
                     break;
@@ -2963,7 +2929,7 @@ public:
      * @param buffer Destination pointer (any alignment).
      * @param numSamples Number of samples to generate.
      */
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS) || defined(DSPARK_OSC_PULSE_GCC_BASE)
     DSPARK_OSC_INLINE void processBlock(T* buffer, size_t numSamples) noexcept
 #else
     void processBlock(T* buffer, size_t numSamples) noexcept
@@ -3078,27 +3044,12 @@ public:
             case kSamplePlain + 0: renderMovingSine(buffer, numSamples, frequencies); return;
             case kSamplePlain + 1: renderMovingPoly<Waveform::Saw>(buffer, numSamples, frequencies); return;
             case kSamplePlain + 2:
-#if !defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if !defined(DSPARK_OSC_AVX2_LIMITS) && !defined(DSPARK_OSC_PULSE_GCC_BASE)
                 if constexpr (std::is_same_v<T, double>)
                 {
                     if (numSamples == 1)
                     {
-                        const Phase ph = phase_;
-                        const Phase in = phaseInc_;
-                        takeFrequency<Waveform::Sine>(frequencies[0]);
-                        const Phase inc = phaseInc_;
-                        const Phase sum = ph + inc;
-                        phase_ = (sum >= 1.0) ? sum - 1.0 : sum;
-
-                        // Grid sums are exact. If both steps stay inside
-                        // this half of the pulse, neither edge contributes.
-                        const bool high = ph < pulseWidth_;
-                        const Phase left = high ? 0.0 : pulseWidth_;
-                        const Phase right = high ? pulseWidth_ : 1.0;
-                        if (ph - in >= left && sum <= right)
-                            buffer[0] = (high ? 1.0 : -1.0) - pulseDc_;
-                        else
-                            buffer[0] = stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
+                        buffer[0] = movingPulseSample(frequencies[0]);
                         return;
                     }
                 }
@@ -3858,7 +3809,7 @@ private:
      * quotient the sample before took: next < lead is the wrap of the own
      * step, u < lag the wrap of the step before.
      */
-#if defined(DSPARK_OSC_PULSE_JOINED_STEP)
+#if defined(DSPARK_OSC_PULSE_CLANG_BASE)
     template <Waveform W, bool Joined = false>
 #else
     template <Waveform W>
@@ -3882,7 +3833,7 @@ private:
             // [0,1). Its integer part decides the incoming interval.
             // A positive lead spans the fall exactly when hNext < lead,
             // including the zero residual at an exact endpoint.
-#if defined(DSPARK_OSC_PULSE_JOINED_STEP)
+#if defined(DSPARK_OSC_PULSE_CLANG_BASE)
             // A step below the threshold still advances the phase.
             // Test the windows at u + lead where lead is zero there.
             const std::uint64_t at = u + lead;
@@ -3936,7 +3887,7 @@ private:
         const double perSample = invSampleRate_;
         // Where the clock stays in grid units, convert only at entry and
         // exit. A missing frequency leaves the last increment in effect.
-#if defined(DSPARK_OSC_PULSE_GRID_STEP)
+#if defined(DSPARK_OSC_PULSE_CLANG_BASE)
         constexpr bool useUnits = W == Waveform::Square && std::is_same_v<T, double>;
 #else
         constexpr bool useUnits = false;
@@ -3958,7 +3909,7 @@ private:
             if constexpr (!useUnits) du = unitsOnGrid(inc);
             const std::uint64_t lead = movingReach(du);
             const std::uint64_t next = (u + du) & kMask;
-#if defined(DSPARK_OSC_PULSE_JOINED_STEP)
+#if defined(DSPARK_OSC_PULSE_CLANG_BASE)
             out[i] = movingPolyValue<W, W == Waveform::Square && std::is_same_v<T, double>>(u, next, lead, lag, p);
 #else
             out[i] = movingPolyValue<W>(u, next, lead, lag, p);
@@ -4078,7 +4029,7 @@ private:
         bool carried = false;
         if (u < lag) [[unlikely]]
         {
-#if defined(DSPARK_OSC_PULSE_TICK_WRAP)
+#if defined(DSPARK_OSC_PULSE_GCC_BASE)
             if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
                 wrapCarry = blepAfter(static_cast<Phase>(static_cast<std::int64_t>(u)) / static_cast<Phase>(static_cast<std::int64_t>(lag)));
             else
@@ -4143,7 +4094,7 @@ private:
                 {
                     Phase raw = (u < p.below) ? 1.0 : -1.0;
                     Phase wrapAfter = 0.0, fallAfter = 0.0;
-#if defined(DSPARK_OSC_PULSE_TICK_WRAP)
+#if defined(DSPARK_OSC_PULSE_GCC_BASE)
                     if constexpr (std::is_same_v<T, double>)
                     {
                         if (wrap)
@@ -4381,6 +4332,25 @@ private:
 #endif
     }
 
+    // A one-sample pitch block can skip both residuals if neither
+    // step leaves this half of the pulse. The grid sums are exact.
+    [[nodiscard]] DSPARK_OSC_INLINE T movingPulseSample(T frequency) noexcept
+    {
+        const Phase ph = phase_;
+        const Phase in = phaseInc_;
+        takeFrequency<Waveform::Sine>(frequency);
+        const Phase inc = phaseInc_;
+        const Phase sum = ph + inc;
+        phase_ = (sum >= 1.0) ? sum - 1.0 : sum;
+
+        const bool high = ph < pulseWidth_;
+        const Phase left = high ? 0.0 : pulseWidth_;
+        const Phase right = high ? pulseWidth_ : 1.0;
+        if (ph - in >= left && sum <= right)
+            return static_cast<T>((high ? 1.0 : -1.0) - pulseDc_);
+        return stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
+    }
+
     /**
      * @brief processBlock() with frequencies for the PolyBLEP saw (W Saw) or
      *        pulse (W Square).
@@ -4409,27 +4379,12 @@ private:
     template <Waveform W>
     DSPARK_NOINLINE void renderMovingPoly(T* out, size_t n, const T* frequencies) noexcept
     {
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS) || defined(DSPARK_OSC_PULSE_GCC_BASE)
         if constexpr (W == Waveform::Square && std::is_same_v<T, double>)
         {
             if (n == 1)
             {
-                const Phase ph = phase_;
-                const Phase in = phaseInc_;
-                takeFrequency<Waveform::Sine>(frequencies[0]);
-                const Phase inc = phaseInc_;
-                const Phase sum = ph + inc;
-                phase_ = (sum >= 1.0) ? sum - 1.0 : sum;
-
-                // Grid sums are exact. If both steps stay inside
-                // this half of the pulse, neither edge contributes.
-                const bool high = ph < pulseWidth_;
-                const Phase left = high ? 0.0 : pulseWidth_;
-                const Phase right = high ? pulseWidth_ : 1.0;
-                if (ph - in >= left && sum <= right)
-                    out[0] = (high ? 1.0 : -1.0) - pulseDc_;
-                else
-                    out[0] = stepValue<Waveform::Square>(ph, inc, in, pulseWidth_, pulseDc_);
+                out[0] = movingPulseSample(frequencies[0]);
                 return;
             }
         }
@@ -6534,7 +6489,7 @@ private:
         {
             Phase raw = (ph < width) ? 1.0 : -1.0;
             raw += polyBlepStep(ph, inc, in);
-#if !defined(DSPARK_OSC_PULSE_NO_INLINE_SHIFT)
+#if !defined(DSPARK_OSC_NEON_LIMITS) && !defined(DSPARK_OSC_AVX2_LIMITS) && !defined(DSPARK_OSC_PULSE_GCC_BASE)
             if constexpr (std::is_same_v<T, float>)
             {
                 Phase halfPhase = ph + (1.0 - static_cast<Phase>(width));
@@ -6543,7 +6498,7 @@ private:
             }
             else
             {
-#if defined(DSPARK_OSC_PULSE_STEP_TURN)
+#if defined(DSPARK_OSC_PULSE_CLANG_ARM)
                 const Phase turn = ph < width ? 1.0 : 0.0;
                 const Phase previous = ph + turn;
                 const Phase next = (ph + inc) - (1.0 - turn);
@@ -8780,26 +8735,17 @@ private:
 #undef DSPARK_OSC_MSVC_INLINE
 #undef DSPARK_OSC_ROUNDED
 #undef DSPARK_OSC_X86_KERNELS
-#undef DSPARK_OSC_PULSE_HINT
-#undef DSPARK_OSC_PULSE_GCC_AVX2
-#undef DSPARK_OSC_PULSE_BRANCH_WRAP
-#undef DSPARK_OSC_PULSE_VECTOR_WINDOWS
+#undef DSPARK_OSC_PULSE_AVX2
 #undef DSPARK_OSC_PULSE_CLANG_AVX2
-#undef DSPARK_OSC_PULSE_RARE_EDGE
-#undef DSPARK_OSC_PULSE_INTERIOR
-#undef DSPARK_OSC_PULSE_TURN
+#undef DSPARK_OSC_PULSE_CLANG_BASE
+#undef DSPARK_OSC_PULSE_GCC_BASE
+#undef DSPARK_OSC_PULSE_MSVC
+#undef DSPARK_OSC_PULSE_CLANG_ARM
 #undef DSPARK_OSC_PULSE_PREVIOUS_LEVEL
-#undef DSPARK_OSC_PULSE_NO_INLINE_SHIFT
-#undef DSPARK_OSC_PULSE_STEP_TURN
 #undef DSPARK_OSC_PULSE_SAVE_LAST
+#undef DSPARK_OSC_PULSE_VECTOR_WINDOWS
 #undef DSPARK_OSC_PULSE_FRACTION
-#undef DSPARK_OSC_PULSE_JOINED_STEP
-#undef DSPARK_OSC_PULSE_GRID_STEP
-#undef DSPARK_OSC_PULSE_TICK_WRAP
-#undef DSPARK_OSC_PULSE_HOLD_RISE
-#undef DSPARK_OSC_PULSE_SPLIT_MARKS
-#undef DSPARK_OSC_PULSE_LIMIT_AFTER
-#undef DSPARK_OSC_PULSE_MASK_STEP
+#undef DSPARK_OSC_PULSE_HINT
 #undef DSPARK_OSC_APPLE_KERNELS
 #undef DSPARK_OSC_NEON_LIMITS
 #undef DSPARK_OSC_LINE_PERIOD

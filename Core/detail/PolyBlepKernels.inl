@@ -165,63 +165,14 @@ inline typename Vec<double, W>::V plainBlepLanes(std::uint64_t u, const std::uin
 }
 #endif
 
-#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
-// Between separated edges, at most one window contributes. Clamp
-// a negative departure to zero and keep the sign of the edge separate.
-inline Vec<double, kVecWidth<double>>::V separateLevel(Vec<double, kVecWidth<double>>::V q,
+// If the two steps cannot reach both ends of a pulse interval,
+// only one residual can contribute. Its sign follows the level.
+template <bool Held>
+inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<double>>::V q,
                                                       Vec<double, kVecWidth<double>>::V edge,
                                                       Vec<double, kVecWidth<double>>::V inc,
+                                                      Vec<double, kVecWidth<double>>::V in,
                                                       Vec<double, kVecWidth<double>>::V level) noexcept
-{
-    using L = Vec<double, kVecWidth<double>>;
-    using V = L::V;
-    const V one = L::set1(1.0), zero = L::set1(0.0);
-    const auto high = L::lt(q, edge);
-    const V left = L::keepNot(high, edge);
-    const V right = L::select(high, edge, one);
-    const V x = L::sub(q, left);
-    const V y = L::sub(L::add(q, inc), right);
-    const auto past = L::lt(x, inc);
-    const V t = L::div(L::select(past, x, L::maxNum(y, zero)), inc);
-    V square = L::mul(t, t);
-    DSPARK_OSC_ROUNDED(square);
-    const V r = L::sub(L::sub(L::keep(past, L::add(t, t)), square), L::keep(past, one));
-    return L::madd(level, r, level);
-}
-
-#endif
-#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
-// Between separated edges, at most one window contributes. Clamp
-// a negative departure to zero and keep the sign of the edge separate.
-inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<double>>::V q,
-                                                      Vec<double, kVecWidth<double>>::V edge,
-                                                      Vec<double, kVecWidth<double>>::V inc,
-                                                      Vec<double, kVecWidth<double>>::V in) noexcept
-{
-    using L = Vec<double, kVecWidth<double>>;
-    using V = L::V;
-    const V one = L::set1(1.0), zero = L::set1(0.0);
-    const auto high = L::lt(q, edge);
-    const V left = L::keepNot(high, edge);
-    const V right = L::select(high, edge, one);
-    const V x = L::sub(q, left);
-    const V y = L::sub(L::add(q, inc), right);
-    const auto past = L::lt(x, in);
-    const V den = L::select(past, in, inc);
-    const V t = L::div(L::select(past, x, L::maxNum(y, zero)), den);
-    V square = L::mul(t, t);
-    DSPARK_OSC_ROUNDED(square);
-    const V r = L::sub(L::sub(L::keep(past, L::add(t, t)), square), L::keep(past, one));
-    return L::negateUnless(high, r);
-}
-#else
-// The pulse interval containing q has a left and a right endpoint.
-// This path is used only when the two steps cannot reach both ends.
-// Test the arrival against the left end and departure against the right.
-inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<double>>::V q,
-                                                      Vec<double, kVecWidth<double>>::V edge,
-                                                      Vec<double, kVecWidth<double>>::V inc,
-                                                      Vec<double, kVecWidth<double>>::V in) noexcept
 {
     using L = Vec<double, kVecWidth<double>>;
     using V = L::V;
@@ -229,6 +180,19 @@ inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<doub
     const auto high = L::lt(q, edge);
     const V left = L::keepNot(high, edge);
     const V right = L::select(high, edge, one);
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
+    const V zero = L::set1(0.0);
+    const V x = L::sub(q, left);
+    const V y = L::sub(L::add(q, inc), right);
+    const auto past = L::lt(x, in);
+    const V den = Held ? inc : L::select(past, in, inc);
+    const V t = L::div(L::select(past, x, L::maxNum(y, zero)), den);
+    V square = L::mul(t, t);
+    DSPARK_OSC_ROUNDED(square);
+    const V r = L::sub(L::sub(L::keep(past, L::add(t, t)), square), L::keep(past, one));
+    if constexpr (Held) return L::madd(level, r, level);
+    else return L::add(level, L::negateUnless(high, r));
+#else
     const V next = L::add(q, inc);
     const auto past = L::lt(L::sub(q, in), left);
     const auto before = L::lt(right, next);
@@ -246,12 +210,12 @@ inline Vec<double, kVecWidth<double>>::V pulseBetween(Vec<double, kVecWidth<doub
     const V ahead = square;
 #endif
     const V r = L::sub(L::keep(past, after), L::keep(before, ahead));
-    return L::negateUnless(high, r);
-}
+    return L::add(level, L::negateUnless(high, r));
 #endif
+}
 
 #if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
 // The last phase before the wrap and the current phase are exact on
 // the grid. Subtract the width only after selecting the interval.
 template <bool Held>
@@ -305,7 +269,7 @@ inline Vec<double, kVecWidth<double>>::V windowPulse(Vec<double, kVecWidth<doubl
     const V at = Fall ? L::add(q, L::keep(L::lt(q, edge), one)) : q;
     const V x = Fall ? L::sub(at, edge) : at;
     const auto past = L::lt(x, in);
-#if defined(DSPARK_OSC_PULSE_MASK_STEP)
+#if !defined(DSPARK_OSC_AVX2_LIMITS) && !defined(DSPARK_OSC_PULSE_MSVC)
     const V next = L::sub(at, L::keepNot(past, top));
     const V y = Fall ? L::sub(next, edge) : next;
     const V den = L::select(past, in, inc);
@@ -313,7 +277,7 @@ inline Vec<double, kVecWidth<double>>::V windowPulse(Vec<double, kVecWidth<doubl
 #else
     const V next = L::sub(at, top);
     const V y = Fall ? L::sub(next, edge) : next;
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
     const V den = L::select(past, in, inc);
     const V t = L::div(L::select(past, x, L::maxNum(zero, y)), den);
 #else
@@ -406,11 +370,7 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
         {
             if constexpr (Kind == 2)
             {
-#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
-                return L::sub(separateLevel(q, edge, inc, level), off);
-#else
-                return L::sub(L::add(level, pulseBetween(q, edge, inc, inc)), off);
-#endif
+                return L::sub(pulseBetween<true>(q, edge, inc, inc, level), off);
             }
             else
             {
@@ -426,12 +386,12 @@ inline Vec<double, kVecWidth<double>>::V plainBlepValue(Vec<double, kVecWidth<do
                     if (!L::any(active)) return L::sub(level, off);
                 }
 #endif
-#if defined(DSPARK_OSC_PULSE_HOLD_RISE)
+#if defined(DSPARK_OSC_PULSE_GCC_BASE) || defined(DSPARK_OSC_PULSE_MSVC)
                 const V raw = L::add(level, windowPulse<false>(q, edge, inc, inc));
 #else
                 const V raw = L::add(level, plainBlepOf(q, inc, top));
 #endif
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
                 return L::sub(L::sub(raw, spanFall<true>(q, edge, inc, inc)), off);
 #elif defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
                 return L::sub(L::sub(raw, windowPulse<true>(q, edge, inc, inc)), off);
@@ -484,16 +444,16 @@ inline Vec<double, kVecWidth<double>>::V plainBlepStepValue(Vec<double, kVecWidt
         {
             if constexpr (Kind == 2)
             {
-                return L::sub(L::add(level, pulseBetween(q, edge, inc, in)), off);
+                return L::sub(pulseBetween<false>(q, edge, inc, in, level), off);
             }
             else
             {
-#if defined(DSPARK_OSC_PULSE_HOLD_RISE) || defined(DSPARK_OSC_PULSE_CLANG_AVX2)
+#if defined(DSPARK_OSC_PULSE_GCC_BASE) || defined(DSPARK_OSC_PULSE_MSVC) || defined(DSPARK_OSC_PULSE_CLANG_AVX2)
                 const V raw = L::add(level, windowPulse<false>(q, edge, inc, in));
 #else
                 const V raw = L::add(level, plainBlepStepOf(q, inc, top, in));
 #endif
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
                 return L::sub(L::sub(raw, spanFall<false>(q, edge, inc, in)), off);
 #elif defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
                 return L::sub(L::sub(raw, windowPulse<true>(q, edge, inc, in)), off);
@@ -521,7 +481,7 @@ inline Vec<double, kVecWidth<double>>::V plainBlepStepValue(Vec<double, kVecWidt
     }
 }
 
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
 // Shift the counter to wrap at a full turn, then put the 52 bits
 // of phase under the exponent of 1. The subtraction is exact.
 inline __m256d pulsePhase(__m256i count) noexcept
@@ -583,7 +543,7 @@ inline void plainBlepKernel(Out* out, int n, std::uint64_t u, std::uint64_t du, 
     constexpr int kWidth = kVecWidth<double>;
     constexpr std::uint64_t kMask = (std::uint64_t(1) << 52) - 1;
     const V incV = L::set1(inc), edge = L::set1(width), off = L::set1(dc), one = L::set1(1.0);
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
     if constexpr (Kind == 1 && std::is_same_v<Out, double>)
     {
         const __m256i base = _mm256_set1_epi64x(static_cast<long long>(u));
@@ -1061,7 +1021,7 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
             least = _mm256_min_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mn)), _mm256_cvtps_pd(_mm256_extractf128_ps(mn, 1)));
             most = _mm256_max_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(mx)), _mm256_cvtps_pd(_mm256_extractf128_ps(mx, 1)));
         }
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
         else if constexpr (Kind == 1)
         {
             // A zero product rejects the whole group. Replace every
@@ -1070,7 +1030,7 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
             // 32769 units. A finite scale keeps both bounds normal,
             // so that shift subtracts 36 from the encoded exponent.
             if (!std::isfinite(s.scale)) return 0;
-            Wide mn = _mm256_set1_pd(top), mx = _mm256_setzero_pd();
+            Wide mn = _mm256_set1_pd(kHalfCycle), mx = _mm256_setzero_pd();
             for (; i < n; i += 4)
             {
                 const __m256d v = _mm256_loadu_pd(f + i);
@@ -1083,14 +1043,16 @@ DSPARK_OSC_MSVC_INLINE DSPARK_OSC_GNU_INLINE int movingUnitsIn(const F* f, int n
                 const Wide safe = _mm256_castsi256_pd(_mm256_andnot_si256(over, bits));
                 Wide y = _mm256_mul_pd(safe, sc);
                 DSPARK_OSC_ROUNDED(y);
-                mn = _mm256_min_pd(mn, safe);
-                mx = _mm256_max_pd(mx, safe);
+                mn = _mm256_min_pd(mn, y);
+                mx = _mm256_max_pd(mx, y);
                 const Wide whole = _mm256_round_pd(_mm256_add_pd(y, half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
                 const __m256i d = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(whole, magic)), magicBits);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(du + i), d);
             }
-            least = mn;
-            most = mx;
+            const Wide above = _mm256_cmp_pd(mn, _mm256_set1_pd(s.least), _CMP_GE_OQ);
+            const Wide below = _mm256_cmp_pd(mx, _mm256_set1_pd(kHalfCycle), _CMP_LE_OQ);
+            if (_mm256_movemask_pd(_mm256_and_pd(above, below)) != 0xF) return 0;
+            return _mm256_movemask_pd(_mm256_cmp_pd(mx, _mm256_set1_pd(s.apart), _CMP_LE_OQ)) == 0xF ? 3 : 1;
         }
 #endif
         else
@@ -1526,7 +1488,7 @@ inline void movingFormula(Out* out, int n, std::uint64_t edges, const std::uint6
  * run and at the step into it, as polyApart() decides it (with two doubles
  * at the largest of those: a smaller one only keeps them apart).
  */
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
 template <int Kind, bool Single, typename Out, typename F>
 DSPARK_OSC_INLINE int movingBlepPieces(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
                            std::uint64_t& last) noexcept
@@ -1537,7 +1499,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
 #endif
 {
     constexpr int kWidth = kVecWidth<double>;
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
     constexpr int kPiece = 64;
     constexpr int kRun = Single ? kPiece : 256;
 #else
@@ -1549,7 +1511,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
     alignas(32) std::uint64_t units[kRun + 4];
     std::uint64_t* const du = units + 4;
     alignas(32) std::uint64_t q[kPiece];
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
     const int whole = Single ? n : (n - n % kWidth);
     for (int c = 0; c < whole; c += (Single ? whole : kRun))
     {
@@ -1575,6 +1537,12 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             // last below 2^52: the signed conversion, one instruction.
             apart = (test & 2) != 0 && static_cast<double>(static_cast<std::int64_t>(last)) <= s.apart;
             dense = du[0] >= s.dense;
+#if defined(DSPARK_OSC_PULSE_PREVIOUS_LEVEL)
+            // Overlapping edges need two corrections. Keep skipping
+            // empty groups until twice the separated-edge rate.
+            if constexpr (Kind != 0 && std::is_same_v<Out, double>)
+                dense = dense && (apart || du[0] >= s.dense * 2);
+#endif
         }
         else
 #endif
@@ -1609,7 +1577,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             }
             dense = low >= s.dense;
         }
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
         for (int p = 0; p < m; p += (Single ? m : kPiece))
         {
             const int len = Single ? m : ((m - p < kPiece) ? m - p : kPiece);
@@ -1633,7 +1601,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
             }
             else
             {
-#if defined(DSPARK_OSC_PULSE_SPLIT_MARKS)
+#if defined(DSPARK_OSC_PULSE_VECTOR_WINDOWS)
                 if constexpr (Kind != 0 && std::is_same_v<Out, double> && kWidth == 4)
                 {
                     if (apart) u = movingPhases<3, true>(o, len, u, d, q, s, edges);
@@ -1659,7 +1627,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
     return whole;
 }
 
-#if defined(DSPARK_OSC_PULSE_GCC_AVX2)
+#if defined(DSPARK_OSC_AVX2_LIMITS)
 template <int Kind, typename Out, typename F>
 DSPARK_NOINLINE int movingBlepRuns(Out* out, int n, const F* f, const dspark::detail::MovingBlepSetup& s, std::uint64_t& u,
                            std::uint64_t& last) noexcept

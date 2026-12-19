@@ -1192,7 +1192,7 @@ private:
                     raw -= delta < 0.0 ? blepAhead((end - width) / inc) : blepAfter(delta / inc);
 #elif defined(DSPARK_OSC_PULSE_CLANG_AVX2)
                 const bool high = ph < width;
-                Phase raw = high ? 1.0 : -1.0;
+                Phase raw = 2.0 * static_cast<Phase>(high) - 1.0;
                 if (inc < 1e-10) return raw - dc;
                 const Phase end = ph + inc;
                 DSPARK_OSC_ROUNDED(inc);

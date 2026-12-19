@@ -3061,7 +3061,7 @@ template <typename T>
         o->setFrequency(static_cast<T>(base));
         o->reset();
     }
-    static constexpr int kLengths[] = { 16, 64, 512, 3, 100, 16, 1000, 64, 2048 };
+    static constexpr int kLengths[] = { 16, 64, 512, 3, 100, 16, 1000, 64, 2048, 1, 2, 4, 5, 15, 16, 17, 63, 64, 65 };
     std::vector<T> a, b, hz;
     long bad = 0;
     int step = 0;
@@ -3136,6 +3136,11 @@ DSPARK_TEST(Oscillator_processBlock_with_frequencies_in_range_matches_the_per_sa
         simd::setRuntimeDispatch(vectorWide && dispatch);
         bad += steadyRangeMovingMismatchesOverTheRange<float>();
         bad += steadyRangeMovingMismatchesOverTheRange<double>();
+        // Straddle the short pulse path and both ends of its pitch range.
+        using O = Oscillator<float>;
+        for (double hz : { 880.0, 1500.0, 3000.0, 4800.0 })
+            for (double width : { 0.01, 0.2, 0.99 })
+                bad += steadyRangeMovingMismatches<float>(O::Waveform::Square, O::AntiAliasing::PolyBLEP, hz, width, 0);
     }
     simd::setRuntimeDispatch(dispatch);
     EXPECT_EQ(bad, 0L);
@@ -3983,6 +3988,213 @@ DSPARK_TEST(Oscillator_stopped_table_saw_finishes_the_edge_without_a_division_by
     }
     simd::setRuntimeDispatch(dispatch);
     EXPECT_EQ(bad, 0L);
+}
+
+// On the last phase grid point below a falling edge the shifted phase
+// can round to one. The level and the correction must use the same side.
+DSPARK_TEST(Oscillator_pulse_resolves_the_falling_edge_between_adjacent_phases)
+{
+    using O = Oscillator<double>;
+    constexpr double fs = 65536.0, step = 0.0625;
+    const double widths[] = { 0.2, std::nextafter(0.25, 1.0) };
+    std::array<double, 513> held{}, moving{}, hz{};
+    hz.fill(fs * step);
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    double peak = 0.0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        for (double width : widths)
+        {
+            const double phase = std::floor(width * 0x1p52) * 0x1p-52;
+            const double t = 1.0 - (width - phase) / step;
+            const double expected = 1.0 - t * t - (2.0 * width - 1.0);
+            O sample, block, pitches;
+            O* const all[] = { &sample, &block, &pitches };
+            for (auto* osc : all)
+            {
+                osc->prepare(fs);
+                osc->setWaveform(O::Waveform::Square);
+                osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                osc->setPulseWidth(width);
+                osc->setFrequency(fs * step);
+                osc->setPhase(phase);
+            }
+            block.processBlock(held.data(), held.size());
+            pitches.processBlock(moving.data(), moving.size(), hz.data());
+            for (size_t j = 0; j < held.size(); ++j)
+            {
+                const double one = sample.getNextSample();
+                if (held[j] != one || moving[j] != one || !std::isfinite(one)) ++bad;
+                if (j % 16 == 0) peak = std::max(peak, std::abs(one - expected));
+            }
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  pulse sides, differences " << bad << ", worst " << peak << "\n";
+    EXPECT_EQ(bad, 0L);
+    EXPECT_LT(peak, 1e-14);
+}
+
+// A held pulse can repeat several times within a block. Moving the
+// increment by a single phase tick can put the repeat past its end.
+DSPARK_TEST(Oscillator_pulse_periods_and_adjacent_steps_match_individual_samples)
+{
+    using O = Oscillator<double>;
+    constexpr double rate = 65536.0;
+    constexpr double unit = 0x1p-52;
+    const double widths[] = { 0.01, 0.2, 0.5, 0.99 };
+    const double steps[] = { 0.0625 - unit, 0.0625, 0.0625 + unit, 0.140625, 0.5 };
+    const size_t lengths[] = { 16, 63, 64, 65, 127, 128, 129, 511, 512, 513 };
+    std::array<double, 515> output{};
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    long bad = 0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        for (double width : widths)
+        {
+            O sample, block;
+            O* const all[] = { &sample, &block };
+            for (auto* osc : all)
+            {
+                osc->prepare(rate);
+                osc->setWaveform(O::Waveform::Square);
+                osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                osc->setPulseWidth(width);
+                osc->setPhase(1.0 - unit);
+            }
+            for (double step : steps)
+            {
+                sample.setFrequency(rate * step);
+                block.setFrequency(rate * step);
+                for (size_t n : lengths)
+                {
+                    output[0] = output[n + 1] = -9.0;
+                    block.processBlock(output.data() + 1, n);
+                    if (output[0] != -9.0 || output[n + 1] != -9.0) ++bad;
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        const double one = sample.getNextSample();
+                        if (!std::isfinite(one)
+                            || std::bit_cast<std::uint64_t>(one) != std::bit_cast<std::uint64_t>(output[j + 1]))
+                            ++bad;
+                    }
+                    if (block.getPhase() != sample.getPhase() || block.getFrequency() != sample.getFrequency()) ++bad;
+                }
+            }
+            // The input product straddles a half unit. Exercise both
+            // parities of the integral part, including a change of step.
+            std::array<double, 64> pitches{};
+            const int neighbors[] = { -1, 0, 1 };
+            for (int power = 19; power <= 50; ++power)
+            {
+                for (int side : neighbors)
+                {
+                    for (size_t j = 0; j < pitches.size(); ++j)
+                    {
+                        const double ticks = static_cast<double>((std::uint64_t(1) << power) + j) + 0.5;
+                        const double tie = rate * (unit * ticks);
+                        pitches[j] = side == 0 ? tie : std::nextafter(tie, side < 0 ? 0.0 : rate);
+                    }
+                    block.processBlock(output.data(), pitches.size(), pitches.data());
+                    for (size_t j = 0; j < pitches.size(); ++j)
+                    {
+                        sample.setFrequency(pitches[j]);
+                        const double expected = sample.getNextSample();
+                        if (!std::isfinite(expected) || expected != output[j]) ++bad;
+                    }
+                    if (block.getPhase() != sample.getPhase() || block.getFrequency() != sample.getFrequency()) ++bad;
+                }
+            }
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  pulse periods, differences " << bad << "\n";
+    EXPECT_EQ(bad, 0L);
+}
+
+// Just after the fall, the incoming step sets the residual even if
+// the next step stops. Starting from rest needs no incoming quotient.
+DSPARK_TEST(Oscillator_pulse_uses_the_incoming_step_at_an_off_grid_fall)
+{
+    using O = Oscillator<double>;
+    constexpr double fs = 65536.0, unit = 0x1p-52, width = 0.01;
+    constexpr double previous[] = { 0.0, unit, 450359 * unit, 450360 * unit, 450361 * unit };
+    constexpr double steps[] = { 0.0, unit, 450359 * unit, 450360 * unit, 0.03125, 0.25 };
+    constexpr size_t lengths[] = { 1, 2, 4, 16, 63, 64, 65, 256 };
+    const double first = std::ceil(width / unit) * unit;
+    const double phases[] = { first, first + 8.0 * unit };
+    const bool dispatch = simd::isRuntimeDispatchActive();
+    std::array<double, 256> hz{}, block{};
+    long bad = 0;
+    double peak = 0.0;
+    for (int wide = 0; wide <= static_cast<int>(dispatch); ++wide)
+    {
+        simd::setRuntimeDispatch(wide != 0);
+        for (double phase : phases)
+        for (double in : previous)
+        for (double step : steps)
+        for (size_t n : lengths)
+        {
+            O one, many;
+            O* const both[] = { &one, &many };
+            for (auto* osc : both)
+            {
+                osc->prepare(fs);
+                osc->setWaveform(O::Waveform::Square);
+                osc->setAntiAliasing(O::AntiAliasing::PolyBLEP);
+                osc->setPulseWidth(width);
+                osc->setFrequency(in * fs);
+                osc->setPhase(phase);
+            }
+            const double r = (in < 1e-10) ? 0.0 : 1.0 - (phase - width) / std::max(in, 1e-10);
+            const double expected = r * r - 2.0 * width;
+            hz.fill(fs * step);
+            std::fenv_t saved{};
+            if (std::feholdexcept(&saved) != 0)
+            {
+                ++bad;
+                continue;
+            }
+            many.processBlock(block.data(), n, hz.data());
+            for (size_t j = 0; j < n; ++j)
+            {
+                one.setFrequency(hz[j]);
+                const double v = one.getNextSample();
+                if (!std::isfinite(v) || block[j] != v) ++bad;
+            }
+            const int flags = std::fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+            if (std::fesetenv(&saved) != 0 || flags != 0) ++bad;
+            if (one.getPhase() != many.getPhase() || one.getFrequency() != many.getFrequency()) ++bad;
+            peak = std::max(peak, std::abs(block[0] - expected));
+        }
+    }
+    simd::setRuntimeDispatch(dispatch);
+    std::cout << "  pulse step, differences or flags " << bad << ", worst " << peak << "\n";
+    EXPECT_EQ(bad, 0L);
+    EXPECT_LT(peak, 1e-14);
+
+    // Repeating a pitch must keep the new rate and the sign of zero.
+    O pulse;
+    pulse.prepare(fs);
+    pulse.setWaveform(O::Waveform::Square);
+    pulse.setAntiAliasing(O::AntiAliasing::PolyBLEP);
+    pulse.setFrequency(fs / 16);
+    pulse.prepare(fs / 2);
+    pulse.setPhase(0.0);
+    pulse.setFrequency(fs / 16);
+    (void) pulse.getNextSample();
+    EXPECT_EQ(pulse.getPhase(), 0.125);
+    pulse.setFrequency(0.0);
+    pulse.setFrequency(-0.0);
+    EXPECT_TRUE(std::signbit(pulse.getFrequency()));
+    pulse.setFrequency(0.0);
+    EXPECT_TRUE(!std::signbit(pulse.getFrequency()));
+    pulse.setFrequency(fs / 4);
+    pulse.prepare(fs / 4);
+    EXPECT_EQ(pulse.getFrequency(), fs / 8);
 }
 
 DSPARK_TEST(Oscillator_finite_pitch_blocks_avoid_invalid_division_and_overflow)

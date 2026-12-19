@@ -1,0 +1,76 @@
+{
+  "clang-arm64": [
+    [
+      "Oscillator.h",
+      "#if defined(DSPARK_OSC_PULSE_RARE_EDGE)\n  #define DSPARK_OSC_PULSE_HINT [[unlikely]]",
+      "#if 1\n  #define DSPARK_OSC_PULSE_HINT [[unlikely]]"
+    ]
+  ],
+  "clang-v3": [
+    [
+      "Oscillator.h",
+      "                    if (inc * 5.0 < std::max(width, 1.0 - width))\n                        detail::plainBlepRun<4>(out + i, m, at, du, steps, inc, width, dc);\n                    else\n                        detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);",
+      "                    if (inc * 7.0 < std::max(width, 1.0 - width))\n                        detail::plainBlepRun<4>(out + i, m, at, du, steps, inc, width, dc);\n                    else\n                        detail::plainBlepRun<1>(out + i, m, at, du, steps, inc, width, dc);"
+    ],
+    [
+      "Oscillator.h",
+      "#if defined(DSPARK_OSC_PULSE_GCC_AVX2)\n                Phase raw = (ph < width) ? 1.0 : -1.0;",
+      "#if defined(DSPARK_OSC_PULSE_GCC_AVX2) || defined(DSPARK_OSC_PULSE_CLANG_AVX2)\n                Phase raw = (ph < width) ? 1.0 : -1.0;"
+    ]
+  ],
+  "clang-x64": [
+    [
+      "detail/PolyBlepKernels.inl",
+      "            dense = du[0] >= s.dense;",
+      "            dense = du[0] >= s.dense;\n            if constexpr (Kind != 0 && std::is_same_v<Out, double>)\n                dense = dense && (apart || du[0] >= s.dense * 2);"
+    ]
+  ],
+  "msvc": [
+    [
+      "detail/PolyBlepKernels.inl",
+      "            dense = du[0] >= s.dense;",
+      "            dense = du[0] >= s.dense;\n            if constexpr (Kind != 0 && std::is_same_v<Out, double>)\n                dense = dense && (apart || du[0] >= s.dense * 2);"
+    ]
+  ],
+  "gcc-x64": [
+    [
+      "Oscillator.h",
+      "#if defined(DSPARK_OSC_PULSE_GCC_AVX2)\n    DSPARK_OSC_INLINE void processBlock(T* buffer, size_t numSamples) noexcept",
+      "#if 1\n    DSPARK_OSC_INLINE void processBlock(T* buffer, size_t numSamples) noexcept"
+    ],
+    [
+      "Oscillator.h",
+      "#if defined(DSPARK_OSC_PULSE_GCC_AVX2)\n        if constexpr (W == Waveform::Square && std::is_same_v<T, double>)\n        {\n            if (n == 1)",
+      "#if 1\n        if constexpr (W == Waveform::Square && std::is_same_v<T, double>)\n        {\n            if (n == 1)"
+    ],
+    [
+      "Oscillator.h",
+      "#if !defined(DSPARK_OSC_PULSE_GCC_AVX2)\n                if constexpr (std::is_same_v<T, double>)",
+      "#if 0\n                if constexpr (std::is_same_v<T, double>)"
+    ],
+    [
+      "Oscillator.h",
+      "  #define DSPARK_OSC_PULSE_TICK_WRAP 1",
+      "  #define DSPARK_OSC_PULSE_TICK_WRAP 1\n  #define DSPARK_OSC_PULSE_HOLD_RISE 1"
+    ]
+  ],
+  "gcc-v3": [
+    [
+      "detail/PolyBlepKernels.inl",
+      "            Wide mn = _mm256_set1_pd(top), mx = _mm256_setzero_pd();",
+      "            Wide mn = _mm256_set1_pd(kHalfCycle), mx = _mm256_setzero_pd();"
+    ],
+    [
+      "detail/PolyBlepKernels.inl",
+      "                mn = _mm256_min_pd(mn, safe);\n                mx = _mm256_max_pd(mx, safe);",
+      "                mn = _mm256_min_pd(mn, y);\n                mx = _mm256_max_pd(mx, y);"
+    ],
+    [
+      "detail/PolyBlepKernels.inl",
+      "            least = mn;\n            most = mx;\n        }\n#endif\n        else",
+      "            const Wide above = _mm256_cmp_pd(mn, _mm256_set1_pd(s.least), _CMP_GE_OQ);\n            const Wide below = _mm256_cmp_pd(mx, _mm256_set1_pd(kHalfCycle), _CMP_LE_OQ);\n            if (_mm256_movemask_pd(_mm256_and_pd(above, below)) != 0xF) return 0;\n            return _mm256_movemask_pd(_mm256_cmp_pd(mx, _mm256_set1_pd(s.apart), _CMP_LE_OQ)) == 0xF ? 3 : 1;\n        }\n#endif\n        else"
+    ]
+  ],
+  "gcc-arm64": [],
+  "apple": []
+}

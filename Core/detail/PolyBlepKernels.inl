@@ -1640,7 +1640,7 @@ inline int movingBlepBlock(Out* out, int n, const F* f, const dspark::detail::Mo
                            std::uint64_t& last) noexcept
 {
     // The four-lane pulse needs only one pass up to a full piece.
-    if constexpr (Kind == 1 && std::is_same_v<Out, double> && std::is_same_v<F, double> && kVecWidth<double> == 4)
+    if constexpr (Kind == 1 && std::is_same_v<Out, F> && kVecWidth<double> == 4)
     {
         if (n > 0 && n <= 64 && n % 4 == 0)
             return movingBlepPieces<Kind, true>(out, n, f, s, u, last);

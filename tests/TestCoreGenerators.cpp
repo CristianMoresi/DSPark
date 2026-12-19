@@ -3061,7 +3061,7 @@ template <typename T>
         o->setFrequency(static_cast<T>(base));
         o->reset();
     }
-    static constexpr int kLengths[] = { 16, 64, 512, 3, 100, 16, 1000, 64, 2048 };
+    static constexpr int kLengths[] = { 16, 64, 512, 3, 100, 16, 1000, 64, 2048, 1, 4, 5, 15, 16, 17, 63, 64, 65 };
     std::vector<T> a, b, hz;
     long bad = 0;
     int step = 0;
@@ -3136,6 +3136,11 @@ DSPARK_TEST(Oscillator_processBlock_with_frequencies_in_range_matches_the_per_sa
         simd::setRuntimeDispatch(vectorWide && dispatch);
         bad += steadyRangeMovingMismatchesOverTheRange<float>();
         bad += steadyRangeMovingMismatchesOverTheRange<double>();
+        // Straddle the short pulse path and both ends of its pitch range.
+        using O = Oscillator<float>;
+        for (double hz : { 880.0, 1500.0, 3000.0, 4800.0 })
+            for (double width : { 0.01, 0.2, 0.99 })
+                bad += steadyRangeMovingMismatches<float>(O::Waveform::Square, O::AntiAliasing::PolyBLEP, hz, width, 0);
     }
     simd::setRuntimeDispatch(dispatch);
     EXPECT_EQ(bad, 0L);

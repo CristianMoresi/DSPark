@@ -4482,11 +4482,19 @@ private:
         const double scale = invSampleRate_ * kGridUnits;
         // du[-1]: the lag of a piece's first sample, the units of the step
         // into it (see movingReach()); the units stay aligned.
-        alignas(32) std::uint64_t units[kMovingPiece + 4];
+#if defined(DSPARK_OSC_AVX2_LIMITS)
+        // With four native lanes movingTakesBlocks() sends only short
+        // pulses here. Keep their increments in a single piece.
+        constexpr bool kShort = W == Waveform::Square && std::is_same_v<T, float> && simd::kVecWidth<double> == 4;
+#else
+        constexpr bool kShort = false;
+#endif
+        assert(!kShort || n <= kMovingShortBlock);
+        alignas(32) std::uint64_t units[(kShort ? kMovingShortBlock : kMovingPiece) + 4];
         std::uint64_t* const du = units + 4;
-        for (size_t i = 0; i < n; i += kMovingPiece)
+        for (size_t i = 0; i < n; i += (kShort ? n : kMovingPiece))
         {
-            const size_t m = std::min(kMovingPiece, n - i);
+            const size_t m = kShort ? n : std::min(kMovingPiece, n - i);
             const int count = static_cast<int>(m);
             const T* f = frequencies + i;
             MovingRange range;

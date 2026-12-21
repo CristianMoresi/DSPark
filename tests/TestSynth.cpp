@@ -4406,3 +4406,46 @@ DSPARK_TEST(Synth_voice_pairs_keep_both_filters_independent_of_block_size)
             EXPECT_TRUE(render(7) == reference);
         }
 }
+
+// A silent oscillator keeps its phase. Changing its pitch, waveform and
+// sync while it is off must not leave audible history when it comes in.
+DSPARK_TEST(Synth_secondary_oscillators_restart_with_the_current_settings)
+{
+    for (bool third : { false, true })
+    {
+        const auto level = third ? P::Osc3Level : P::Osc2Level;
+        const auto wave = third ? P::Osc3Wave : P::Osc2Wave;
+        const auto pitch = third ? P::Osc3Semitone : P::Osc2Semitone;
+        const auto sync = third ? P::Osc3Sync : P::Osc2Sync;
+        const auto play = [&](bool change) {
+            Synth s;
+            s.setParameter(P::FilterType, 0.0f);
+            s.setParameter(P::Osc1Level, 0.0f);
+            s.setParameter(level, 0.0f);
+            s.setParameter(wave, 1.0f);
+            s.setParameter(pitch, 5.0f);
+            s.setParameter(P::Env1Attack, 0.0f);
+            s.prepare({ kFs, 128, 2 }, 2);
+            return left(renderStereo(s, 8192, 128, [&](Synth& player, int pos, int) {
+                if (pos == 0) player.noteOn(62, 0.8);
+                if (change && pos == 512)
+                {
+                    player.setParameter(wave, 3.0f);
+                    player.setParameter(pitch, -7.0f);
+                    player.setParameter(sync, 1.0f);
+                }
+                if (change && pos == 2048)
+                {
+                    player.setParameter(wave, 1.0f);
+                    player.setParameter(pitch, 5.0f);
+                    player.setParameter(sync, 0.0f);
+                }
+                if (pos == 4096) player.setParameter(level, 0.75f);
+            }));
+        };
+        const auto reference = play(false);
+        EXPECT_LT(rms(reference, 0, 4096), 1e-12);
+        EXPECT_GT(rms(reference, 6144, 8192), 1e-3);
+        EXPECT_TRUE(play(true) == reference);
+    }
+}

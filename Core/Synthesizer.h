@@ -4124,6 +4124,14 @@ private:
                     const bool on = v.oscLevel[static_cast<size_t>(k)].live()
                                  || (k == 1 && (v.oscFm.live() || v.ring.live() || v.throughZero))
                                  || (k == 0 && v.ring.live());
+                    // A silent secondary oscillator does not advance. Its
+                    // ramps still follow the controls and a new start
+                    // takes the current settings before restoring phase.
+                    if (k != 0 && !first && !on)
+                    {
+                        uv.oscOn[static_cast<size_t>(k)] = false;
+                        continue;
+                    }
                     o.setWaveform(waveOf(static_cast<OscWave>(ip(oscParam(k, 0)))));
                     o.setTriangleShape(triangleShape);
                     o.setPulseWidth(static_cast<T>(v.pulseWidth[static_cast<size_t>(k)].start));

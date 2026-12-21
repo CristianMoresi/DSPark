@@ -237,6 +237,9 @@ All notable user-facing changes to DSPark are documented here.
 - `Synthesizer` computes a pair of active FM operators together when the
   feedback source is silent. A held string reuses three delay taps, and
   pairs of mono voices can keep their state-variable filters in registers.
+- `Synthesizer` skips repeated oscillator setup while the second or
+  third oscillator is silent. The pitch ramps keep moving and both
+  oscillators take the current settings when they come back in.
 - `Synthesizer` skips the feedback sum at zero depth in High FM on
   Linux arm64 (GCC and Clang) and baseline x64 (GCC and MSVC).
   Feedback automation still uses the full operator history.

@@ -5607,6 +5607,10 @@ private:
      */
     void seedTriangle() noexcept
     {
+        // A new stream must not inherit the previous note's nearby
+        // expansion point. Keep the cached solution only at this pitch.
+        if (triAnchorInc_ != (syncOn_ ? slaveInc_ : phaseInc_))
+            triAnchorInc_ = triNormInc_ = -1.0;
         updateTriNorm();   // the seed needs the peak of the current increment
         Phase ph = syncOn_ ? slavePhase_ : phase_;
         const Phase peak = triExpectedPeak();

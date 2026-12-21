@@ -624,6 +624,13 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `Synthesizer` restores the held note's expression channel, key pressure
+  and sample velocity layer in mono and legato. Returning to a note on a
+  different channel could leave it sounding after release. Two channels
+  can now hold the same key independently.
+- `Oscillator` starts the triangle at the normalization for the requested
+  pitch on reset or a phase change. A reused voice could otherwise differ
+  from a fresh one after a nearby pitch.
 - `PitchDetector` accepts explicit windows such as 1000 or 1536 samples.
   Noise suppression pads its internal FFT while preserving the requested
   window and hop. Odd windows also retain the final two samples of energy

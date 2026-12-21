@@ -2045,6 +2045,9 @@ public:
         for (auto& v : voices_)
             for (auto& u : v.uni) u.reader.allocate();
         weights_.assign(static_cast<size_t>(Reader::kWeightsLength), T(0));
+        // One entry per key and member channel, plus unchannelled notes.
+        // The audio thread only inserts after removing any matching note.
+        held_.reserve(128 * 17);
         // Delay lines of the comb filter and of the string engine: the
         // longest period they play, at four times the base rate.
         int lineLength = 64;
@@ -2133,7 +2136,7 @@ public:
         noteCounter_ = 0;
         clock_ = 0;
         timeHi_ = 0;
-        heldCount_ = 0;
+        held_.clear();
         lastPitch_ = -1.0;
         haveLastPitch_ = false;
         noteBend_.fill(0.0);
@@ -2355,7 +2358,9 @@ public:
         push(e);
     }
 
-    /** @brief Releases the notes of a key started on an expression channel. */
+    /** @brief Releases the notes of a key started on an expression channel.
+     *  In mono and legato the last note still held resumes on its own
+     *  channel, even if both channels played the same key. */
     void noteOffChannel(int channel, int key, T releaseVelocity = T(0), int offset = 0) noexcept
     {
         const double rv = std::isfinite(releaseVelocity) ? static_cast<double>(releaseVelocity) : 0.0;
@@ -3090,6 +3095,12 @@ private:
     // Events
     // ===================================================================================
 
+    struct HeldNote
+    {
+        int key, channel;
+        double velocity, tuningCents, polyPressure;
+    };
+
     void push(const Event& e) noexcept
     {
         if (!prepared_ || eventCount_ >= kMaxEvents) return;
@@ -3132,6 +3143,8 @@ private:
             case EventType::Expression: expression_ = e.value; break;
             case EventType::Breath:     breath_ = e.value; break;
             case EventType::PolyPressure:
+                for (auto& note : held_)
+                    if (note.key == e.key) note.polyPressure = e.value;
                 for (auto& v : voices_)
                     if (v.active && v.key == e.key && v.stealLeft < 0) v.polyPressure = e.value;
                 break;
@@ -3143,7 +3156,7 @@ private:
                 break;
             case EventType::AllOff:
                 sustainPedal_ = false;
-                heldCount_ = 0;
+                held_.clear();
                 for (auto& v : voices_)
                     if (v.active && v.stealLeft < 0) release(v);
                 break;
@@ -3157,10 +3170,9 @@ private:
 
     void noteOnNow(int key, double velocity, double tuningCents, int channel) noexcept
     {
-        const bool anyHeldBefore = heldCount_ > 0;
-        pushHeld(key);
-        heldTuning_[static_cast<size_t>(key)] = tuningCents;
-        startChannel_ = channel;
+        const bool anyHeldBefore = !held_.empty();
+        removeHeld(key, channel);
+        held_.push_back({ key, channel, velocity, tuningCents, 0.0 });
         if (monophonic())
         {
             for (auto& v : voices_)
@@ -3174,6 +3186,7 @@ private:
                         break;
                     }
                     v.channel = channel;
+                    v.polyPressure = 0.0;
                     moveMonoVoice(v, key, velocity, tuningCents, retrigger, legato);
                     return;
                 }
@@ -3186,29 +3199,30 @@ private:
                     && (channel == 0 || v.channel == channel))
                     release(v);
         }
-        if (Voice* v = freeVoice()) startVoice(*v, key, velocity, tuningCents, anyHeldBefore);
+        if (Voice* v = freeVoice()) startVoice(*v, held_.back(), anyHeldBefore);
     }
 
     void noteOffNow(int key, double releaseVelocity, int channel) noexcept
     {
-        removeHeld(key);
+        removeHeld(key, channel);
         for (auto& v : voices_)
         {
             if (!v.active || !v.held || v.key != key || v.stealLeft >= 0) continue;
             if (channel > 0 && v.channel != channel) continue;
-            startChannel_ = v.channel;
-            if (monophonic() && heldCount_ > 0)
+            if (monophonic() && !held_.empty())
             {
-                // Back to the most recent key still held: no retrigger.
-                const int nextKey = held_[static_cast<size_t>(heldCount_ - 1)];
-                const double nextTuning = heldTuning_[static_cast<size_t>(nextKey)];
-                if (moveRestartsSample(v, nextKey, v.velocity, false))
+                // Return to the note as it was played, including its
+                // expression channel and velocity layer.
+                const auto& note = held_.back();
+                if (moveRestartsSample(v, note.key, note.velocity, false))
                 {
                     v.stealLeft = stealFade_;
-                    if (Voice* next = freeVoice()) startVoice(*next, nextKey, v.velocity, nextTuning, true);
+                    if (Voice* next = freeVoice()) startVoice(*next, note, true);
                     continue;
                 }
-                moveMonoVoice(v, nextKey, v.velocity, nextTuning, false, true);
+                v.channel = note.channel;
+                v.polyPressure = note.polyPressure;
+                moveMonoVoice(v, note.key, note.velocity, note.tuningCents, false, true);
                 continue;
             }
             v.releaseVelocity = releaseVelocity;
@@ -3246,18 +3260,11 @@ private:
         return next != v.zone || (retrigger && next != nullptr);
     }
 
-    void pushHeld(int key) noexcept
+    void removeHeld(int key, int channel) noexcept
     {
-        removeHeld(key);
-        if (heldCount_ < 128) held_[static_cast<size_t>(heldCount_++)] = key;
-    }
-
-    void removeHeld(int key) noexcept
-    {
-        int w = 0;
-        for (int i = 0; i < heldCount_; ++i)
-            if (held_[static_cast<size_t>(i)] != key) held_[static_cast<size_t>(w++)] = held_[static_cast<size_t>(i)];
-        heldCount_ = w;
+        std::erase_if(held_, [key, channel](const HeldNote& note) {
+            return note.key == key && (channel == 0 || note.channel == channel);
+        });
     }
 
     void release(Voice& v) noexcept
@@ -3365,8 +3372,10 @@ private:
         return Lfo<double>::random(seed, stream);
     }
 
-    void startVoice(Voice& v, int key, double velocity, double tuningCents, bool anyHeldBefore) noexcept
+    void startVoice(Voice& v, const HeldNote& note, bool anyHeldBefore) noexcept
     {
+        const int key = note.key;
+        const double velocity = note.velocity, tuningCents = note.tuningCents;
         v.active = true;
         v.held = true;
         v.sustained = false;
@@ -3376,7 +3385,7 @@ private:
         v.tuningCents = tuningCents;
         v.velocity = velocity;
         v.releaseVelocity = 0.0;
-        v.polyPressure = 0.0;
+        v.polyPressure = note.polyPressure;
         v.velGain = velocityGain(velocity);
         v.age = ++clock_;
         v.seed = mix64(static_cast<uint64_t>(ip(Param::Seed)) * 0x100000001B3ull + noteCounter_++);
@@ -3387,7 +3396,7 @@ private:
         if (v.engine == Engine::String || v.engine == Engine::Modal || v.engine == Engine::Additive
             || v.engine == Engine::Granular)
             v.unison = 1;
-        v.channel = startChannel_;
+        v.channel = note.channel;
         v.content = active_;
         v.ageHi = 0;
         v.noise = static_cast<uint32_t>(mix64(v.seed ^ 0x6E6F697365ull)) | 1u;
@@ -6353,9 +6362,7 @@ private:
 
     std::array<Event, kMaxEvents> events_ {};
     int eventCount_ = 0;
-    std::array<int, 128> held_ {};
-    std::array<double, 128> heldTuning_ {};
-    int heldCount_ = 0;
+    std::vector<HeldNote> held_;
     bool sustainPedal_ = false;
     double bend_ = 0.0;
     double modWheel_ = 0.0;
@@ -6375,7 +6382,6 @@ private:
     std::array<double, 17> noteBend_ {};
     std::array<double, 17> notePressure_ {};
     std::array<double, 17> noteTimbre_ {};
-    int startChannel_ = 0;            ///< The channel of the note startVoice() is given.
     /// Pitch of each key away from equal temperament, in semitones (NaN: a
     /// key the tuning leaves out).
     std::array<std::atomic<float>, 128> tuning_ {};

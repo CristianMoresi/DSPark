@@ -1422,6 +1422,41 @@ DSPARK_TEST(Synth_reset_takes_the_parameters_set_now)
     EXPECT_TRUE(worst <= 1.0e-9 * most);
 }
 
+DSPARK_TEST(Synth_mono_return_restores_the_sample_velocity_layer)
+{
+    const auto soft = sineTable(500.0, 24000);
+    const auto loud = sineTable(3000.0, 24000);
+    const double* a = soft.data();
+    const double* b = loud.data();
+    std::array<SampleZoneSpec<double>, 2> zones;
+    zones[0].audio = AudioBufferView<const double>(&a, 1, 24000);
+    zones[1].audio = AudioBufferView<const double>(&b, 1, 24000);
+    for (auto& zone : zones)
+    {
+        zone.rootKey = 60;
+        zone.sampleRate = kFs;
+    }
+    zones[0].velocityHigh = 0.5;
+    zones[1].velocityLow = 0.5;
+    for (const float mode : { 1.0f, 2.0f })
+    {
+        Synth s;
+        sampleVoice(s);
+        s.setParameter(P::VoiceMode, mode);
+        s.setParameter(P::AmpVelocity, 0.0f);
+        s.prepare({ kFs, 256, 2 }, 4);
+        EXPECT_TRUE(s.setSampleZones(std::span<const SampleZoneSpec<double>>(zones)));
+        const auto x = left(renderStereo(s, 14400, 127, [&](Synth& sy, int pos, int n) {
+            at(0, pos, n, [&](int o) { sy.noteOn(60, 0.25, o); });
+            at(2401, pos, n, [&](int o) { sy.noteOn(72, 1.0, o); });
+            at(7202, pos, n, [&](int o) { sy.noteOff(72, 0.0, o); });
+        }));
+        EXPECT_GT(toneLevel(x, 3600, 6000, 6000.0), 0.2);
+        EXPECT_GT(toneLevel(x, 9600, 14400, 500.0), 0.2);
+        EXPECT_LT(toneLevel(x, 9600, 14400, 3000.0), 0.01);
+    }
+}
+
 // A mono move kept the reader of the note before it. A finished one-shot stayed
 // silent after a retrigger (rms 0.00000 against 0.35), and a move kept the old
 // zone (its 1 kHz at 0.5, the new zone's 3 kHz at 0.0001).
@@ -2708,6 +2743,57 @@ DSPARK_TEST(Synth_six_operator_fm_routes_its_algorithms)
     std::cout << "  operator 6 second harmonic: " << sine << " dB without feedback, " << fed << " dB with it\n";
     EXPECT_LT(sine, -80.0);
     EXPECT_GT(fed, -40.0);
+}
+
+// An older key must regain its own expression channel on a mono return.
+// Two member channels may hold the same MIDI key at the same time.
+DSPARK_TEST(Synth_mono_return_keeps_the_held_channel)
+{
+    for (const float mode : { 1.0f, 2.0f })
+        for (const int otherKey : { 76, 69 })
+        {
+            Synth s;
+            sineVoice(s);
+            s.setParameter(P::VoiceMode, mode);
+            s.setParameter(P::MpeBendRange, 12.0f);
+            s.setParameter(P::Env1Release, 3.0f);
+            s.prepare({ kFs, 256, 2 }, 4);
+            const auto x = left(renderStereo(s, 15000, 127, [&](Synth& sy, int pos, int n) {
+                at(0, pos, n, [&](int o) { sy.noteOnChannel(2, 69, 1.0, o); });
+                at(1201, pos, n, [&](int o) { sy.noteOnChannel(3, otherKey, 1.0, o); });
+                at(2403, pos, n, [&](int o) { sy.noteOffChannel(3, otherKey, 0.0, o); });
+                at(3000, pos, n, [&](int o) { sy.setNotePitchBend(2, 1.0, o); });
+                at(11009, pos, n, [&](int o) { sy.noteOffChannel(2, 69, 0.0, o); });
+            }));
+            const double bent = levelAt(x, 880.0, 6000, 4096);
+            const double plain = levelAt(x, 440.0, 6000, 4096);
+            std::cout << "  mode " << mode << ", key " << otherKey << ", 880 Hz " << bent
+                      << ", 440 Hz " << plain << ", voices left " << s.getActiveVoiceCount() << "\n";
+            EXPECT_GT(bent, 0.1);
+            EXPECT_LT(plain, 1e-4);
+            EXPECT_EQ(s.getActiveVoiceCount(), 0);
+        }
+}
+
+DSPARK_TEST(Synth_mono_return_keeps_poly_pressure_on_its_key)
+{
+    Synth s;
+    sineVoice(s);
+    s.setParameter(P::VoiceMode, 2.0f);
+    s.setParameter(P::Mod1Source, choiceOf(synthesizer::ModSource::Pressure));
+    s.setParameter(P::Mod1Destination, choiceOf(synthesizer::ModDest::Pitch));
+    s.setParameter(P::Mod1Amount, 12.0f);
+    s.prepare({ kFs, 256, 2 }, 4);
+    const auto x = left(renderStereo(s, 21600, 127, [&](Synth& sy, int pos, int n) {
+        at(0, pos, n, [&](int o) { sy.noteOn(69, 1.0, o); });
+        at(64, pos, n, [&](int o) { sy.setPolyPressure(69, 1.0, o); });
+        at(6001, pos, n, [&](int o) { sy.noteOn(81, 1.0, o); });
+        at(12601, pos, n, [&](int o) { sy.noteOff(81, 0.0, o); });
+    }));
+    // The lower key is bent up an octave by its pressure. The upper
+    // key has none. Both intervals and the return must give 880 Hz.
+    for (size_t start : { 1200u, 7500u, 15000u })
+        EXPECT_GT(levelAt(x, 880.0, start, 4096), 0.9);
 }
 
 // Notes on their own channels take their own bend, pressure and timbre; a

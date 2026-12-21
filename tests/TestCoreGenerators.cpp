@@ -1338,6 +1338,37 @@ DSPARK_TEST(MinBlepTable_float_and_double_tables_agree)
     EXPECT_LT(maxDiff, 1e-6f);
 }
 
+// A voice reset at a pitch near the previous one must sound like a
+// freshly prepared voice, including the synced triangle's gain.
+DSPARK_TEST(Oscillator_triangle_restarts_independently_of_the_previous_pitch)
+{
+    using O = Oscillator<double>;
+    for (auto aa : { O::AntiAliasing::MinBLEP, O::AntiAliasing::PolyBLEP })
+        for (double ratio : { 0.0, 1.5 })
+            for (bool phased : { false, true })
+            {
+                O fresh, reused;
+                for (auto* o : { &fresh, &reused })
+                {
+                    o->prepare(48000.0);
+                    o->setAntiAliasing(aa);
+                    o->setWaveform(O::Waveform::Triangle);
+                    o->setSyncRatio(ratio);
+                }
+                reused.setFrequency(6003.0);
+                reused.reset();
+                for (int i = 0; i < 73; ++i) (void)reused.getNextSample();
+                for (auto* o : { &fresh, &reused })
+                {
+                    o->setFrequency(6000.0);
+                    if (phased) o->setPhase(0.137);
+                    else o->reset();
+                }
+                for (int i = 0; i < 256; ++i)
+                    EXPECT_EQ(fresh.getNextSample(), reused.getNextSample());
+            }
+}
+
 DSPARK_TEST(Oscillator_sync_triangle_is_dc_free)
 {
     // The synced square has inherent duty-cycle DC (the slave always restarts

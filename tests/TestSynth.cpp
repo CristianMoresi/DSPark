@@ -4449,3 +4449,42 @@ DSPARK_TEST(Synth_secondary_oscillators_restart_with_the_current_settings)
         EXPECT_TRUE(play(true) == reference);
     }
 }
+
+// An extra sample layer can be stereo even when the engine is mono.
+// Opposite samples cancel in the mid channel, leaving just the engine.
+DSPARK_TEST(Synth_modes_and_partials_stay_centred_under_a_stereo_layer)
+{
+    const auto x = sineTable(440.0, 4096);
+    auto y = x;
+    for (auto& sample : y) sample = -sample;
+    const double* both[] = { x.data(), y.data() };
+    SampleZoneSpec<double> zone;
+    zone.audio = AudioBufferView<const double>(both, 2, 4096);
+    zone.sampleRate = kFs;
+    zone.rootKey = 69;
+    for (const auto engine : { synthesizer::Engine::Modal, synthesizer::Engine::Additive })
+    {
+        Synth s;
+        s.setParameter(P::Engine, choiceOf(engine));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::SampleLevel, 0.5f);
+        s.prepare({ kFs, 256, 2 }, 2);
+        const auto note = [](Synth& player, int pos, int) {
+            if (pos == 0) player.noteOn(69, 0.9, 3);
+        };
+        const auto dry = renderStereo(s, 3072, 256, note);
+        s.reset();
+        EXPECT_TRUE(s.setSampleZones(std::span<const SampleZoneSpec<double>>(&zone, 1)));
+        const auto layered = renderStereo(s, 3072, 73, note);
+        double error = 0.0, side = 0.0;
+        for (size_t i = 0; i < dry.size(); i += 2)
+        {
+            error = std::max(error, std::abs(0.5 * (layered[i] + layered[i + 1]) - dry[i]));
+            side = std::max(side, std::abs(layered[i] - layered[i + 1]));
+        }
+        EXPECT_GT(rms(dry, 256, dry.size()), 1e-4);
+        EXPECT_GT(side, 1e-3);
+        EXPECT_LT(error, 1e-12);
+    }
+}

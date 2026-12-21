@@ -5250,8 +5250,18 @@ private:
             case Engine::Fm:
             case Engine::Fm6:
             case Engine::String:    renderEngine(v, L, R, m, pos0); break;
-            case Engine::Modal:     renderModal(v, L, R, m); break;
-            case Engine::Additive:  renderAdditive(v, L, R, m); break;
+            case Engine::Modal:
+            case Engine::Additive:
+            {
+                // Both engines have one centred source. Accumulate in
+                // the cleared left lane before adding the other layers.
+                if (v.engine == Engine::Modal) renderModal(v, L, m);
+                else renderAdditive(v, L, m);
+                const double gain = v.uni[0].gainL;
+                for (int j = 0; j < m; ++j)
+                    L[j] = R[j] = 0.0 + L[j] * gain;
+                break;
+            }
             case Engine::Granular:  renderGranular(v, L, R, m, pos0); break;
         }
 
@@ -6284,10 +6294,8 @@ private:
     }
 
     /** One decaying rotation per mode of the body; the sum of their sines. */
-    void renderModal(Voice& v, double* L, double* R, int m) noexcept
+    void renderModal(Voice& v, double* sum, int m) noexcept
     {
-        const auto& uv = v.uni[0];
-        std::array<double, kSourceBlock> sum {};
         for (int k = 0; k < kNumModes; ++k)
         {
             const auto ki = static_cast<size_t>(k);
@@ -6306,28 +6314,16 @@ private:
             v.modeC[ki] = c;
             v.modeS[ki] = s;
         }
-        for (int j = 0; j < m; ++j)
-        {
-            L[j] += sum[static_cast<size_t>(j)] * uv.gainL;
-            R[j] += sum[static_cast<size_t>(j)] * uv.gainR;
-        }
     }
 
     /** One rotation per partial, each at a level that moves in a straight
      *  line across the control period, the partials in the lanes of a vector
      *  (detail/AdditiveKernels.inl). */
-    void renderAdditive(Voice& v, double* L, double* R, int m) noexcept
+    void renderAdditive(Voice& v, double* sum, int m) noexcept
     {
         static_assert(kSourceBlock <= simd::kAdditiveBlock, "a block the additive kernel does not take");
-        const auto& uv = v.uni[0];
-        std::array<double, kSourceBlock> sum {};
         detail::additive(v.addC.data(), v.addS.data(), v.addAmp.data(), v.addCos.data(), v.addSin.data(),
-                         v.addStep.data(), v.addCount, m, sum.data());
-        for (int j = 0; j < m; ++j)
-        {
-            L[j] += sum[static_cast<size_t>(j)] * uv.gainL;
-            R[j] += sum[static_cast<size_t>(j)] * uv.gainR;
-        }
+                         v.addStep.data(), v.addCount, m, sum);
     }
 
     /** Starts a grain in a free slot (none free: this grain is not played):

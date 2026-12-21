@@ -4721,37 +4721,13 @@ private:
     template <class Kernel, FilterType Type>
     void mixBoth(T* outL, T* outR, int lanes, bool second) noexcept
     {
-        if constexpr (Type >= FilterType::SvfLp && Type <= FilterType::SvfNotch)
-        {
-            auto& a = lanes_[0];
-            auto& b = lanes_[1];
-            if (!second && lanes == 2 && !a.voice->stereo && !b.voice->stereo && a.count == b.count)
-            {
-                // Both filter recurrences stay in registers for the chunk.
-                auto x = a.voice->svf[0], y = b.voice->svf[0];
-                const auto run = [](const Lane& lane, size_t i, auto& state) {
-                    const T g = lane.g[i], k = lane.q[i];
-                    const T a1 = T(1) / (T(1) + g * (g + k));
-                    const T a2 = g * a1;
-                    return Kernel::step(static_cast<T>(lane.l[i]), state, a1, a2, g * a2, k) * lane.gain[i];
-                };
-                for (int j = 0; j < a.count; ++j)
-                {
-                    const auto i = static_cast<size_t>(j);
-                    const double u = run(a, i, x);
-                    const double v = run(b, i, y);
-                    outL[a.start + j] += static_cast<T>(u * a.panL[i]);
-                    outR[a.start + j] += static_cast<T>(u * a.panR[i]);
-                    outL[b.start + j] += static_cast<T>(v * b.panL[i]);
-                    outR[b.start + j] += static_cast<T>(v * b.panR[i]);
-                }
-                a.voice->svf[0] = x;
-                b.voice->svf[0] = y;
-                return;
-            }
-        }
         if (second) mixWith<TwoFilters<Kernel>, flightOf(Type)>(outL, outR, lanes);
-        else mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
+        else
+        {
+            if constexpr (Type >= FilterType::SvfLp && Type <= FilterType::SvfNotch)
+                if (lanes == 2 && mixMonoPair<Kernel>(outL, outR)) return;
+            mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
+        }
     }
 
     /** mixLanes() for a ladder under filter.ladderSelfOscillation. */
@@ -4766,6 +4742,39 @@ private:
             case FilterType::LadderHp24: mixBoth<LadderKernel<LadderTap::HP24, true>, F::LadderHp24>(outL, outR, lanes, second); break;
             default:                     mixBoth<LadderKernel<LadderTap::LP24, true>, F::LadderLp24>(outL, outR, lanes, second); break;
         }
+    }
+
+    // In a pair of mono state-variable filters both recurrences
+    // can stay in registers for the chunk.
+    template <class Kernel>
+    DSPARK_NOINLINE bool mixMonoPair(T* outL, T* outR) noexcept
+    {
+        auto& a = lanes_[0];
+        auto& b = lanes_[1];
+        if (!a.voice->stereo && !b.voice->stereo && a.count == b.count)
+        {
+            auto x = a.voice->svf[0], y = b.voice->svf[0];
+            const auto run = [](const Lane& lane, size_t i, auto& state) {
+                const T g = lane.g[i], k = lane.q[i];
+                const T a1 = T(1) / (T(1) + g * (g + k));
+                const T a2 = g * a1;
+                return Kernel::step(static_cast<T>(lane.l[i]), state, a1, a2, g * a2, k) * lane.gain[i];
+            };
+            for (int j = 0; j < a.count; ++j)
+            {
+                const auto i = static_cast<size_t>(j);
+                const double u = run(a, i, x);
+                const double v = run(b, i, y);
+                outL[a.start + j] += static_cast<T>(u * a.panL[i]);
+                outR[a.start + j] += static_cast<T>(u * a.panR[i]);
+                outL[b.start + j] += static_cast<T>(v * b.panL[i]);
+                outR[b.start + j] += static_cast<T>(v * b.panR[i]);
+            }
+            a.voice->svf[0] = x;
+            b.voice->svf[0] = y;
+            return true;
+        }
+        return false;
     }
 
     void mixLanes(FilterType type, T* outL, T* outR, int lanes, bool second) noexcept

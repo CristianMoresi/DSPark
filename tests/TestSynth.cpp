@@ -4367,3 +4367,42 @@ DSPARK_TEST(Synth_voices_filtered_together_equal_the_voices_alone)
               << worst << " of the peak\n";
     EXPECT_LT(worst, 1e-12);
 }
+
+// A voice ending inside a block can leave its partner to finish the
+// block alone. The remainder and the pair must round the two filters
+// alike, also when a stolen voice leaves partway through its fade.
+DSPARK_TEST(Synth_voice_pairs_keep_both_filters_independent_of_block_size)
+{
+    for (int type = 5; type <= 8; ++type)
+        for (int routing = 0; routing <= 1; ++routing)
+        {
+            Synthesizer<float> s;
+            s.setParameter(P::Polyphony, 3.0f);
+            s.setParameter(P::FilterType, static_cast<float>(type));
+            s.setParameter(P::FilterCutoff, 4700.0f);
+            s.setParameter(P::FilterResonance, 0.4f);
+            s.setParameter(P::Filter2Type, 2.0f);
+            s.setParameter(P::Filter2Cutoff, 900.0f);
+            s.setParameter(P::FilterRouting, static_cast<float>(routing));
+            s.setParameter(P::Env1Attack, 0.0f);
+            s.setParameter(P::Env1Release, 2.0f);
+            s.prepare({ 44100.0, 128, 2 }, 4);
+            const auto render = [&](int block) {
+                s.reset();
+                return tunedRender<float>(s, 2304, block, [](auto& syn, int pos, int n) {
+                    at(3, pos, n, [&](int o) { syn.noteOn(59, 0.7f, o); });
+                    at(127, pos, n, [&](int o) { syn.noteOn(68, 0.82f, o); });
+                    at(509, pos, n, [&](int o) { syn.noteOff(68, 0.0f, o); });
+                    at(699, pos, n, [&](int o) { syn.noteOn(71, 0.67f, o); });
+                    at(707, pos, n, [&](int o) { syn.noteOn(46, 1.0f, o); });
+                    at(718, pos, n, [&](int o) { syn.noteOn(72, 0.5f, o); });
+                    at(997, pos, n, [&](int o) { syn.noteOff(46, 0.3f, o); });
+                    at(1379, pos, n, [&](int o) { syn.allNotesOff(o); });
+                });
+            };
+            const auto reference = render(512);
+            EXPECT_GT(rms(reference, 200, 1000), 1e-4);
+            EXPECT_TRUE(render(1) == reference);
+            EXPECT_TRUE(render(7) == reference);
+        }
+}

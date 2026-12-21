@@ -242,9 +242,10 @@ All notable user-facing changes to DSPark are documented here.
   oscillators take the current settings when they come back in.
 - The modal and additive engines sum their partials in the voice's
   existing buffer before the sample, noise and sub layers are added.
-- At a held pitch the wavetable engine divides by the sample rate
-  once per block. High FM keeps the operator phases in place between
-  stretches of a unison voice.
+- On x64 builds without a fixed AVX2 target and on GCC arm64 builds,
+  the wavetable engine reuses the phase increment at a held pitch.
+  High FM keeps operator phases in place between stretches of each
+  unison voice on these targets.
 - `Synthesizer` skips the feedback sum at zero depth in High FM on
   Linux arm64 (GCC and Clang) and baseline x64 (GCC and MSVC).
   Feedback automation still uses the full operator history.

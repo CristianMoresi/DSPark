@@ -5454,6 +5454,16 @@ private:
         { { 6, 0, 8, 0 }, 1, 1.0 },  { { 2, 0, 8, 0 }, 5, 0.5 },       { { 8, 8, 8, 0 }, 7, 1.0 / 3.0 },
         { { 0, 0, 8, 0 }, 7, 1.0 / 3.0 }, { { 0, 0, 0, 0 }, 15, 0.25 } };
 
+    // Choose the phase loops by the cost of the whole instrument. On
+    // native AVX2 with GCC the larger wavetable loop changed inlining
+    // in the grain reader, making a granular voice more expensive.
+#if (defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)) || \
+    ((defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__))
+    static constexpr bool kBlockPhases = true;
+#else
+    static constexpr bool kBlockPhases = false;
+#endif
+
     /** fm.rate High: the voice's FM engine at highRate_, kHighFactor samples
      *  for each of engineFactor_ samples at engineRate_ for each of the
      *  voice's @p m, brought down by kHighPre into @p hiL and @p hiR
@@ -5528,7 +5538,8 @@ private:
             HighState& hs = v.highState[static_cast<size_t>(u)];
             std::copy(hs.heard.begin(), hs.heard.begin() + kHeld, stretch - kHeld);
             // Carry the phases between stretches in the kernel input.
-            for (int k = 0; k < ops; ++k) s.phase[k] = uv.opPhase[static_cast<size_t>(k)];
+            if constexpr (kBlockPhases)
+                for (int k = 0; k < ops; ++k) s.phase[k] = uv.opPhase[static_cast<size_t>(k)];
             const double gainL = uv.gainL * gain, gainR = uv.gainR * gain;
             for (int j = 0; j < m; ++j)
             {
@@ -5548,10 +5559,12 @@ private:
                     double* const older = hs.fed.data() + hs.older * K;
                     s.before = older;
                     s.last = hs.fed.data() + (1 - hs.older) * K;
+                    if constexpr (!kBlockPhases)
+                        for (int k = 0; k < ops; ++k) s.phase[k] = uv.opPhase[static_cast<size_t>(k)];
                     detail::fmStretch(s, rows.data(), stretch);
                     for (int k = 0; k < ops; ++k)
                     {
-                        double& ph = s.phase[k];
+                        double& ph = kBlockPhases ? s.phase[k] : uv.opPhase[static_cast<size_t>(k)];
                         ph += static_cast<double>(K) * s.step[k];
                         ph -= std::floor(ph);
                     }
@@ -5570,7 +5583,8 @@ private:
                     std::copy(stretch + K - kHeld, stretch + K, stretch - kHeld);
                 }
             }
-            for (int k = 0; k < ops; ++k) uv.opPhase[static_cast<size_t>(k)] = s.phase[k];
+            if constexpr (kBlockPhases)
+                for (int k = 0; k < ops; ++k) uv.opPhase[static_cast<size_t>(k)] = s.phase[k];
             std::copy(stretch - kHeld, stretch, hs.heard.begin());
         }
     }
@@ -5694,7 +5708,7 @@ private:
                     const auto mip = uv.mip[static_cast<size_t>(k)];
                     std::array<double, kWaveChunk> phases;   // the first mc entries are written
                     std::array<T, kWaveChunk> wave;
-                    if (fr.step == 0.0)
+                    if (kBlockPhases && fr.step == 0.0)
                     {
                         const double inc = fr.start / internalRate_;
                         for (int j = 0; j < mc; ++j)

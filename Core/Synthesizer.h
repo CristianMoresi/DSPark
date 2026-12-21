@@ -2047,7 +2047,7 @@ public:
         weights_.assign(static_cast<size_t>(Reader::kWeightsLength), T(0));
         // One entry per key and member channel, plus unchannelled notes.
         // The audio thread only inserts after removing any matching note.
-        held_.reserve(128 * 17);
+        held_.resize(128 * 17);
         // Delay lines of the comb filter and of the string engine: the
         // longest period they play, at four times the base rate.
         int lineLength = 64;
@@ -2084,14 +2084,15 @@ public:
                 v.combTrip[s].prepare(slotSpec);
             }
         }
-        // fm.rate High: kHighFactor times the engines' rate of each factor
-        // (configureRate()), brought down to it (the last kHighStage times
-        // here).
+        // One High FM decimator per distinct engine rate. The voice
+        // factors can reach the same rate (all three reach 192 kHz at
+        // 48 kHz). A factor change stops the voices and each new note
+        // resets its own decimator, so those factors can use one slot.
         for (int slot = 0; slot < 3; ++slot)
         {
             const double rate = baseRate_ * static_cast<double>(1 << slot);
-            const double engine = slot < 2 ? rate * Os::factorForRate(rate, kEngineRate, 4 >> slot) : rate;
-            const AudioSpec slotSpec { engine, kSourceBlock, 2 };
+            if (Os::factorForRate(rate, kEngineRate, 4 >> slot) > 1) continue;
+            const AudioSpec slotSpec { rate, kSourceBlock, 2 };
             for (auto& v : voices_)
             {
                 auto& down = v.engineHigh[static_cast<size_t>(slot)];
@@ -2136,7 +2137,7 @@ public:
         noteCounter_ = 0;
         clock_ = 0;
         timeHi_ = 0;
-        held_.clear();
+        heldCount_ = 0;
         lastPitch_ = -1.0;
         haveLastPitch_ = false;
         noteBend_.fill(0.0);
@@ -2715,7 +2716,7 @@ private:
         double combAmount = -1.0, combPole = 0.0;
         // fm.rate High, taken when the voice starts: the FM engines at
         // kHighFactor times engineRate_, brought down to it by a moving
-        // average and engineHigh (one for each factor) and on through
+        // average and engineHigh (one per engine rate) and on through
         // engineDown; what each unison copy keeps in highState.
         bool fmHigh = false;
         std::array<Oversampling<T, 2>, 3> engineHigh;
@@ -3032,8 +3033,8 @@ private:
      *  only while engineFactor_ > 1, so at 1x or 2x). */
     [[nodiscard]] size_t engineSlot() const noexcept { return factor_ == 1 ? 0u : 1u; }
 
-    /** The voices' engineHigh slot of the current factor. */
-    [[nodiscard]] size_t factorSlot() const noexcept { return factor_ == 1 ? 0u : (factor_ == 2 ? 1u : 2u); }
+    /** The engine rate is 1, 2 or 4 times the base rate: slots 0, 1 or 2. */
+    [[nodiscard]] size_t highSlot() const noexcept { return static_cast<size_t>((factor_ * engineFactor_) / 2); }
 
     /// The rate string.damping's and the comb's damping are defined at: a
     /// one-pole whose pole there is 0.95 times the amount. At other rates the
@@ -3143,8 +3144,8 @@ private:
             case EventType::Expression: expression_ = e.value; break;
             case EventType::Breath:     breath_ = e.value; break;
             case EventType::PolyPressure:
-                for (auto& note : held_)
-                    if (note.key == e.key) note.polyPressure = e.value;
+                for (size_t i = 0; i < heldCount_; ++i)
+                    if (held_[i].key == e.key) held_[i].polyPressure = e.value;
                 for (auto& v : voices_)
                     if (v.active && v.key == e.key && v.stealLeft < 0) v.polyPressure = e.value;
                 break;
@@ -3156,7 +3157,7 @@ private:
                 break;
             case EventType::AllOff:
                 sustainPedal_ = false;
-                held_.clear();
+                heldCount_ = 0;
                 for (auto& v : voices_)
                     if (v.active && v.stealLeft < 0) release(v);
                 break;
@@ -3170,9 +3171,10 @@ private:
 
     void noteOnNow(int key, double velocity, double tuningCents, int channel) noexcept
     {
-        const bool anyHeldBefore = !held_.empty();
+        const bool anyHeldBefore = heldCount_ != 0;
         removeHeld(key, channel);
-        held_.push_back({ key, channel, velocity, tuningCents, 0.0 });
+        auto& note = held_[heldCount_++];
+        note = { key, channel, velocity, tuningCents, 0.0 };
         if (monophonic())
         {
             for (auto& v : voices_)
@@ -3199,7 +3201,7 @@ private:
                     && (channel == 0 || v.channel == channel))
                     release(v);
         }
-        if (Voice* v = freeVoice()) startVoice(*v, held_.back(), anyHeldBefore);
+        if (Voice* v = freeVoice()) startVoice(*v, note, anyHeldBefore);
     }
 
     void noteOffNow(int key, double releaseVelocity, int channel) noexcept
@@ -3209,11 +3211,11 @@ private:
         {
             if (!v.active || !v.held || v.key != key || v.stealLeft >= 0) continue;
             if (channel > 0 && v.channel != channel) continue;
-            if (monophonic() && !held_.empty())
+            if (monophonic() && heldCount_ != 0)
             {
                 // Return to the note as it was played, including its
                 // expression channel and velocity layer.
-                const auto& note = held_.back();
+                const auto& note = held_[heldCount_ - 1];
                 if (moveRestartsSample(v, note.key, note.velocity, false))
                 {
                     v.stealLeft = stealFade_;
@@ -3262,9 +3264,14 @@ private:
 
     void removeHeld(int key, int channel) noexcept
     {
-        std::erase_if(held_, [key, channel](const HeldNote& note) {
-            return note.key == key && (channel == 0 || note.channel == channel);
-        });
+        size_t kept = 0;
+        for (size_t i = 0; i < heldCount_; ++i)
+        {
+            if (held_[i].key == key && (channel == 0 || held_[i].channel == channel)) continue;
+            if (kept != i) held_[kept] = held_[i];
+            ++kept;
+        }
+        heldCount_ = kept;
     }
 
     void release(Voice& v) noexcept
@@ -3503,7 +3510,7 @@ private:
         v.fmHigh = (v.engine == Engine::Fm || v.engine == Engine::Fm6) && ip(Param::FmRate) == 1;
         if (v.fmHigh)
         {
-            v.engineHigh[factorSlot()].reset();
+            v.engineHigh[highSlot()].reset();
             for (auto& h : v.highState) h = {};
         }
         v.modalHz = -1.0;
@@ -4714,6 +4721,35 @@ private:
     template <class Kernel, FilterType Type>
     void mixBoth(T* outL, T* outR, int lanes, bool second) noexcept
     {
+        if constexpr (Type >= FilterType::SvfLp && Type <= FilterType::SvfNotch)
+        {
+            auto& a = lanes_[0];
+            auto& b = lanes_[1];
+            if (!second && lanes == 2 && !a.voice->stereo && !b.voice->stereo && a.count == b.count)
+            {
+                // Both filter recurrences stay in registers for the chunk.
+                auto x = a.voice->svf[0], y = b.voice->svf[0];
+                const auto run = [](const Lane& lane, size_t i, auto& state) {
+                    const T g = lane.g[i], k = lane.q[i];
+                    const T a1 = T(1) / (T(1) + g * (g + k));
+                    const T a2 = g * a1;
+                    return Kernel::step(static_cast<T>(lane.l[i]), state, a1, a2, g * a2, k) * lane.gain[i];
+                };
+                for (int j = 0; j < a.count; ++j)
+                {
+                    const auto i = static_cast<size_t>(j);
+                    const double u = run(a, i, x);
+                    const double v = run(b, i, y);
+                    outL[a.start + j] += static_cast<T>(u * a.panL[i]);
+                    outR[a.start + j] += static_cast<T>(u * a.panR[i]);
+                    outL[b.start + j] += static_cast<T>(v * b.panL[i]);
+                    outR[b.start + j] += static_cast<T>(v * b.panR[i]);
+                }
+                a.voice->svf[0] = x;
+                b.voice->svf[0] = y;
+                return;
+            }
+        }
         if (second) mixWith<TwoFilters<Kernel>, flightOf(Type)>(outL, outR, lanes);
         else mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
     }
@@ -5323,7 +5359,7 @@ private:
         std::fill_n(hiL, n * kHighStage, 0.0);
         std::fill_n(hiR, n * kHighStage, 0.0);
         renderFmHigh(v, hiL, hiR, m, pos0);
-        auto& high = v.engineHigh[factorSlot()];
+        auto& high = v.engineHigh[highSlot()];
         if (f == 1)
         {
             addDecimated(high, v.stereo, hiL, hiR, L, R, m, kHighStage);
@@ -6171,26 +6207,57 @@ private:
         // A loop at its full gain holds whatever mean the pluck left: an
         // 8 Hz high-pass keeps it out of the output.
         const double settle = twoPi<double> * 8.0 / engineRate_;
-        for (int j = 0; j < m; ++j)
+        if (v.stringDelay.step == 0.0)
         {
-            const double delay = v.stringDelay.at(pos0 + j);
+            // At a held pitch three of the four taps are the preceding
+            // sample's. Read the one new tap after the last write, even
+            // at the shortest delay, where that write feeds it.
+            const double delay = v.stringDelay.start;
             const int i = std::clamp(static_cast<int>(delay), 2, mask - 4);
             const double mu = std::clamp(delay - static_cast<double>(i), 0.0, 1.0);
             double before, at, after, beyond;
             cubicWeights(mu, before, at, after, beyond);
-            for (int e = 0; e < F; ++e)
+            double x1 = static_cast<double>(line[(w - i) & mask]);
+            double x2 = static_cast<double>(line[(w - i - 1) & mask]);
+            double x3 = static_cast<double>(line[(w - i - 2) & mask]);
+            for (int k = 0; k < m * F; ++k)
             {
-                const double out = before * static_cast<double>(line[(w - i + 1) & mask])
-                                 + at * static_cast<double>(line[(w - i) & mask])
-                                 + after * static_cast<double>(line[(w - i - 1) & mask])
-                                 + beyond * static_cast<double>(line[(w - i - 2) & mask]);
+                const double x0 = static_cast<double>(line[(w - i + 1) & mask]);
+                const double out = before * x0 + at * x1 + after * x2 + beyond * x3;
                 lp = out + coef * (lp - out);
                 line[w] = static_cast<T>(gain * lp);
                 w = (w + 1) & mask;
                 dc += settle * (out - dc);
-                const int k = j * F + e;
                 L[k] += (out - dc) * uv.gainL;
                 R[k] += (out - dc) * uv.gainR;
+                x3 = x2;
+                x2 = x1;
+                x1 = x0;
+            }
+        }
+        else
+        {
+            for (int j = 0; j < m; ++j)
+            {
+                const double delay = v.stringDelay.at(pos0 + j);
+                const int i = std::clamp(static_cast<int>(delay), 2, mask - 4);
+                const double mu = std::clamp(delay - static_cast<double>(i), 0.0, 1.0);
+                double before, at, after, beyond;
+                cubicWeights(mu, before, at, after, beyond);
+                for (int e = 0; e < F; ++e)
+                {
+                    const double out = before * static_cast<double>(line[(w - i + 1) & mask])
+                                     + at * static_cast<double>(line[(w - i) & mask])
+                                     + after * static_cast<double>(line[(w - i - 1) & mask])
+                                     + beyond * static_cast<double>(line[(w - i - 2) & mask]);
+                    lp = out + coef * (lp - out);
+                    line[w] = static_cast<T>(gain * lp);
+                    w = (w + 1) & mask;
+                    dc += settle * (out - dc);
+                    const int k = j * F + e;
+                    L[k] += (out - dc) * uv.gainL;
+                    R[k] += (out - dc) * uv.gainR;
+                }
             }
         }
         v.stringWrite = w;
@@ -6363,6 +6430,7 @@ private:
     std::array<Event, kMaxEvents> events_ {};
     int eventCount_ = 0;
     std::vector<HeldNote> held_;
+    size_t heldCount_ = 0;
     bool sustainPedal_ = false;
     double bend_ = 0.0;
     double modWheel_ = 0.0;

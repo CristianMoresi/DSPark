@@ -619,8 +619,36 @@ inline void fmRunLanes(::dspark::detail::FmRun& s, double* rows, double* heard) 
     if constexpr (W == 4) DSPARK_SIMD_AVX2_LEAVE();
 }
 
+// With just operator 2 into 1 and a silent feedback source, both
+// operators fit in registers. Keep the same phase rounding, amplitude
+// products and carrier gain as in fmRunLanes(), including a short block.
+template <int W>
+inline void fmRunPair(::dspark::detail::FmRun& s, double* heard) noexcept
+{
+    using L = Vec<double, W>;
+    using V = typename L::V;
+    constexpr int kRow = ::dspark::detail::kFmRunLength;
+    const V gain = L::set1(s.gain), index = L::set1(s.index);
+    const int padded = (s.count + 3) & ~3;
+    for (int i = 0; i < padded; i += W)
+    {
+        const V v = fmRunTurn<W>(s, 1, i);
+        const V mod = L::mul(L::mul(L::load(s.amp + kRow + i), v), fmTurnPoly<W>(v));
+        const V x = L::madd(mod, index, fmRunTurn<W>(s, 0, i));
+        const V u = L::sub(x, fmNearest<W>(x));
+        const V carrier = L::mul(L::mul(L::load(s.amp + i), u), fmTurnPoly<W>(u));
+        L::store(heard + i, L::mul(L::add(L::set1(0.0), carrier), gain));
+    }
+    s.fb2 = s.count >= 2 ? 0.0 : s.fb1;
+    s.fb1 = 0.0;
+    if constexpr (W == 4) DSPARK_SIMD_AVX2_LEAVE();
+}
+
 /// fmRunLanes() at this copy's widest vector.
 inline void fmRunKernel(::dspark::detail::FmRun& s, double* rows, double* heard) noexcept
 {
-    fmRunLanes<kVecWidth<double>>(s, rows, heard);
+    if (s.live == 3 && (s.carriers & 3u) == 1 && (s.modulators[0] & 2u) != 0 && s.from >= 2)
+        fmRunPair<kVecWidth<double>>(s, heard);
+    else
+        fmRunLanes<kVecWidth<double>>(s, rows, heard);
 }

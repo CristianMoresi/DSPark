@@ -229,6 +229,12 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Synthesizer` prepares one High FM decimator per distinct engine rate
+  in each voice. At 48 kHz all three oversampling settings use 192 kHz
+  for that stage, so two copies of its buffers are no longer needed.
+- `Synthesizer` computes a pair of active FM operators together when the
+  feedback source is silent. A held string reuses three delay taps, and
+  pairs of mono voices can keep their state-variable filters in registers.
 - `Synthesizer` skips the feedback sum at zero depth in High FM on
   Linux arm64 (GCC and Clang) and baseline x64 (GCC and MSVC).
   Feedback automation still uses the full operator history.

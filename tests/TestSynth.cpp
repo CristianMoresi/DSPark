@@ -3248,6 +3248,40 @@ void heldFmVoice(Synth& s, synthesizer::Engine engine, int fmRate, int oversampl
 
 } // namespace
 
+// An oversampling change may keep the FM engine rate or take it to a
+// different slot. Each note starts with a fresh decimator in either case.
+DSPARK_TEST(Synth_high_fm_restarts_after_each_rate_change)
+{
+    for (double rate : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    {
+        const auto setup = [&](Synth& s) {
+            sineVoice(s);
+            s.setParameter(P::Engine, 3.0f);
+            s.setParameter(P::FmRate, 1.0f);
+            s.setParameter(P::Op2Level, 0.6f);
+            s.setParameter(P::FmFeedback, 0.5f);
+            s.prepare({ rate, 128, 2 }, 2);
+        };
+        Synth reused;
+        setup(reused);
+        for (const float factor : { 0.0f, 1.0f, 2.0f, 1.0f, 0.0f })
+        {
+            Synth fresh;
+            fresh.setParameter(P::Oversampling, factor);
+            setup(fresh);
+            reused.setParameter(P::Oversampling, factor);
+            reused.reset();
+            const auto oneNote = [](Synth& s, int pos, int) {
+                if (pos == 0) s.noteOn(70, 0.8, 3);
+            };
+            const auto x = renderStereo(reused, 768, 73, oneNote);
+            const auto y = renderStereo(fresh, 768, 128, oneNote);
+            EXPECT_GT(rms(x, 512, 1536), 1e-4);
+            EXPECT_TRUE(x == y);
+        }
+    }
+}
+
 // fm.rate High against Standard on stacks whose sidebands pass half the
 // engines' standard rate. Six operators in their first arrangement (6 into
 // 5 into 4 into 3, 2 into 1, operators 1 and 3 heard) at ratios 1, 3, 2, 5,
@@ -3677,6 +3711,39 @@ std::vector<double> fmRunReference(const FmRunCase& c)
 }
 
 } // namespace
+
+// Compare the two-operator sum and both feedback history samples with
+// the full graph on the same instruction set. One sample carries the
+// preceding feedback value into the next call.
+DSPARK_TEST(Synth_two_active_fm_operators_match_the_full_graph)
+{
+    const auto& c = kFmRunCases[0];
+    const auto in = fmRunInputs(c);
+    const auto run = [&](void (*kernel)(detail::FmRun&, double*, double*), int count) {
+        detail::FmRun s;
+        fmRunSetup(s, c, in);
+        s.live = 3;
+        s.count = count;
+        std::array<double, 6 * kFmRunRow> rows {};
+        std::array<double, kFmRunRow + 2> out {};
+        kernel(s, rows.data(), out.data());
+        out[static_cast<size_t>(count)] = s.fb1;
+        out[static_cast<size_t>(count + 1)] = s.fb2;
+        return out;
+    };
+    for (int count : { 1, 2, 7, 16, 31, kFmRunCount })
+    {
+        const auto whole = run(&simd::fmRunLanes<simd::kVecWidth<double>>, count);
+        EXPECT_TRUE(run(&simd::fmRunKernel, count) == whole);
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+        if (simd::runtimeDispatchSupported())
+        {
+            const auto wide = run(&simd::avx2::fmRunLanes<4>, count);
+            EXPECT_TRUE(run(&simd::avx2::fmRunKernel, count) == wide);
+        }
+#endif
+    }
+}
 
 // fm.rate Standard's kernel against its definition evaluated with std::sin,
 // with one operator fed back by itself and with a loop through three: on each

@@ -621,6 +621,10 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Fixed
 
+- `PitchDetector` accepts explicit windows such as 1000 or 1536 samples.
+  Noise suppression pads its internal FFT while preserving the requested
+  window and hop. Odd windows also retain the final two samples of energy
+  history.
 - The double-precision PolyBLEP pulse in `Oscillator` now uses the same
   side of the falling edge for its level and its correction. At a width
   of 0.2 and a step of 1/16 of a cycle, the last phase point before the

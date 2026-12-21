@@ -127,7 +127,8 @@ public:
      * Must be called before audio processing begins. Zero allocations
      * happen after this point. Release-safe: a non-finite or non-positive
      * sample rate is ignored (no-op keeping the previous configuration);
-     * an explicit windowSize is clamped to [64, 1 << 20].
+     * an explicit windowSize is clamped to [64, 1 << 20]. The transforms
+     * are zero-padded internally, so the window need not be a power of two.
      *
      * @param sampleRate The system sample rate in Hz.
      * @param windowSize Analysis window in samples. Values <= 0 (the default)
@@ -225,11 +226,12 @@ public:
         prefixSq_.assign(static_cast<size_t>(windowSize_) + 1, T(0));
 
         // Noise floor suppression (setNoiseSuppression()): allocated whether
-        // or not it is on, so switching it is real-time safe.
-        cleanTime_.assign(static_cast<size_t>(windowSize_) * 2, T(0));
-        cleanSpec_.assign(static_cast<size_t>(windowSize_) * 2 + 2, T(0));
-        cleanPower_.assign(static_cast<size_t>(windowSize_) + 1, T(0));
-        cleanFloor_.assign(static_cast<size_t>((windowSize_ + kFloorBins) / kFloorBins), T(0));
+        // or not it is on, so switching it is real-time safe. Pad to twice
+        // the transform size, keeping the requested window and hop intact.
+        cleanTime_.assign(static_cast<size_t>(fftSize_) * 2, T(0));
+        cleanSpec_.assign(static_cast<size_t>(fftSize_) * 2 + 2, T(0));
+        cleanPower_.assign(static_cast<size_t>(fftSize_) + 1, T(0));
+        cleanFloor_.assign(static_cast<size_t>((fftSize_ + kFloorBins) / kFloorBins), T(0));
         cleanScratch_.assign(static_cast<size_t>(kFloorBins), T(0));
         yinClean_.assign(static_cast<size_t>(halfWindow_), T(0));
         rawClean_.assign(static_cast<size_t>(halfWindow_), T(0));
@@ -244,7 +246,7 @@ public:
         recent_.fill(0.0);
         lastNote_ = 0.0;
         sinceNote_ = 0;
-        fftClean_ = std::make_unique<FFTReal<T>>(static_cast<size_t>(windowSize_) * 2);
+        fftClean_ = std::make_unique<FFTReal<T>>(static_cast<size_t>(fftSize_) * 2);
 
         writePos_ = 0;
         samplesSinceLastDetect_ = 0;
@@ -1186,7 +1188,7 @@ private:
      * @brief The window with its broadband noise floor removed (spectral
      *        subtraction), for the reading through noise.
      *
-     * The window, zero-padded to twice its length, is transformed; the noise
+     * The window is zero-padded to twice the analysis FFT size. The noise
      * floor of each band of kFloorBins bins is the median power there over
      * ln 2 (the median of a noise bin's exponential power distribution),
      * interpolated across bands, so it follows coloured noise; each bin keeps
@@ -1202,7 +1204,7 @@ private:
         std::copy(window, window + n, cleanTime_.begin());
         std::fill(cleanTime_.begin() + n, cleanTime_.end(), T(0));
         fftClean_->forward(cleanTime_.data(), cleanSpec_.data());
-        const int bins = n + 1;
+        const int bins = fftSize_ + 1;
         for (int k = 0; k < bins; ++k)
         {
             const T re = cleanSpec_[static_cast<size_t>(2 * k)], im = cleanSpec_[static_cast<size_t>(2 * k + 1)];
@@ -1305,12 +1307,13 @@ private:
     {
         if (historySumsReady_) return;
         historySumsReady_ = true;
-        // Four samples at a time with one carry, so the running sum is not a
-        // chain of dependent additions (historySize_ is a multiple of 4).
+        // Four samples per carry. An odd window leaves two final samples
+        // in the two-window history.
         double* sq = persistSq_.data();
         sq[0] = 0.0;
         double carry = 0.0;
-        for (int i = 0; i < historySize_; i += 4)
+        int i = 0;
+        for (; i + 4 <= historySize_; i += 4)
         {
             const double a = static_cast<double>(history[i]) * static_cast<double>(history[i]);
             const double b = a + static_cast<double>(history[i + 1]) * static_cast<double>(history[i + 1]);
@@ -1321,6 +1324,12 @@ private:
             sq[i + 3] = carry + c;
             sq[i + 4] = carry + d;
             carry += d;
+        }
+        for (; i < historySize_; ++i)
+        {
+            const double x = static_cast<double>(history[i]);
+            carry += x * x;
+            sq[i + 1] = carry;
         }
     }
 
@@ -1755,10 +1764,10 @@ private:
 
     // Noise floor suppression (see suppressNoise())
     std::atomic<bool> noiseSuppression_{ true };
-    std::unique_ptr<FFTReal<T>> fftClean_;   // 2 * windowSize_
-    std::vector<T> cleanTime_;    // Size: 2 * windowSize_ (the cleaned window first)
-    std::vector<T> cleanSpec_;    // Size: 2 * windowSize_ + 2
-    std::vector<T> cleanPower_;   // Size: windowSize_ + 1
+    std::unique_ptr<FFTReal<T>> fftClean_;   // 2 * fftSize_
+    std::vector<T> cleanTime_;    // Size: 2 * fftSize_ (the cleaned window first)
+    std::vector<T> cleanSpec_;    // Size: 2 * fftSize_ + 2
+    std::vector<T> cleanPower_;   // Size: fftSize_ + 1
     std::vector<T> cleanFloor_;   // One floor per band of kFloorBins bins
     std::vector<T> cleanScratch_; // Size: kFloorBins
     std::vector<T> yinClean_;     // Size: halfWindow_

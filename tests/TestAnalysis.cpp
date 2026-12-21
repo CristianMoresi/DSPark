@@ -3789,6 +3789,47 @@ double centsOff(double got, double want)
 
 } // namespace
 
+// Explicit windows determine the pitch range and the hop, including when
+// the two-window history ends with a partial group of four samples.
+DSPARK_TEST(PitchDetector_explicit_windows_keep_the_requested_length_and_hop)
+{
+    const auto check = []<typename T>() {
+        PitchDetector<T> detector;
+        for (const int n : { 999, 1000, 1536, 2049 })
+        {
+            const int hop = n / 4;
+            detector.prepare(48000.0, n);
+            if (detector.getWindowSize() != n || detector.getHopSize() != hop) return false;
+            std::vector<T> input(static_cast<size_t>(hop));
+            std::uint32_t seed = 41;
+            int accurate = 0;
+            for (int k = 0; k < 48; ++k)
+            {
+                if (k == 24) detector.setNoiseSuppression(false);
+                for (int j = 0; j < hop; ++j)
+                {
+                    seed = seed * 1664525u + 1013904223u;
+                    const double noise = static_cast<double>(seed >> 8) / 8388608.0 - 1.0;
+                    const double tone = std::sin(2.0 * pi<double> * (k * hop + j) / 100.0);
+                    input[static_cast<size_t>(j)] = static_cast<T>(0.5 * tone + (k < 24 ? 0.3 : 0.0) * noise);
+                }
+                detector.pushSamples(std::span<const T>(input));
+                const double hz = detector.getFrequencyHz();
+                if (!std::isfinite(hz) || !std::isfinite(detector.getConfidence())) return false;
+                if (k >= 8 && k < 24 && std::abs(hz - 480.0) < 14.0) ++accurate;
+                if (k >= 32 && std::abs(hz - 480.0) > 0.5) return false;
+            }
+            if (accurate < 14) return false;
+            detector.reset();
+            detector.setNoiseSuppression(true);
+            if (detector.getFrequencyHz() != T(0)) return false;
+        }
+        return true;
+    };
+    EXPECT_TRUE(check.template operator()<float>());
+    EXPECT_TRUE(check.template operator()<double>());
+}
+
 // The YIN lag search reaches down to fs/(windowSize/2 - 1). With the old fixed
 // 2048-sample default that floor was 46.9 Hz at 48 kHz but 93.8 Hz at 96 kHz
 // and 187.7 Hz at 192 kHz, so A1/E2 -- and at 192 kHz A2 -- read as unvoiced

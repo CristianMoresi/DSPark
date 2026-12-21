@@ -97,9 +97,10 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Filter Type", 5 }, { "Cutoff", 7000 }, { "Resonance", 0.1f }, { "Env 1 Release", 500 }, { "Note Length", 0.9f } });
 
     // --- Pads -----------------------------------------------------------------------
-    s.addPreset("Pad: soft", "Two saws a few cents apart, three in unison, through a low-pass, with a slow attack and a long release.",
-        { { "Volume", -12.2f }, { "Osc 1 Wave", 2 }, { "Osc 2 Level", 0.7f }, { "Osc 2 Fine", 9 }, { "Cutoff", 1400 },
-          { "Resonance", 0.15f }, { "Env 1 Attack", 600 }, { "Env 1 Release", 1800 }, { "Unison", 3 }, { "Unison Detune", 14 } });
+    s.addPreset("Pad: soft", "Two saws a few cents apart, three in unison with independent starting phases, through a low-pass, with a slow attack and a long release.",
+        { { "Volume", -12.6f }, { "Osc 1 Wave", 2 }, { "Osc 2 Level", 0.7f }, { "Osc 2 Fine", 9 }, { "Cutoff", 1400 },
+          { "Resonance", 0.15f }, { "Env 1 Attack", 600 }, { "Env 1 Release", 1800 }, { "Unison", 3 }, { "Unison Detune", 14 },
+          { "Oscillator Phase", 1 } });
     s.addPreset("Pad: strings", "Three saws, two voices of each, drifting like an ensemble, with a high-pass after the ladder (Filter 2) to clear the bottom. Slow attack, long release.",
         { { "Volume", -16.1f }, { "Osc 2 Level", 0.9f }, { "Osc 2 Fine", 11 }, { "Osc 3 Level", 0.6f }, { "Osc 3 Octave", 1 },
           { "Osc 3 Fine", -7 }, { "Unison", 2 }, { "Unison Detune", 16 }, { "Oscillator Phase", 1 }, { "Analog Drift", 0.3f },

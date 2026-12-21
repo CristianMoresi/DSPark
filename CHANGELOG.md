@@ -229,6 +229,8 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- DSParkLab starts the unison copies of `Pad: soft` at independent phases
+  and sets the preset's volume to -12.6 dB.
 - `Synthesizer` prepares one High FM decimator per distinct engine rate
   in each voice. At 48 kHz all three oversampling settings use 192 kHz
   for that stage, so two copies of its buffers are no longer needed.

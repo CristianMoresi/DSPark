@@ -5527,6 +5527,8 @@ private:
             auto& uv = v.uni[static_cast<size_t>(u)];
             HighState& hs = v.highState[static_cast<size_t>(u)];
             std::copy(hs.heard.begin(), hs.heard.begin() + kHeld, stretch - kHeld);
+            // Carry the phases between stretches in the kernel input.
+            for (int k = 0; k < ops; ++k) s.phase[k] = uv.opPhase[static_cast<size_t>(k)];
             const double gainL = uv.gainL * gain, gainR = uv.gainR * gain;
             for (int j = 0; j < m; ++j)
             {
@@ -5546,11 +5548,10 @@ private:
                     double* const older = hs.fed.data() + hs.older * K;
                     s.before = older;
                     s.last = hs.fed.data() + (1 - hs.older) * K;
-                    for (int k = 0; k < ops; ++k) s.phase[k] = uv.opPhase[static_cast<size_t>(k)];
                     detail::fmStretch(s, rows.data(), stretch);
                     for (int k = 0; k < ops; ++k)
                     {
-                        double& ph = uv.opPhase[static_cast<size_t>(k)];
+                        double& ph = s.phase[k];
                         ph += static_cast<double>(K) * s.step[k];
                         ph -= std::floor(ph);
                     }
@@ -5569,6 +5570,7 @@ private:
                     std::copy(stretch + K - kHeld, stretch + K, stretch - kHeld);
                 }
             }
+            for (int k = 0; k < ops; ++k) uv.opPhase[static_cast<size_t>(k)] = s.phase[k];
             std::copy(stretch - kHeld, stretch, hs.heard.begin());
         }
     }
@@ -5692,11 +5694,24 @@ private:
                     const auto mip = uv.mip[static_cast<size_t>(k)];
                     std::array<double, kWaveChunk> phases;   // the first mc entries are written
                     std::array<T, kWaveChunk> wave;
-                    for (int j = 0; j < mc; ++j)
+                    if (fr.step == 0.0)
                     {
-                        phases[static_cast<size_t>(j)] = phase;
-                        phase += fr.at(pos0 + c0 + j) / internalRate_;
-                        if (phase >= 1.0) phase -= 1.0;
+                        const double inc = fr.start / internalRate_;
+                        for (int j = 0; j < mc; ++j)
+                        {
+                            phases[static_cast<size_t>(j)] = phase;
+                            phase += inc;
+                            if (phase >= 1.0) phase -= 1.0;
+                        }
+                    }
+                    else
+                    {
+                        for (int j = 0; j < mc; ++j)
+                        {
+                            phases[static_cast<size_t>(j)] = phase;
+                            phase += fr.at(pos0 + c0 + j) / internalRate_;
+                            if (phase >= 1.0) phase -= 1.0;
+                        }
                     }
                     if (morphing)
                         bank.readBlock<T>(phases.data(), positions.data(), mip, wave.data(), mc);

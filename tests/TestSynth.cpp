@@ -4488,3 +4488,38 @@ DSPARK_TEST(Synth_modes_and_partials_stay_centred_under_a_stereo_layer)
         EXPECT_LT(error, 1e-12);
     }
 }
+
+// Short blocks interrupt a held pitch as well as a bend. Every unison
+// copy must start the next block at the phase it reached independently.
+DSPARK_TEST(Synth_phases_survive_block_edges_on_held_and_bent_notes)
+{
+    using E = synthesizer::Engine;
+    for (const auto engine : { E::Wavetable, E::Fm, E::Fm6 })
+    {
+        Synth s;
+        s.setParameter(P::Engine, choiceOf(engine));
+        s.setParameter(P::FilterType, 0.0f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::Unison, 3.0f);
+        s.setParameter(P::UnisonDetune, 17.0f);
+        s.setParameter(P::Wt2Level, 0.4f);
+        s.setParameter(P::FmRate, 1.0f);
+        s.setParameter(P::FmFeedback, 0.7f);
+        s.setParameter(P::Op2Level, 0.6f);
+        s.setParameter(P::Op4Level, 0.45f);
+        s.setParameter(P::Op6Level, 0.35f);
+        s.prepare({ 44100.0, 256, 2 }, 2);
+        const auto play = [&](int block) {
+            s.reset();
+            return renderStereo(s, 3072, block, [](Synth& player, int pos, int n) {
+                at(5, pos, n, [&](int o) { player.noteOn(63, 0.8, o); });
+                at(739, pos, n, [&](int o) { player.setPitchBend(0.7, o); });
+                at(1713, pos, n, [&](int o) { player.setPitchBend(0.0, o); });
+            });
+        };
+        const auto reference = play(256);
+        EXPECT_GT(rms(reference, 512, reference.size()), 1e-4);
+        EXPECT_TRUE(play(7) == reference);
+        EXPECT_TRUE(play(1) == reference);
+    }
+}

@@ -229,6 +229,9 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Synthesizer` skips the feedback sum at zero depth in High FM on
+  Linux arm64 (GCC and Clang) and baseline x64 (GCC and MSVC).
+  Feedback automation still uses the full operator history.
 - `Synthesizer`: `master.volume` defaults to -12 dB (it was -6 dB), the gain
   an initial patch has in other synthesizers: a full-scale saw at velocity 1
   plays at -12 dB (-16.8 dBFS RMS; its edges, band-limited by a

@@ -3314,7 +3314,8 @@ std::vector<double> fmKernelFed()
 /** fm.rate High's kernel on fixed inputs: six operators in their first
  *  arrangement with the feedback into operator 6, every operator sounding.
  *  Returns the rows, the feedback's among them, and after them the sum heard. */
-std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*, double*))
+std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*, double*),
+                                double depth = kFmKernelDepth)
 {
     constexpr int kCount = kFmKernelCount;
     const auto fed = fmKernelFed();
@@ -3322,7 +3323,7 @@ std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*
     s.ops = 6;
     s.count = kCount;
     s.index = 2.0;   // turns: 4 pi radians
-    s.depth = kFmKernelDepth;
+    s.depth = depth;
     s.before = fed.data();
     s.last = fed.data() + kCount;
     const unsigned char modulators[6] = { 2, 0, 8, 16, 32, 64 };
@@ -3335,7 +3336,8 @@ std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*
     }
     s.live = 63;
     s.carriers = 5;
-    std::vector<double> rows(static_cast<size_t>(8 * kCount), 0.0);
+    // A previous stretch may have left nonzero feedback in the scratch row.
+    std::vector<double> rows(static_cast<size_t>(8 * kCount), 1.0);
     kernel(s, rows.data(), rows.data() + 7 * kCount);
     return rows;
 }
@@ -3343,7 +3345,7 @@ std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*
 /** The same stretch by its definition with std::sin: operator k's sample i
  *  from the last operator to the first, and the feedback as its definition
  *  reads, sample by sample. */
-std::vector<double> fmKernelReference()
+std::vector<double> fmKernelReference(double depth = kFmKernelDepth)
 {
     constexpr int kCount = kFmKernelCount;
     const auto fed = fmKernelFed();
@@ -3356,7 +3358,7 @@ std::vector<double> fmKernelReference()
         double window = 0.0;
         for (int t = i; t <= i + kCount; ++t) window += fed[static_cast<size_t>(t)];
         window -= 0.5 * (fed[static_cast<size_t>(i)] + fed[static_cast<size_t>(i + kCount)]);
-        rows[static_cast<size_t>(6 * kCount + i)] = kFmKernelDepth * window;
+        rows[static_cast<size_t>(6 * kCount + i)] = depth * window;
         double heard = 0.0;
         for (int k = 5; k >= 0; --k)
         {
@@ -3409,6 +3411,9 @@ std::vector<double> fmDecimateRun(void (*kernel)(const double*, const double*, i
 DSPARK_TEST(Synth_fm_kernel_matches_its_scalar_form)
 {
     const auto reference = fmKernelReference();
+    const auto zero = fmKernelReference(0.0);
+    EXPECT_LT(largestDifference(fmKernelRun(&simd::fmStretchKernel, 0.0), zero), 1e-6);
+    EXPECT_LT(largestDifference(fmKernelRun(&simd::fmStretchLanes<1>, 0.0), zero), 1e-6);
     const auto wide = fmKernelRun(&simd::fmStretchKernel);
     const auto scalar = fmKernelRun(&simd::fmStretchLanes<1>);
     const double apart = largestDifference(wide, scalar);
@@ -3428,6 +3433,7 @@ DSPARK_TEST(Synth_fm_kernel_matches_its_scalar_form)
 #if defined(DSPARK_SIMD_DISPATCH_AVX2)
     if (simd::runtimeDispatchSupported())
     {
+        EXPECT_LT(largestDifference(fmKernelRun(&simd::avx2::fmStretchKernel, 0.0), zero), 1e-6);
         const auto wide2 = fmKernelRun(&simd::avx2::fmStretchKernel);
         const auto scalar2 = fmKernelRun(&simd::avx2::fmStretchLanes<1>);
         const double apart2 = largestDifference(wide2, scalar2);

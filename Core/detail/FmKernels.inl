@@ -245,6 +245,17 @@ inline void fmSilentRow(int count, double* out) noexcept
  */
 inline void fmFeedbackRow(const double* before, const double* last, double depth, int count, double* out) noexcept
 {
+#if (defined(__aarch64__) && defined(__linux__)) || \
+    ((defined(__x86_64__) || defined(_M_X64)) && !defined(__clang__) && !defined(DSPARK_SIMD_AVX))
+    // On other targets the extra branch can slow active feedback.
+    // Clear the scratch row even when the gain is zero. The caller still
+    // saves the operator history for the next change of feedback depth.
+    if (depth == 0.0)
+    {
+        std::fill_n(out, count, 0.0);
+        return;
+    }
+#endif
     const int quarter = count / 4;
     double whole[4] = {};
     double run[4] = {};

@@ -146,6 +146,21 @@ template <FloatType T>
 // Fast Approximations
 // ============================================================================
 
+namespace detail {
+
+/// Fold a gain and its divisor into the same rational evaluation.
+template <FloatType T>
+[[nodiscard]] inline T scaledTanh(T x, T gain, T divisor) noexcept
+{
+    x = std::clamp(x, T(-3), T(3));
+    const T x2 = x * x;
+    const T x4 = x2 * x2;
+    return (gain * x) * (T(945) + T(105) * x2 + x4)
+         / (divisor * (T(945) + T(420) * x2 + T(15) * x4));
+}
+
+} // namespace detail
+
 /**
  * @brief Fast tanh approximation using a Pade [5,4] rational function.
  *
@@ -168,14 +183,7 @@ template <FloatType T>
 template <FloatType T>
 [[nodiscard]] inline T fastTanh(T x) noexcept
 {
-    // std::clamp translates to SIMD min/max intrinsics (no branching).
-    // Maintains continuity avoiding step-aliasing at the bounds.
-    x = std::clamp(x, T(-3), T(3));
-    
-    const auto x2 = x * x;
-    const auto x4 = x2 * x2;
-    // Pade [5,4] approximant: max error 0.04% for |x| <= 3 (measured)
-    return x * (T(945) + T(105) * x2 + x4) / (T(945) + T(420) * x2 + T(15) * x4);
+    return detail::scaledTanh(x, T(1), T(1));
 }
 
 /**
@@ -317,6 +325,44 @@ template <FloatType T>
     return x * (T(945) - T(105) * x2 + x4) / (T(945) - T(420) * x2 + T(15) * x4);
 }
 
+namespace detail {
+
+template <FloatType T>
+[[nodiscard]] inline T sinePolynomial(T x) noexcept
+{
+    const T x2 = x * x;
+    // Endpoint-constrained Remez minimax coefficients for sin on [-pi/2, pi/2]
+    // (equiripple error 3.73e-9, p(pi/2) == 1). Near-Taylor coefficients of
+    // the same degree leave ~3e-6 of error: a -110 dB harmonic floor.
+    constexpr auto c = detail::fastSinPolynomial<T>;
+    return x * (c[0] + x2 * (c[1] + x2 * (c[2] + x2 * (c[3] + x2 * c[4]))));
+}
+
+template <FloatType T>
+[[nodiscard]] inline T sineReduced(T x) noexcept
+{
+    // Fold into [-pi/2, pi/2] where the polynomial converges fast:
+    // sin(x) = sin(pi - x) for x > pi/2 (and the odd mirror for x < -pi/2).
+    if (x > halfPi<T>)       x = pi<T> - x;
+    else if (x < -halfPi<T>) x = -pi<T> - x;
+    return sinePolynomial(x);
+}
+
+/// fastSin() at a wrapped phase in cycles. Only zero or one turn can
+/// be taken away. Keep the same split and decision at the half turn.
+[[nodiscard]] inline double sineOfTurn(double phase) noexcept
+{
+    double x = phase * twoPi<double>;
+    const double k = static_cast<double>(x * invTwoPi<double> + 0.5 >= 1.0);
+    x -= k * 6.28125;
+    x -= k * 0.0019353071795864769253;
+    x = std::min(x, pi<double> - x);
+    x = std::max(x, -pi<double> - x);
+    return sinePolynomial(x);
+}
+
+} // namespace detail
+
 /**
  * @brief Fast sine approximation (degree-9 odd minimax polynomial).
  *
@@ -344,18 +390,7 @@ template <FloatType T>
     const T k = std::floor(x * invTwoPi<T> + T(0.5));
     x -= k * T(6.28125);                  // high part (exactly representable)
     x -= k * T(0.0019353071795864769253); // low part of 2*pi
-
-    // Fold into [-pi/2, pi/2] where the polynomial converges fast:
-    // sin(x) = sin(pi - x) for x > pi/2 (and the odd mirror for x < -pi/2).
-    if (x > halfPi<T>)       x = pi<T> - x;
-    else if (x < -halfPi<T>) x = -pi<T> - x;
-
-    const T x2 = x * x;
-    // Endpoint-constrained Remez minimax coefficients for sin on [-pi/2, pi/2]
-    // (equiripple error 3.73e-9, p(pi/2) == 1). Near-Taylor coefficients of
-    // the same degree leave ~3e-6 of error: a -110 dB harmonic floor.
-    constexpr auto c = detail::fastSinPolynomial<T>;
-    return x * (c[0] + x2 * (c[1] + x2 * (c[2] + x2 * (c[3] + x2 * c[4]))));
+    return detail::sineReduced(x);
 }
 
 /**

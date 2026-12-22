@@ -139,33 +139,27 @@
  * loop and the comb's pitch, damping and brightness are those of the same
  * rate at every factor, and FM at 1x folds back no more than at 4x.
  *
- * `fm.rate` High runs the two FM engines at 32 times that rate instead
- * (6.14 MHz at 48 kHz) at every factor, 32 samples at a time on the vector
- * unit (the samples of one standard-rate sample never feed one another
- * back), and brings them down to it in two stages: a fourfold moving
- * average by two, its fall across the audio band made good, then
- * sixteen-times decimators of the same kind. It costs 4.7 to 12.5 times what
- * a voice costs at Standard. A stack of operators deep enough to pass half
- * the standard rate folds that much less back: six operators in a stack of
- * four modulators at index 2 pi each (level 0.5) keep what lies between the
- * harmonics 120 dB under the note (10 dB at Standard), every operator at
- * full index 42 dB (7 dB), and one operator fed back onto itself at full
- * 113.5 dB (26 dB). A voice takes the setting when it starts. The feedback
- * keeps its time: at High it is the source's mean over the stretch of the
- * standard rate's last two samples, so a patch is the same instrument at
- * both settings. Every operator at full index has sidebands out to some
- * 12 MHz: only a rate of some 25 MHz renders it without folding back (see
- * the cookbook for the figures).
+ * `fm.rate` High runs both FM engines at 32 times the standard rate
+ * (6.14 MHz at 48 kHz) at every oversampling factor. The feedback spans
+ * the same interval in time at both rates. High integrates it with
+ * Simpson's rule. On a steep modulation chain, the carrier approaches
+ * its mean over the modulator's phase as the phase excursion approaches
+ * a full turn per high-rate sample. The modulation paths keep the full
+ * signal. High comes down by eight through a compensated moving-average
+ * filter, then by four through elliptic decimators.
  *
+ * A voice takes the setting when it starts. In the six-operator C5
+ * example in the cookbook, full levels and full feedback leave the
+ * power between harmonics 40 dB below the note at High and 7 dB below
+ * it at Standard. High still has residual aliasing at large indices.
  * Memory: prepare() reserves, besides the voices and their sample readers,
  * three delay lines per voice for the string engine and the comb filter,
  * each the power of two that holds four times the sample rate over 27.5 Hz
  * (8192 samples at 48 kHz), per voice two engine decimators and two comb
- * round trips (one each for 1x and 2x, where they are needed), three
- * sixteen-times decimators for FM Rate High (one for each factor) and, for
- * each unison copy, the feedback source's last 64 outputs at that rate, and
- * one block of two channels shared by the voices.
- *
+ * round trips (one each for 1x and 2x, where they are needed), a
+ * fourfold decimator per distinct engine rate for FM Rate High and,
+ * per unison copy, the last 64 feedback samples and the carrier filter's
+ * history. The voices share a stereo block for FM Rate High.
  * Output: stereo on the first two channels of the view (a single channel
  * receives the mean); further channels are silent. No limiting is applied:
  * the voices are added as they are, so leave headroom for chords. At the
@@ -243,6 +237,13 @@ struct FmStretch
     unsigned char carriers = 0;       ///< Bit k: operator k is heard.
     int ops = 0;                      ///< Operators: 4 or 6.
     int count = 0;                    ///< Samples: a multiple of four.
+    struct Path
+    {
+        int carrier, middle, driver;
+        double index = -1.0, mean = 0.0;
+    };
+    Path paths[6] {};
+    int pathCount = 0;
 };
 
 /// The length of a row of detail::FmRun: one control period at 4x.
@@ -251,6 +252,8 @@ inline constexpr int kFmRunLength = 64;
 /// One block of an FM voice's operators at fm.rate Standard, as the kernel
 /// of detail/FmKernels.inl reads it (see Synthesizer::renderFmBlock()).
 /// Phases are in turns, on the grid of 2^-44 turns.
+/// With no scratch rows, the held operators share phase[0] and step[0],
+/// amp holds one level per operator and depth holds one value.
 struct FmRun
 {
     const double* amp = nullptr;      ///< Operator k's amplitudes at amp + k * kFmRunLength (zeros past count).
@@ -455,11 +458,57 @@ public:
         }
     }
 
+private:
+    void runSine(T* out, int m, const double* inc) noexcept
+    {
+        double ph = phase_, prev = prev_, older = prev2_;
+        int j = 0;
+        if (fresh_ && m > 0)
+        {
+            fresh_ = false;
+            older = prev;
+            prev = inc[0];
+            out[0] = static_cast<T>(sineOfTurn(ph));
+            j = 1;
+        }
+        // Keep the phase recurrence in sample order. Evaluate the
+        // independent sines together, also on a short final block.
+        while (j < m)
+        {
+            double turns[64];
+            const int n = std::min(m - j, 64);
+            for (int k = 0; k < n; ++k)
+            {
+                const double i = inc[j + k];
+                const double b = 0.5 * (i - older);
+                const double c = 0.5 * (i - 2.0 * prev + older);
+                ph += prev + 0.5 * b + c / 3.0;
+                older = prev;
+                prev = i;
+                // The three increments have weights -1/12, 2/3 and 5/12.
+                // At 0.45 cycles per sample this crosses at most one wrap.
+                if (ph >= 1.0) ph -= 1.0;
+                else if (ph < 0.0) ph += 1.0;
+                turns[k] = ph;
+            }
+            for (int k = 0; k < n; ++k) out[j + k] = static_cast<T>(sineOfTurn(turns[k]));
+            j += n;
+        }
+        phase_ = ph;
+        prev_ = prev;
+        prev2_ = older;
+    }
+
+public:
     /** @p m samples into @p out at the increments @p inc (cycles per sample,
      *  |inc| at most 0.45) and, for the pulse, the widths @p width. */
     template <Wave W>
     void run(T* out, int m, const double* inc, [[maybe_unused]] const double* width) noexcept
     {
+        // A waveform change starts the new waveform with a fresh history.
+        // Only the two increments survive a block of the sine.
+        if constexpr (W == Wave::Sine)
+            return runSine(out, m, inc);
         [[maybe_unused]] const auto& table = MinBlepTable<T>::instance();
         const double delay = static_cast<double>(table.dcDelay());
         [[maybe_unused]] const int whole = std::min(static_cast<int>(delay), kSteps - 2);
@@ -503,11 +552,7 @@ public:
                 if ((next < w) != (next < width_)) table.addStepAt(store_.data(), head_, T(next < w ? 2 : -2), 0.0);
                 width_ = w;
             }
-            if constexpr (W == Wave::Sine)
-            {
-                out[j] = static_cast<T>(fastSin(next * twoPi<double>));
-            }
-            else if constexpr (W == Wave::Saw)
+            if constexpr (W == Wave::Saw)
             {
                 // The ramp dcDelay() samples late, as the edges' corrections are.
                 out[j] = static_cast<T>(2.0 * (next - lag(whole, part)) - 1.0) + take();
@@ -1985,10 +2030,10 @@ public:
     /// rate it brings down to) with its fall across the audio band made good
     /// (highTaps()), then by kHighStage through the elliptic decimators of the
     /// standard rate's kind.
-    static constexpr int kHighStage = 16;
+    static constexpr int kHighStage = 4;
     static constexpr int kHighPre = kHighFactor / kHighStage;
-    static constexpr int kHighOrder = 4;
-    static constexpr int kHighTaps = kHighOrder * (kHighPre - 1) + 1 + (kHighPre > 1 ? 2 * kHighPre : 0);
+    static constexpr int kHighOrder = 6;
+    static constexpr int kHighTaps = kHighOrder * (kHighPre - 1) + 1 + 3 * kHighPre;
     /// kHighTaps up to a multiple of four (zeros), as the kernel reads them.
     static constexpr int kHighTapsRead = (kHighTaps + 3) / 4 * 4;
     /// Base-rate samples between modulation evaluations (interpolated between).
@@ -2592,7 +2637,7 @@ private:
      *  next. The standard rate feeds back the mean of the source's last two
      *  outputs, one and two standard samples old; the high rate feeds back its
      *  mean over that same stretch of time, the kHighFactor + 1 outputs from
-     *  2 kHighFactor to kHighFactor samples back (a trapezoid), so the loop
+     *  2 kHighFactor to kHighFactor samples back (Simpson), so the loop
      *  keeps its delay and its timbre at either rate. Those outputs are the
      *  last two stretches' (fed, the older at older * kHighFactor), and a
      *  stretch's samples never feed one another back (renderFmHigh()).
@@ -2679,7 +2724,9 @@ private:
         std::array<Ramp, 2> warp;
         std::array<Ramp, 3> formantG;      ///< Formant filter: each band's integrator gain.
         std::array<Ramp, 2> formantA;      ///< Formant filter: the second and third bands' levels.
-        std::array<std::array<T, 4>, 2> ladder {};   ///< Also the diode ladder's and the K35's states.
+        // Keep the four integrators in double, also on the float bus.
+        // The diode and K35 use the same history at their own precision.
+        std::array<std::array<double, 4>, 2> ladder {};
         std::array<detail::TptSvfState<T>, 2> svf {};
         std::array<detail::TptSvfState<T>, 2> svf2 {};
         std::array<std::array<detail::TptSvfState<T>, 3>, 2> formant {};
@@ -2749,10 +2796,12 @@ private:
         int count = 0;   ///< Samples that reach the output.
         std::array<double, kChunk> l {}, r {}, gain {}, panL {}, panR {};
         std::array<double, kChunk> combL {}, combR {};   ///< The comb's output (combLane()).
+        std::array<std::array<T, 4>, 2> state {};   ///< Diode and K35 integrators during this chunk.
         std::array<T, kChunk> g {}, q {}, drive {};   ///< q: resonance (ladder) or k (SVF).
         std::array<T, kChunk> g2 {}, k2 {}, morph {}, aux {}, aux2 {};   ///< Second filter; morph (comb: its loop's opening); comb delay.
         Filter2Type second = Filter2Type::Off;
         bool parallel = false;
+        bool fixed = false;
     };
 
     /// The most voices whose filters run interleaved, sample by sample. A filter
@@ -4474,7 +4523,10 @@ private:
         {
             T* ch[2] = { baseL, baseR };
             const AudioBufferView<T> base(ch, 2, len);
-            if (factor_ == 2) os2_.downsample(base); else os4_.downsample(base);
+            // Float bus: sum the symmetric half-band from its small
+            // outer taps inward to keep the ladder's low noise floor.
+            if (factor_ == 2) os2_.template downsampleBlock<std::is_same_v<T, float>>(base);
+            else os4_.template downsampleBlock<std::is_same_v<T, float>>(base);
         }
 
         // Master volume, smoothed (10 ms) per output sample.
@@ -4619,6 +4671,33 @@ private:
             // What only the newer filters, the second one and the filter FM read.
             const bool extras = filtered && (newer || lane.second != Filter2Type::Off || v.filterFm.live());
             if (filtered && v.saturation.live()) saturateSources(v, L, R, m, pos0);
+            if (type >= FilterType::SvfLp && type <= FilterType::SvfNotch)
+            {
+                lane.fixed = (at == 0 || (lane.fixed && lane.g[0] == static_cast<T>(v.g.start)
+                                          && lane.q[0] == static_cast<T>(v.svfK.start)))
+                          && v.g.step == 0.0 && v.svfK.step == 0.0 && !v.filterFm.live();
+            }
+            // The simple state-variable filters only need two ramps
+            // while amplitude and pan are settled for the whole run.
+            if (filtered && !extras && !byResonance && v.stealLeft < 0 && v.amp.isAtSustain()
+                && v.ampGain.step == 0.0 && v.panL.step == 0.0 && v.panR.step == 0.0)
+            {
+                const double a = v.amp.getCurrentValue() * v.ampGain.start;
+                for (int j = 0; j < m; ++j)
+                {
+                    const auto k = static_cast<size_t>(at + j);
+                    lane.g[k] = static_cast<T>(v.g.at(pos0 + j));
+                    lane.q[k] = static_cast<T>(v.svfK.at(pos0 + j));
+                    lane.gain[k] = a;
+                    lane.panL[k] = v.panL.start;
+                    lane.panR[k] = v.panR.start;
+                }
+                v.tickLeft -= m;
+                v.tickPos += m;
+                v.ageHi += m;
+                i += m;
+                continue;
+            }
             for (int j = 0; j < m; ++j)
             {
                 const int pos = pos0 + j;
@@ -4651,8 +4730,8 @@ private:
                 {
                     const double l = L[j];
                     const double r = v.stereo ? R[j] : l;
-                    outL[i + j] += static_cast<T>(l * gain * v.panL.at(pos));
-                    outR[i + j] += static_cast<T>(r * gain * v.panR.at(pos));
+                    addPanned(outL[i + j], l * gain, v.panL.at(pos));
+                    addPanned(outR[i + j], r * gain, v.panR.at(pos));
                 }
                 if (!v.amp.isActive())
                 {
@@ -4738,13 +4817,35 @@ private:
     template <class Kernel, FilterType Type>
     void mixBoth(T* outL, T* outR, int lanes, bool second) noexcept
     {
+        // All ladder types share the voice's state when switching models.
+        // Narrow it once per chunk for the diode and K35 recurrences.
+        constexpr int stages = Type == FilterType::DiodeLp ? 4
+                             : (Type == FilterType::K35Lp || Type == FilterType::K35Hp) ? 2 : 0;
+        if constexpr (stages != 0)
+            for (int j = 0; j < lanes; ++j)
+            {
+                auto& lane = lanes_[static_cast<size_t>(j)];
+                for (size_t ch = 0; ch < (lane.voice->stereo ? 2u : 1u); ++ch)
+                    for (size_t k = 0; k < stages; ++k)
+                        lane.state[ch][k] = static_cast<T>(lane.voice->ladder[ch][k]);
+            }
         if (second) mixWith<TwoFilters<Kernel>, flightOf(Type)>(outL, outR, lanes);
         else
         {
+            if constexpr (Type >= FilterType::LadderLp24 && Type <= FilterType::LadderHp24)
+                if (lanes == 2 && mixLadderPair<Kernel>(outL, outR)) return;
             if constexpr (Type >= FilterType::SvfLp && Type <= FilterType::SvfNotch)
                 if (lanes == 2 && mixMonoPair<Kernel>(outL, outR)) return;
             mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
         }
+        if constexpr (stages != 0)
+            for (int j = 0; j < lanes; ++j)
+            {
+                auto& lane = lanes_[static_cast<size_t>(j)];
+                if (lane.count == 0) continue;
+                for (size_t ch = 0; ch < (lane.voice->stereo ? 2u : 1u); ++ch)
+                    std::copy_n(lane.state[ch].begin(), stages, lane.voice->ladder[ch].begin());
+            }
     }
 
     /** mixLanes() for a ladder under filter.ladderSelfOscillation. */
@@ -4761,6 +4862,44 @@ private:
         }
     }
 
+    // GCC can contract just one of the copies of a mixing loop. Make
+    // the final rounding independent of the number of voices in a group.
+    static void addPanned(T& sum, double value, double pan) noexcept
+    {
+#if defined(__GNUC__) && !defined(__clang__) && (defined(__aarch64__) || defined(__FMA__))
+        if constexpr (std::is_same_v<T, double>)
+        {
+            sum = std::fma(value, pan, sum);
+            return;
+        }
+#endif
+        sum += static_cast<T>(value * pan);
+    }
+
+    // The pair of four-pole recurrences stays in registers, including
+    // when the input and output buffers hold floats.
+    template <class Kernel>
+    DSPARK_NOINLINE bool mixLadderPair(T* outL, T* outR) noexcept
+    {
+        auto& a = lanes_[0];
+        auto& b = lanes_[1];
+        if (a.voice->stereo || b.voice->stereo || a.count != b.count || a.start != b.start) return false;
+        auto x = a.voice->ladder[0], y = b.voice->ladder[0];
+        for (int j = 0; j < a.count; ++j)
+        {
+            const auto i = static_cast<size_t>(j);
+            const double u = Kernel::one(a, i, x) * a.gain[i];
+            const double v = Kernel::one(b, i, y) * b.gain[i];
+            addPanned(outL[a.start + j], u, a.panL[i]);
+            addPanned(outR[a.start + j], u, a.panR[i]);
+            addPanned(outL[a.start + j], v, b.panL[i]);
+            addPanned(outR[a.start + j], v, b.panR[i]);
+        }
+        a.voice->ladder[0] = x;
+        b.voice->ladder[0] = y;
+        return true;
+    }
+
     // In a pair of mono state-variable filters both recurrences
     // can stay in registers for the chunk.
     template <class Kernel>
@@ -4768,9 +4907,29 @@ private:
     {
         auto& a = lanes_[0];
         auto& b = lanes_[1];
-        if (!a.voice->stereo && !b.voice->stereo && a.count == b.count)
+        if (!a.voice->stereo && !b.voice->stereo && a.count == b.count && a.start == b.start)
         {
             auto x = a.voice->svf[0], y = b.voice->svf[0];
+            if (a.fixed && b.fixed && a.count != 0)
+            {
+                const T ga = a.g[0], gb = b.g[0], ka = a.q[0], kb = b.q[0];
+                const T aa = T(1) / (T(1) + ga * (ga + ka));
+                const T ba = T(1) / (T(1) + gb * (gb + kb));
+                const T ab = ga * aa, bb = gb * ba;
+                for (int j = 0; j < a.count; ++j)
+                {
+                    const auto i = static_cast<size_t>(j);
+                    const double u = Kernel::step(static_cast<T>(a.l[i]), x, aa, ab, ga * ab, ka) * a.gain[i];
+                    const double v = Kernel::step(static_cast<T>(b.l[i]), y, ba, bb, gb * bb, kb) * b.gain[i];
+                    addPanned(outL[a.start + j], u, a.panL[i]);
+                    addPanned(outR[a.start + j], u, a.panR[i]);
+                    addPanned(outL[a.start + j], v, b.panL[i]);
+                    addPanned(outR[a.start + j], v, b.panR[i]);
+                }
+                a.voice->svf[0] = x;
+                b.voice->svf[0] = y;
+                return true;
+            }
             const auto run = [](const Lane& lane, size_t i, auto& state) {
                 const T g = lane.g[i], k = lane.q[i];
                 const T a1 = T(1) / (T(1) + g * (g + k));
@@ -4782,10 +4941,10 @@ private:
                 const auto i = static_cast<size_t>(j);
                 const double u = run(a, i, x);
                 const double v = run(b, i, y);
-                outL[a.start + j] += static_cast<T>(u * a.panL[i]);
-                outR[a.start + j] += static_cast<T>(u * a.panR[i]);
-                outL[b.start + j] += static_cast<T>(v * b.panL[i]);
-                outR[b.start + j] += static_cast<T>(v * b.panR[i]);
+                addPanned(outL[a.start + j], u, a.panL[i]);
+                addPanned(outR[a.start + j], u, a.panR[i]);
+                addPanned(outL[a.start + j], v, b.panL[i]);
+                addPanned(outR[a.start + j], v, b.panR[i]);
             }
             a.voice->svf[0] = x;
             b.voice->svf[0] = y;
@@ -4873,8 +5032,8 @@ private:
         double l = lane.l[s];
         double r = v.stereo ? lane.r[s] : l;
         Kernel::run(v, lane, s, l, r);
-        outL[lane.start + j] += static_cast<T>(l * lane.gain[s] * lane.panL[s]);
-        outR[lane.start + j] += static_cast<T>(r * lane.gain[s] * lane.panR[s]);
+        addPanned(outL[lane.start + j], l * lane.gain[s], lane.panL[s]);
+        addPanned(outR[lane.start + j], r * lane.gain[s], lane.panR[s]);
     }
 
     /// Loop gain of the ladder at resonance 1 under filter.ladderSelfOscillation,
@@ -4887,16 +5046,20 @@ private:
      *  the oscillation. */
     template <detail::LadderTap Tap, bool Bounded = false> struct LadderKernel
     {
+        static double one(const Lane& lane, size_t i, std::array<double, 4>& z) noexcept
+        {
+            const double q = lane.q[i];
+            const auto c = detail::makeLadderCoeffs<double, true>(lane.g[i], Bounded ? q * kLadderSelfTop : q);
+            return detail::ladderStep<Tap, Bounded, double, true>(lane.l[i], z, c, lane.drive[i]);
+        }
+
         static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
         {
-            // One expression, g read before q as every other setting reads
-            // them: with q read first, Clang on arm64 kept that order and
-            // the four-pole low-pass took 1.055 of its time on Apple M1.
-            const auto c = detail::makeLadderCoeffs(lane.g[s], Bounded ? lane.q[s] * static_cast<T>(kLadderSelfTop)
-                                                                       : lane.q[s]);
-            const T drive = lane.drive[s];
-            l = static_cast<double>(detail::ladderStep<Tap, Bounded>(static_cast<T>(l), v.ladder[0], c, drive));
-            r = v.stereo ? static_cast<double>(detail::ladderStep<Tap, Bounded>(static_cast<T>(r), v.ladder[1], c, drive)) : l;
+            const double q = lane.q[s];
+            const auto c = detail::makeLadderCoeffs<double, true>(lane.g[s], Bounded ? q * kLadderSelfTop : q);
+            const double drive = lane.drive[s];
+            l = detail::ladderStep<Tap, Bounded, double, true>(l, v.ladder[0], c, drive);
+            r = v.stereo ? detail::ladderStep<Tap, Bounded, double, true>(r, v.ladder[1], c, drive) : l;
         }
     };
 
@@ -4970,7 +5133,7 @@ private:
             return y4 * c.makeup;
         }
 
-        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        static void run(Voice& v, Lane& lane, size_t s, double& l, double& r) noexcept
         {
             Coeffs c;
             c.g = T(1.4142135623730951) * lane.g[s];
@@ -4988,8 +5151,8 @@ private:
             // The loop takes 1 / (1 + k) of the pass band; half of that loss (in dB) is given back.
             c.makeup = std::sqrt(T(1) + T(0.25) * c.k);
             const T drive = lane.drive[s];
-            l = static_cast<double>(step(static_cast<T>(l), v.ladder[0], c, drive));
-            r = v.stereo ? static_cast<double>(step(static_cast<T>(r), v.ladder[1], c, drive)) : l;
+            l = static_cast<double>(step(static_cast<T>(l), lane.state[0], c, drive));
+            r = v.stereo ? static_cast<double>(step(static_cast<T>(r), lane.state[1], c, drive)) : l;
         }
     };
 
@@ -5015,15 +5178,15 @@ private:
             else return y2;
         }
 
-        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        static void run(Voice& v, Lane& lane, size_t s, double& l, double& r) noexcept
         {
             const T g = lane.g[s];
             const T G = g / (T(1) + g);
             const T k = T(2.08) * lane.q[s];   // the loop oscillates from k = 2
             const T invDen = T(1) / (T(1) - k * G * (T(1) - G));
             const T drive = lane.drive[s];
-            l = static_cast<double>(step(static_cast<T>(l), v.ladder[0], G, k, invDen, drive));
-            r = v.stereo ? static_cast<double>(step(static_cast<T>(r), v.ladder[1], G, k, invDen, drive)) : l;
+            l = static_cast<double>(step(static_cast<T>(l), lane.state[0], G, k, invDen, drive));
+            r = v.stereo ? static_cast<double>(step(static_cast<T>(r), lane.state[1], G, k, invDen, drive)) : l;
         }
     };
 
@@ -5212,7 +5375,7 @@ private:
             return static_cast<double>(o.lowpass);
         }
 
-        static void run(Voice& v, const Lane& lane, size_t s, double& l, double& r) noexcept
+        static void run(Voice& v, Lane& lane, size_t s, double& l, double& r) noexcept
         {
             const double inL = l;
             const double inR = r;
@@ -5371,6 +5534,31 @@ private:
             return;
         }
         const int f = engineFactor_;
+        // A single centred source can write straight into the
+        // decimator, with the same gain and rounding as the mix.
+        if (v.unison == 1 && !v.stereo)
+        {
+            auto& down = v.engineDown[engineSlot()];
+            T* dst = down.monoBuffer();
+            if (v.engine == Engine::String)
+            {
+                if (f == 2) renderString<2, true>(v, nullptr, nullptr, m, pos0, dst);
+                else renderString<4, true>(v, nullptr, nullptr, m, pos0, dst);
+            }
+            else
+            {
+                if (f == 2) renderFmBlock<2, true>(v, nullptr, nullptr, m, pos0, dst);
+                else renderFmBlock<4, true>(v, nullptr, nullptr, m, pos0, dst);
+            }
+            std::array<T, kSourceBlock> out;
+            down.monoDown(out.data(), m);
+            for (int i = 0; i < m; ++i)
+            {
+                L[i] += static_cast<double>(out[static_cast<size_t>(i)]);
+                R[i] += static_cast<double>(out[static_cast<size_t>(i)]);
+            }
+            return;
+        }
         // m * f is at most one control period at 4x: kSourceBlock.
         const int n = m * f;
         std::array<double, kSourceBlock> hiL, hiR;   // the first n entries are written
@@ -5390,6 +5578,26 @@ private:
         const int f = engineFactor_;
         // m * f is at most one control period at 4x: kSourceBlock.
         const int n = m * f;
+        if (v.unison == 1 && !v.stereo)
+        {
+            auto& high = v.engineHigh[highSlot()];
+            renderFmHigh<true>(v, nullptr, nullptr, m, pos0, high.monoBuffer());
+            std::array<T, kSourceBlock> mono;
+            if (f == 1)
+                high.monoDown(mono.data(), m);
+            else
+            {
+                auto& down = v.engineDown[engineSlot()];
+                high.monoDown(down.monoBuffer(), n);
+                down.monoDown(mono.data(), m);
+            }
+            for (int j = 0; j < m; ++j)
+            {
+                L[j] += static_cast<double>(mono[static_cast<size_t>(j)]);
+                R[j] += static_cast<double>(mono[static_cast<size_t>(j)]);
+            }
+            return;
+        }
         double* hiL = high_[0].data();
         double* hiR = high_[1].data();
         std::fill_n(hiL, n * kHighStage, 0.0);
@@ -5408,14 +5616,10 @@ private:
         addDecimated(v.engineDown[engineSlot()], v.stereo, midL.data(), midR.data(), L, R, m, f);
     }
 
-    /** The weights of the filter that brings fm.rate High down by kHighPre,
-     *  then zeros up to kHighTapsRead: kHighOrder boxes of kHighPre samples,
-     *  convolved, whose response falls as 1 - a f^2 near 0 Hz, with
-     *  a = kHighOrder (kHighPre^2 - 1) pi^2 / (6 fs^2) at the high rate fs;
-     *  then 1 + 2 b (1 - cos(2 pi f kHighPre / fs)) on taps kHighPre apart,
-     *  b = kHighOrder (kHighPre^2 - 1) / (24 kHighPre^2), which rises as
-     *  1 + a f^2 and keeps the boxes' zeros. The audio band then lies flat to
-     *  1e-7 (the boxes alone fall 2.5e-4 by 20 kHz). */
+    /** First stage of FM High, down by eight. Six moving averages place
+     *  zeros of order six at each image centre. A symmetric correction
+     *  with taps four samples apart cancels their passband droop through
+     *  degree six in frequency, preserving those zeros. */
     static constexpr std::array<double, kHighTapsRead> highTaps() noexcept
     {
         std::array<double, kHighTapsRead> w {};
@@ -5432,20 +5636,33 @@ private:
         double scale = 1.0;
         for (int o = 0; o < kHighOrder; ++o) scale *= static_cast<double>(kHighPre);
         for (auto& x : w) x /= scale;
-        if constexpr (kHighPre > 1)
+        // Put z = 4 sin^2(2 w), w in radians per high-rate sample.
+        // For one box the reciprocal response is
+        //   (4 sin(w/2) / sin(2w)) / cos(2w).
+        // Expand each factor through z^3 and raise to the number of boxes.
+        constexpr int step = kHighPre / 2;
+        constexpr double h = 1.0 / (step * step);
+        constexpr double a = (1.0 - h) / 24.0;
+        constexpr double b = a * (9.0 - h) / 80.0;
+        constexpr double c = b * (25.0 - h) / 168.0;
+        constexpr double a1 = a + 0.125;
+        constexpr double b1 = b + a * 0.125 + 3.0 / 128.0;
+        constexpr double c1 = c + b * 0.125 + a * 3.0 / 128.0 + 5.0 / 1024.0;
+        constexpr double p = kHighOrder;
+        constexpr double u = p * a1;
+        constexpr double v = p * b1 + 0.5 * p * (p - 1) * a1 * a1;
+        constexpr double r = p * c1 + p * (p - 1) * a1 * (b1 + (p - 2) * a1 * a1 / 6.0);
+        // z is a centred second difference with weights -1, 2, -1.
+        std::array<double, kHighTapsRead> made {};
+        for (int i = 0; i < length; ++i)
         {
-            const double r2 = static_cast<double>(kHighPre) * static_cast<double>(kHighPre);
-            const double b = static_cast<double>(kHighOrder) * (r2 - 1.0) / (24.0 * r2);
-            std::array<double, kHighTapsRead> made {};
-            for (int i = 0; i < length; ++i)
-            {
-                const double x = w[static_cast<size_t>(i)];
-                made[static_cast<size_t>(i)] -= b * x;
-                made[static_cast<size_t>(i + kHighPre)] += (1.0 + 2.0 * b) * x;
-                made[static_cast<size_t>(i + 2 * kHighPre)] -= b * x;
-            }
-            w = made;
+            const double x = w[static_cast<size_t>(i)];
+            for (int j : { 0, 6 }) made[static_cast<size_t>(i + j * step)] -= r * x;
+            for (int j : { 1, 5 }) made[static_cast<size_t>(i + j * step)] += (v + 6 * r) * x;
+            for (int j : { 2, 4 }) made[static_cast<size_t>(i + j * step)] -= (u + 4 * v + 15 * r) * x;
+            made[static_cast<size_t>(i + 3 * step)] += (1.0 + 2 * u + 6 * v + 20 * r) * x;
         }
+        w = made;
         return w;
     }
 
@@ -5478,6 +5695,38 @@ private:
     static constexpr bool kCarryFmPhases = kFixedWaveStep;
 #endif
 
+    // Mean of sin(a + b sin(t)) over a turn of t is sin(a) J0(b).
+    // Tabulate the power series on the ordinary range and use the first
+    // terms of the large-argument expansion for high key scaling.
+    [[nodiscard]] static double fmMean(double b) noexcept
+    {
+        static constexpr auto table = [] {
+            std::array<double, 257> a {};
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                const double x = static_cast<double>(i) / 32.0;
+                double term = 1.0, sum = 1.0;
+                for (int j = 1; j <= 32; ++j)
+                {
+                    term *= -x * x / static_cast<double>(j * j);
+                    sum += term;
+                }
+                a[i] = sum;
+            }
+            return a;
+        }();
+        if (b >= 16.0)
+        {
+            const double x = b - 0.25 * pi<double>;
+            const double r = 0.125 / b;
+            return std::sqrt(2.0 / (pi<double> * b)) * ((1.0 - 4.5 * r * r) * std::cos(x) + r * std::sin(x));
+        }
+        const double at = b * 16.0;
+        const auto i = static_cast<size_t>(at);
+        return table[i] + (at - static_cast<double>(i)) * (table[i + 1] - table[i]);
+    }
+
+
     /** fm.rate High: the voice's FM engine at highRate_, kHighFactor samples
      *  for each of engineFactor_ samples at engineRate_ for each of the
      *  voice's @p m, brought down by kHighPre into @p hiL and @p hiR
@@ -5488,7 +5737,8 @@ private:
      *  which reaches back kHighFactor samples and more, comes from earlier
      *  stretches alone. So the kernel (detail::fmStretch()) takes a whole
      *  stretch at once, the lanes of its vectors along the time. */
-    DSPARK_NOINLINE void renderFmHigh(Voice& v, double* hiL, double* hiR, int m, int pos0) noexcept
+    template <bool Direct = false>
+    DSPARK_NOINLINE void renderFmHigh(Voice& v, double* hiL, double* hiR, int m, int pos0, T* dst = nullptr) noexcept
     {
         constexpr int K = kHighFactor;
         constexpr int kHeld = HighState::kHeld;
@@ -5531,6 +5781,20 @@ private:
         for (int k = 0; k < ops; ++k)
             if (v.opLevel[static_cast<size_t>(k)].live()) s.live = static_cast<unsigned char>(s.live | (1u << k));
 
+        // End of a single-modulator chain. A middle operator with two
+        // inputs needs a different phase estimate.
+        for (int k = 0; k < ops; ++k)
+        {
+            if (((s.live & s.carriers) >> k & 1u) == 0) continue;
+            for (int a = k + 1; a < ops; ++a)
+            {
+                if (s.modulators[k] != (1u << a)) continue;
+                for (int b = a + 1; b < ops; ++b)
+                    if (s.modulators[a] == (1u << b) && ((s.live >> b) & 1u) && ((s.live >> a) & 1u))
+                        s.paths[s.pathCount++] = { k, a, b };
+            }
+        }
+
         // Operator amplitudes (level times envelope), shared by the unison copies.
         std::array<std::array<double, kSourceBlock>, kNumOperators> amp {};
         for (int j = 0; j < m; ++j)
@@ -5566,10 +5830,20 @@ private:
                 // The feedback in units of a modulator's output, so that the
                 // kernel scales it by the index with the rest.
                 s.depth = v.feedback.at(pos) * pi<double> / (kIndex * static_cast<double>(K));
+                for (int i = 0; i < s.pathCount; ++i)
+                {
+                    auto& p = s.paths[i];
+                    const double index = kIndex * std::abs(s.amp[p.middle]);
+                    if (index != p.index)
+                    {
+                        p.index = index;
+                        p.mean = fmMean(index);
+                    }
+                }
                 for (int c = 0; c < engineFactor_; ++c)
                 {
                     // Sample i's window: the last stretch but one from i on and
-                    // the last up to i, its two ends halved.
+                    // the last up to i, including both endpoints.
                     double* const older = hs.fed.data() + hs.older * K;
                     s.before = older;
                     s.last = hs.fed.data() + (1 - hs.older) * K;
@@ -5591,8 +5865,13 @@ private:
                     const int at = (j * engineFactor_ + c) * kHighStage;
                     for (int q = 0; q < kHighStage; ++q)
                     {
-                        hiL[at + q] += down[static_cast<size_t>(q)] * gainL;
-                        hiR[at + q] += down[static_cast<size_t>(q)] * gainR;
+                        if constexpr (Direct)
+                            dst[at + q] = static_cast<T>(down[static_cast<size_t>(q)] * gainL);
+                        else
+                        {
+                            hiL[at + q] += down[static_cast<size_t>(q)] * gainL;
+                            hiR[at + q] += down[static_cast<size_t>(q)] * gainR;
+                        }
                     }
                     std::copy(stretch + K - kHeld, stretch + K, stretch - kHeld);
                 }
@@ -5767,8 +6046,8 @@ private:
      *  block is then phase + t step + (t pos0 + G(t)) slope, with G(t) the sum
      *  of floor(i / F) for i below t: every term lies on that grid, so the sum
      *  is exact and a sample's phase the same in any block. */
-    template <int F>
-    void renderFmBlock(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    template <int F, bool Direct = false>
+    void renderFmBlock(Voice& v, double* L, double* R, int m, int pos0, T* dst = nullptr) noexcept
     {
         static_assert(loopsAreClosed(), "an arrangement's feedback loop is not one the kernel runs");
         constexpr int kRow = detail::kFmRunLength;
@@ -5801,6 +6080,50 @@ private:
         const int n = m * F;
         const int padded = (n + 3) & ~3;
         s.count = n;
+        // Operators at the same fixed pitch and phase share their phase
+        // reduction. Check the envelopes of silent operators too, since
+        // their next audible block must see the right envelope state.
+        if constexpr (Direct)
+        {
+            auto& uv = v.uni[0];
+            bool held = v.feedback.step == 0.0 && s.to == s.from;
+            double level[6] {};
+            unsigned mask = 0;
+            for (int k = 0; k < ops; ++k)
+            {
+                const auto ki = static_cast<size_t>(k);
+                const auto& fr = uv.opFreq[ki];
+                held &= v.opEnv[ki].isAtSustain() && v.opLevel[ki].step == 0.0 && fr.step == 0.0
+                        && fr.start == uv.opFreq[0].start && uv.opPhase[ki] == uv.opPhase[0];
+                if (v.opLevel[ki].live()) mask |= 1u << k;
+                level[k] = v.opLevel[ki].start * v.opEnv[ki].getCurrentValue();
+            }
+            const bool pair = mask == 3 && (s.carriers & 3u) == 1 && (s.modulators[0] & 2u) != 0 && s.from >= 2;
+            const bool stacks = mask == 63 && s.from == 5 && s.carriers == 5 && s.modulators[0] == 2
+                             && s.modulators[1] == 0 && s.modulators[2] == 8 && s.modulators[3] == 16
+                             && s.modulators[4] == 32 && v.feedback.live() && level[5] <= 1.0 && level[5] >= 0.0
+                             && std::abs(uv.fb1) <= 1.0 && std::abs(uv.fb2) <= 1.0;
+            if (held && (pair || stacks))
+            {
+                const double amount = v.feedback.start * 0.25;
+                s.depth = &amount;
+                s.amp = level;
+                s.live = static_cast<unsigned char>(mask);
+                s.phase[0] = onGrid(uv.opPhase[0]);
+                s.step[0] = onGrid(uv.opFreq[0].start / engineRate_);
+                s.fb1 = uv.fb1;
+                s.fb2 = uv.fb2;
+                alignas(64) std::array<double, kRow> out;
+                detail::fmRun(s, nullptr, out.data());
+                uv.fb1 = s.fb1;
+                uv.fb2 = s.fb2;
+                const double ph = s.phase[0] + static_cast<double>(n) * s.step[0];
+                std::fill_n(uv.opPhase.begin(), ops, ph - std::floor(ph));
+                for (int t = 0; t < n; ++t)
+                    dst[t] = static_cast<T>(0.0 + out[static_cast<size_t>(t)] * uv.gainL);
+                return;
+            }
+        }
 
         // Operator amplitudes (level times envelope), shared by the unison
         // copies. Every envelope advances; a silent operator has no row. The
@@ -5812,10 +6135,19 @@ private:
         for (int k = 0; k < ops; ++k)
         {
             const auto ki = static_cast<size_t>(k);
-            v.opEnv[ki].processBlock(env.data(), m);
+            const bool fixed = v.opEnv[ki].isAtSustain();
+            if (!fixed) v.opEnv[ki].processBlock(env.data(), m);
             if (!v.opLevel[ki].live()) continue;
             s.live = static_cast<unsigned char>(s.live | (1u << k));
             double* row = amp[ki].data();
+            if (fixed && v.opLevel[ki].step == 0.0)
+            {
+                const double a = v.opLevel[ki].start * v.opEnv[ki].getCurrentValue();
+                std::fill_n(row, padded, a);
+                if (k == s.to) lowest = highest = a;
+                continue;
+            }
+            if (fixed) std::fill_n(env.data(), m, v.opEnv[ki].getCurrentValue());
             for (int j = 0; j < m; ++j)
             {
                 const double a = v.opLevel[ki].at(pos0 + j) * env[static_cast<size_t>(j)];
@@ -5837,16 +6169,21 @@ private:
         alignas(64) std::array<double, kRow> depth;   // the first n entries are written while the loop runs
         if (v.feedback.live())
         {
-            std::array<unsigned, kNumOperators> reach {};   // bit q of reach[k]: k is q or modulates it
-            for (int k = 0; k < ops; ++k)
+            if (s.from == s.to)
+                s.cycle = static_cast<unsigned char>(1u << s.to);
+            else
             {
-                reach[static_cast<size_t>(k)] = 1u << k;
-                for (int q = 0; q < k; ++q)
-                    if ((s.modulators[q] >> k & 1u) != 0) reach[static_cast<size_t>(k)] |= reach[static_cast<size_t>(q)];
+                std::array<unsigned, kNumOperators> reach {};   // bit q of reach[k]: k is q or modulates it
+                for (int k = 0; k < ops; ++k)
+                {
+                    reach[static_cast<size_t>(k)] = 1u << k;
+                    for (int q = 0; q < k; ++q)
+                        if ((s.modulators[q] >> k & 1u) != 0) reach[static_cast<size_t>(k)] |= reach[static_cast<size_t>(q)];
+                }
+                for (int k = 0; k < ops; ++k)
+                    if ((reach[static_cast<size_t>(s.to)] >> k & 1u) != 0 && (reach[static_cast<size_t>(k)] >> s.from & 1u) != 0)
+                        s.cycle = static_cast<unsigned char>(s.cycle | (1u << k));
             }
-            for (int k = 0; k < ops; ++k)
-                if ((reach[static_cast<size_t>(s.to)] >> k & 1u) != 0 && (reach[static_cast<size_t>(k)] >> s.from & 1u) != 0)
-                    s.cycle = static_cast<unsigned char>(s.cycle | (1u << k));
             for (int j = 0; j < m; ++j)
             {
                 const double d = v.feedback.at(pos0 + j) * 0.25;
@@ -5857,14 +6194,26 @@ private:
 
         // Sample t's multiple of the slope, t pos0 + G(t), and the block
         // end's (G(n) = F q (q - 1) / 2 + r q, n = q F + r).
-        alignas(64) std::array<double, kRow> weight;   // the first `padded` entries are written
-        int below = 0;
-        for (int t = 0; t < padded; ++t)
+        // Most runs start at the tick boundary. Only a split block
+        // needs the extra position offset.
+        alignas(64) static constexpr auto first = [] {
+            std::array<double, kRow> w {};
+            int a = 0;
+            for (int i = 0; i < kRow; ++i)
+            {
+                w[static_cast<size_t>(i)] = static_cast<double>(a);
+                a += i / F;
+            }
+            return w;
+        }();
+        alignas(64) std::array<double, kRow> weight;
+        s.weight = first.data();
+        if (pos0 != 0)
         {
-            weight[static_cast<size_t>(t)] = static_cast<double>(t * pos0 + below);
-            below += t / F;
+            for (int t = 0; t < padded; ++t)
+                weight[static_cast<size_t>(t)] = first[static_cast<size_t>(t)] + static_cast<double>(t * pos0);
+            s.weight = weight.data();
         }
-        s.weight = weight.data();
         const int whole = n / F, part = n % F;
         const double endWeight = static_cast<double>(n * pos0 + F * whole * (whole - 1) / 2 + part * whole);
 
@@ -5893,8 +6242,13 @@ private:
             }
             for (int t = 0; t < n; ++t)
             {
-                L[t] += heard[static_cast<size_t>(t)] * uv.gainL;
-                R[t] += heard[static_cast<size_t>(t)] * uv.gainR;
+                if constexpr (Direct)
+                    dst[t] = static_cast<T>(0.0 + heard[static_cast<size_t>(t)] * uv.gainL);
+                else
+                {
+                    L[t] += heard[static_cast<size_t>(t)] * uv.gainL;
+                    R[t] += heard[static_cast<size_t>(t)] * uv.gainR;
+                }
             }
         }
     }
@@ -5994,7 +6348,7 @@ private:
         for (int u = 0; u < v.unison; ++u)
         {
             auto& uv = v.uni[static_cast<size_t>(u)];
-            std::array<T, kSourceBlock> wave1 {}, wave2 {}, wave3 {};
+            std::array<T, kSourceBlock> wave1, wave2, wave3;
             renderOscillator(v, uv, 1, wave2.data(), m, pos0);
             if (one)
             {
@@ -6002,11 +6356,22 @@ private:
                 {
                     auto& z = uv.throughZero;
                     const auto& fr = uv.freq[0];
-                    std::array<double, kSourceBlock> inc {}, width {};
-                    for (int j = 0; j < m; ++j)
+                    std::array<double, kSourceBlock> inc, width;
+                    if (fr.step == 0.0 && v.oscFm.step == 0.0)
                     {
-                        const double swing = 1.0 + v.oscFm.at(pos0 + j) * static_cast<double>(wave2[static_cast<size_t>(j)]);
-                        inc[static_cast<size_t>(j)] = std::clamp(fr.at(pos0 + j) * swing, -top, top) * perHz;
+                        for (int j = 0; j < m; ++j)
+                        {
+                            const double swing = 1.0 + v.oscFm.start * static_cast<double>(wave2[static_cast<size_t>(j)]);
+                            inc[static_cast<size_t>(j)] = std::clamp(fr.start * swing, -top, top) * perHz;
+                        }
+                    }
+                    else
+                    {
+                        for (int j = 0; j < m; ++j)
+                        {
+                            const double swing = 1.0 + v.oscFm.at(pos0 + j) * static_cast<double>(wave2[static_cast<size_t>(j)]);
+                            inc[static_cast<size_t>(j)] = std::clamp(fr.at(pos0 + j) * swing, -top, top) * perHz;
+                        }
                     }
                     if (wave == OscWave::Pulse)
                         for (int j = 0; j < m; ++j) width[static_cast<size_t>(j)] = pw.at(pos0 + j);
@@ -6042,6 +6407,17 @@ private:
                 }
             }
             const bool three = v.oscLevel[2].live();
+            // A silent modulator still moves the phase and the ring input.
+            if (!three && one && !v.ring.live() && !v.oscLevel[1].live())
+            {
+                for (int j = 0; j < m; ++j)
+                {
+                    const double a = static_cast<double>(wave1[static_cast<size_t>(j)]) * v.oscLevel[0].at(pos0 + j);
+                    L[j] += a * uv.gainL;
+                    R[j] += a * uv.gainR;
+                }
+                continue;
+            }
             if (three) renderOscillator(v, uv, 2, wave3.data(), m, pos0);
             for (int j = 0; j < m; ++j)
             {
@@ -6262,8 +6638,8 @@ private:
     /** A delay line as long as the note's period with a damping filter in
      *  its loop, read between samples by a cubic: @p F samples at
      *  engineRate_ for each of the voice's @p m (the delay held across the F). */
-    template <int F>
-    void renderString(Voice& v, double* L, double* R, int m, int pos0) noexcept
+    template <int F, bool Direct = false>
+    void renderString(Voice& v, double* L, double* R, int m, int pos0, T* dst = nullptr) noexcept
     {
         const int mask = lineMask_;
         if (mask < 63) return;
@@ -6298,8 +6674,13 @@ private:
                 line[w] = static_cast<T>(gain * lp);
                 w = (w + 1) & mask;
                 dc += settle * (out - dc);
-                L[k] += (out - dc) * uv.gainL;
-                R[k] += (out - dc) * uv.gainR;
+                if constexpr (Direct)
+                    dst[k] = static_cast<T>(0.0 + (out - dc) * uv.gainL);
+                else
+                {
+                    L[k] += (out - dc) * uv.gainL;
+                    R[k] += (out - dc) * uv.gainR;
+                }
                 x3 = x2;
                 x2 = x1;
                 x1 = x0;
@@ -6325,8 +6706,13 @@ private:
                     w = (w + 1) & mask;
                     dc += settle * (out - dc);
                     const int k = j * F + e;
-                    L[k] += (out - dc) * uv.gainL;
-                    R[k] += (out - dc) * uv.gainR;
+                    if constexpr (Direct)
+                        dst[k] = static_cast<T>(0.0 + (out - dc) * uv.gainL);
+                    else
+                    {
+                        L[k] += (out - dc) * uv.gainL;
+                        R[k] += (out - dc) * uv.gainR;
+                    }
                 }
             }
         }

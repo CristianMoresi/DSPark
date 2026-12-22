@@ -919,26 +919,33 @@ Other engines and sources:
   130 dB under the note at 1x. Only sidebands past half that rate fold back.
   `fm.rate` High (FM Rate) runs both FM engines at 32 times that rate,
   6.14 MHz at 48 kHz, at every factor, 32 samples at a time on the vector
-  unit, for 4.7 to 12.5 times what a voice costs at Standard; the feedback keeps
-  its time, so a patch keeps its timbre. Against renders of the same engine
-  at up to 98.3 MHz, six operators in a stack of four modulators (ratios 1,
-  3, 2, 5, 7 and 11 on C5, operators 1 and 3 heard) keep what lies between
-  the harmonics this far under the note:
+  unit. High integrates feedback over the same time interval as Standard.
+  On a chain with one input per stage it estimates the excursion of the
+  carrier phase from the signal driving its modulator. Between 4 and 6
+  radians per high-rate sample the audible carrier blends into its mean
+  over a modulation cycle. Modulation and feedback retain the full signal.
+
+  For C5 at 48 kHz, six operators in algorithm 1 (parameter value 0),
+  ratios 1, 3, 2, 5, 7 and 11, operators 1 and 3 heard, the power between
+  harmonics from 20 Hz to 16 kHz falls this far below the note.
 
   | Modulators, feedback | Standard | High    |
   |----------------------|----------|---------|
-  | level 0.5, none      | 9.9 dB   | 120 dB  |
+  | level 0.5, none      | 9.9 dB   | 121 dB  |
   | level 0.5, 0.5       | 10.2 dB  | 115 dB  |
-  | level 1, none        | 6.8 dB   | 41.9 dB |
-  | level 1, 0.5         | 6.9 dB   | 24.5 dB |
-  | level 1, 1           | 7.4 dB   | 23.9 dB |
+  | level 1, none        | 6.8 dB   | 54.3 dB |
+  | level 1, 0.5         | 6.9 dB   | 41.8 dB |
+  | level 1, 1           | 7.4 dB   | 39.9 dB |
 
-  One operator alone at ratio 11, fed back onto itself at full, keeps it
-  113.5 dB under the note (Standard: 26.3 dB). At level 1 the stack's
-  sidebands reach some 12 MHz and only a render at 24.6 MHz keeps them from
-  folding back; with the feedback at full as well the patch never settles
-  into a periodic tone, and a render at 49 MHz is still 36 dB away from one
-  at 98.3 MHz.
+  These figures measure energy outside the harmonics. They do not measure
+  changes to the harmonics themselves. At full level and feedback, the
+  difference in spectral magnitudes against an independent render is
+  -31.5 dB at High and -5.6 dB at Standard. Two reference calculations,
+  one at 786.432 MHz using endpoint derivatives and one at 1572.864 MHz
+  using Simpson's rule, agree to better than -200 dB on this patch.
+  A single operator at ratio 11 fed back onto itself at full leaves the
+  power between harmonics 113.6 dB below the note at High and 26.3 dB
+  below it at Standard.
 - **Wavetable** (`engine` 2): `wt1.bank` (Basic, Harmonic, Formant, FM or the
   User bank from `loadUserWavetable()`), `wt1.position` morphs across frames.
 - **Samples**, in every engine: load zones, then raise `sample.level`.

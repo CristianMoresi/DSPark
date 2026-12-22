@@ -814,26 +814,41 @@ template <typename T> inline constexpr int kVecNarrowWidth = std::is_same_v<T, f
 
 
 /// firCorrelate() at this copy's widest vector (see SimdOps.h).
-template <typename T>
+template <typename T, bool Symmetric = false>
 void firCorrelateKernel(const T* x, const T* h, int taps, T* DSPARK_RESTRICT y, int n, T gain) noexcept
 {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>, "SimdOps: only float and double are supported");
     constexpr int W = kVecWidth<T>;
     using O = Vec<T, W>;
     using V = typename O::V;
+    // Even-length symmetric kernel: add equal-weight pairs from the
+    // outside in. The largest taps of the half-band arrive last.
+    const int count = Symmetric ? taps / 2 : taps;
     const V g = O::set1(gain);
     int i = 0;
     for (; i + 4 * W <= n; i += 4 * W)
     {
         V a0 = O::set1(T(0)), a1 = a0, a2 = a0, a3 = a0;
         const T* xp = x + i;
-        for (int j = 0; j < taps; ++j)
+        for (int j = 0; j < count; ++j)
         {
             const V hj = O::set1(h[j]);
-            a0 = O::madd(hj, O::load(xp + j), a0);
-            a1 = O::madd(hj, O::load(xp + j + W), a1);
-            a2 = O::madd(hj, O::load(xp + j + 2 * W), a2);
-            a3 = O::madd(hj, O::load(xp + j + 3 * W), a3);
+            V x0 = O::load(xp + j);
+            V x1 = O::load(xp + j + W);
+            V x2 = O::load(xp + j + 2 * W);
+            V x3 = O::load(xp + j + 3 * W);
+            if constexpr (Symmetric)
+            {
+                const T* other = xp + (taps - 1 - j);
+                x0 = O::add(x0, O::load(other));
+                x1 = O::add(x1, O::load(other + W));
+                x2 = O::add(x2, O::load(other + 2 * W));
+                x3 = O::add(x3, O::load(other + 3 * W));
+            }
+            a0 = O::madd(hj, x0, a0);
+            a1 = O::madd(hj, x1, a1);
+            a2 = O::madd(hj, x2, a2);
+            a3 = O::madd(hj, x3, a3);
         }
         O::store(y + i, O::mul(a0, g));
         O::store(y + i + W, O::mul(a1, g));
@@ -843,8 +858,12 @@ void firCorrelateKernel(const T* x, const T* h, int taps, T* DSPARK_RESTRICT y, 
     for (; i + W <= n; i += W)
     {
         V a = O::set1(T(0));
-        for (int j = 0; j < taps; ++j)
-            a = O::madd(O::set1(h[j]), O::load(x + i + j), a);
+        for (int j = 0; j < count; ++j)
+        {
+            V sample = O::load(x + i + j);
+            if constexpr (Symmetric) sample = O::add(sample, O::load(x + i + (taps - 1 - j)));
+            a = O::madd(O::set1(h[j]), sample, a);
+        }
         O::store(y + i, O::mul(a, g));
     }
     for (; i < n; ++i)
@@ -853,8 +872,12 @@ void firCorrelateKernel(const T* x, const T* h, int taps, T* DSPARK_RESTRICT y, 
         // expression may contract differently, making the result depend on
         // which samples happen to fall in the tail of a host block.
         V a = O::set1(T(0));
-        for (int j = 0; j < taps; ++j)
-            a = O::madd(O::set1(h[j]), O::set1(x[i + j]), a);
+        for (int j = 0; j < count; ++j)
+        {
+            V sample = O::set1(x[i + j]);
+            if constexpr (Symmetric) sample = O::add(sample, O::set1(x[i + (taps - 1 - j)]));
+            a = O::madd(O::set1(h[j]), sample, a);
+        }
         T lanes[W];
         O::store(lanes, O::mul(a, g));
         y[i] = lanes[0];

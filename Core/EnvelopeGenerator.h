@@ -359,6 +359,14 @@ public:
     /** @brief Returns true if the envelope is actively producing output. */
     [[nodiscard]] bool isActive() const noexcept { return state_ != State::Idle; }
 
+    /** True when the sustain recursion will repeat the same value until
+     *  an event or parameter change. Raising sustain during decay can
+     *  leave the envelope in Sustain while it is still moving. */
+    [[nodiscard]] bool isAtSustain() const noexcept
+    {
+        return state_ == State::Sustain && currentValue_ == static_cast<double>(sustainLevel_);
+    }
+
 private:
     // Release ends where the value crosses zero, which the strictly negative
     // release target guarantees: the last value before silence is at most

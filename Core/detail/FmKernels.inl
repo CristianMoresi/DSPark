@@ -20,8 +20,8 @@
 //
 // fm.rate Standard (fmRunKernel()): the feedback reaches back one sample, so
 // its loop runs sample by sample on its own (a chain of dependent operations),
-// and every other operator runs W samples at a time beside it, four samples
-// at a time for all of them so that the processor overlaps the two.
+// and every other operator runs W samples at a time. At a shared
+// phase the two branches can advance together.
 
 /// The position of each lane in its vector, lanes 0 to 3.
 inline constexpr double kFmLaneIndex[4] = { 0.0, 1.0, 2.0, 3.0 };
@@ -35,6 +35,9 @@ inline constexpr int kFmFeedbackRow = 6;
 template <int W>
 DSPARK_FM_INLINE typename Vec<double, W>::V fmNearest(typename Vec<double, W>::V x) noexcept
 {
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__)
+    if constexpr (W == 2) return vrndnq_f64(x);
+#endif
     using L = Vec<double, W>;
     const typename L::V shift = L::set1(6755399441055744.0);
     return L::sub(L::add(x, shift), shift);
@@ -169,7 +172,7 @@ DSPARK_FM_INLINE typename Vec<double, W>::V fmRowVector(const double* const* mod
  * vector's phase advanced by kFmRowVectors W steps.
  */
 template <int W, int Mods>
-inline void fmOperatorRow(const double* const* mods, int modCount, double phase, double step, double amp,
+DSPARK_FM_INLINE void fmOperatorRow(const double* const* mods, int modCount, double phase, double step, double amp,
                           double index, int count, double* out) noexcept
 {
     using L = Vec<double, W>;
@@ -236,18 +239,14 @@ inline void fmSilentRow(int count, double* out) noexcept
 }
 
 /**
- * The feedback's row: out[i] is `depth` times the sum of before[i] to
- * before[count - 1] and last[0] to last[i], those two ends halved (count + 1
- * outputs of the feedback's source, a trapezoid). That is the sum of `before`
- * plus the running sum of last - before less half its last term; the running
- * sum is taken in four quarters side by side and joined afterwards, so that no
- * chain of additions runs the whole stretch. `count` is a multiple of four.
+ * For each i, integrate the source from before[i] to last[i], endpoints
+ * included, with composite Simpson weights. The caller includes the
+ * reciprocal of count in depth. The interval spans an even number of
+ * samples and shifts by one sample per output.
  */
+template <int N = kVecNarrowWidth<double>>
 inline void fmFeedbackRow(const double* before, const double* last, double depth, int count, double* out) noexcept
 {
-#if (defined(__aarch64__) && defined(__linux__)) || \
-    ((defined(__x86_64__) || defined(_M_X64)) && !defined(__clang__) && !defined(DSPARK_SIMD_AVX))
-    // On other targets the extra branch can slow active feedback.
     // Clear the scratch row even when the gain is zero. The caller still
     // saves the operator history for the next change of feedback depth.
     if (depth == 0.0)
@@ -255,25 +254,42 @@ inline void fmFeedbackRow(const double* before, const double* last, double depth
         std::fill_n(out, count, 0.0);
         return;
     }
-#endif
-    const int quarter = count / 4;
-    double whole[4] = {};
-    double run[4] = {};
-    for (int i = 0; i < quarter; ++i)
-        for (int c = 0; c < 4; ++c)
-        {
-            const int at = c * quarter + i;
-            const double d = last[at] - before[at];
-            whole[c] += before[at];
-            run[c] += d;
-            out[at] = run[c] - 0.5 * d;
-        }
-    double offset = (whole[0] + whole[1]) + (whole[2] + whole[3]);
-    for (int c = 0; c < 4; ++c)
+    // Each time step shifts the two endpoint weights by one. Keep
+    // separate even and odd sums to integrate with Simpson's rule.
+    if constexpr (N == 2)
     {
-        double* q = out + c * quarter;
-        for (int i = 0; i < quarter; ++i) q[i] = depth * (q[i] + offset);
-        offset += run[c];
+        using V = Vec<double, N>;
+        const auto scale = V::set1(depth / 3.0);
+        const auto four = V::set1(4.0);
+        auto sum = V::set1(0.0);
+        for (int i = 0; i < count; i += 2) sum = V::add(sum, V::load(before + i));
+        for (int i = 0; i < count; i += 2)
+        {
+            const auto delta = V::sub(V::load(last + i), V::load(before + i));
+            const auto next = V::add(sum, delta);
+            // The second window already includes the new even sample.
+            const auto swapped = V::set2(V::lane1(sum), V::lane0(next));
+            const auto pair = V::madd(swapped, four, V::add(sum, sum));
+            V::store(out + i, V::mul(scale, V::add(pair, delta)));
+            sum = next;
+        }
+        return;
+    }
+    double even = 0.0, odd = 0.0;
+    for (int i = 0; i < count; i += 2)
+    {
+        even += before[i];
+        odd += before[i + 1];
+    }
+    const double factor = depth / 3.0;
+    for (int i = 0; i < count; i += 2)
+    {
+        const double a = last[i] - before[i];
+        const double b = last[i + 1] - before[i + 1];
+        out[i] = factor * (2.0 * even + 4.0 * odd + a);
+        even += a;
+        out[i + 1] = factor * (2.0 * odd + 4.0 * even + b);
+        odd += b;
     }
 }
 
@@ -295,43 +311,103 @@ inline void fmStretchLanes(const ::dspark::detail::FmStretch& s, double* rows, d
     static_assert(FixedCount == 0 || (FixedCount > 0 && FixedCount % 8 == 0));
     const int count = FixedCount != 0 ? FixedCount : s.count;
     fmFeedbackRow(s.before, s.last, s.depth, count, rows + kFmFeedbackRow * count);
-    for (int k = s.ops - 1; k >= 0; --k)
+    // In the first six-operator arrangement both branches are simple
+    // chains. Each input comes from the next row except for the free
+    // modulator of operator 1. Operator 6 reads the feedback row.
+    if (count == 32 && s.live == 63 && s.carriers == 5 && s.modulators[0] == 2 && s.modulators[1] == 0
+        && s.modulators[2] == 8 && s.modulators[3] == 16 && s.modulators[4] == 32 && s.modulators[5] == 64)
     {
-        double* out = rows + k * count;
-        if (((s.live >> k) & 1) == 0)
+        for (int k = 5; k >= 0; --k)
         {
-            fmSilentRow<W>(count, out);
-            continue;
+            double* out = rows + k * 32;
+            const double* mod = out + 32;
+            if (k == 1) fmOperatorRow<W, 0>(&mod, 0, s.phase[k], s.step[k], s.amp[k], s.index, 32, out);
+            else fmOperatorRow<W, 1>(&mod, 1, s.phase[k], s.step[k], s.amp[k], s.index, 32, out);
         }
-        const double* mods[7] = {};
-        int n = 0;
-        for (int b = k + 1; b <= kFmFeedbackRow; ++b)
-            if (((s.modulators[k] >> b) & 1) != 0) mods[n++] = rows + b * count;
-        const double ph = s.phase[k], st = s.step[k], amp = s.amp[k];
-        switch (n)
+        for (int i = 0; i < 32; ++i) heard[i] = rows[2 * 32 + i] + rows[i];
+    }
+    else
+    {
+        for (int k = s.ops - 1; k >= 0; --k)
         {
-            case 0:  fmOperatorRow<W, 0>(mods, n, ph, st, amp, s.index, count, out); break;
-            case 1:  fmOperatorRow<W, 1>(mods, n, ph, st, amp, s.index, count, out); break;
-            case 2:  fmOperatorRow<W, 2>(mods, n, ph, st, amp, s.index, count, out); break;
-            default: fmOperatorRow<W, -1>(mods, n, ph, st, amp, s.index, count, out); break;
+            double* out = rows + k * count;
+            if (((s.live >> k) & 1) == 0)
+            {
+                fmSilentRow<W>(count, out);
+                continue;
+            }
+            const double* mods[7] = {};
+            int n = 0;
+            for (int b = k + 1; b <= kFmFeedbackRow; ++b)
+                if (((s.modulators[k] >> b) & 1) != 0) mods[n++] = rows + b * count;
+            const double ph = s.phase[k], st = s.step[k], amp = s.amp[k];
+            switch (n)
+            {
+                case 0:  fmOperatorRow<W, 0>(mods, n, ph, st, amp, s.index, count, out); break;
+                case 1:  fmOperatorRow<W, 1>(mods, n, ph, st, amp, s.index, count, out); break;
+                case 2:  fmOperatorRow<W, 2>(mods, n, ph, st, amp, s.index, count, out); break;
+                default: fmOperatorRow<W, -1>(mods, n, ph, st, amp, s.index, count, out); break;
+            }
+        }
+        const double* carriers[6] = {};
+        int n = 0;
+        for (int k = s.ops - 1; k >= 0; --k)
+            if (((s.carriers >> k) & 1) != 0) carriers[n++] = rows + k * count;
+        fmSumRows<W>(carriers, n, count, heard);
+    }
+
+    // Only the audible sum is corrected. Modulator and feedback rows
+    // stay intact. For a single input the average carrier over a full
+    // cycle of modulation is sin(phase) J0(index). Crossfade towards
+    // that value as the estimated phase excursion goes from 4 to 6
+    // radians per high-rate sample, just before a complete turn folds
+    // into the audio band. Estimate it from the driver's centred slope.
+    using L = Vec<double, W>;
+    for (int p = 0; p < s.pathCount; ++p)
+    {
+        assert(count == 32);
+        const auto& path = s.paths[p];
+        const int k = path.carrier;
+        const double* x = rows + k * count;
+        const double scale = ::dspark::pi<double> * path.index;
+        const auto rate = L::set1(scale * 0.5 * s.index);
+        const auto base = L::set1(scale * s.step[path.middle]);
+        const auto zero = L::set1(0.0), one = L::set1(1.0);
+        const auto c = fmScaledSine<W>(s.amp[k] * path.mean);
+        // In the two parallel chains operator 2 is a free sine. Reuse
+        // it if it plays the carrier phase. Leave a silent row alone.
+        const bool shared = s.modulators[1] == 0 && s.step[k] == s.step[1] && s.phase[k] == s.phase[1]
+                         && s.amp[1] > 0.0 && (s.live & 2u) != 0;
+        const auto ratio = L::set1(shared ? s.amp[k] * path.mean / s.amp[1] : 0.0);
+        const auto inc = L::set1(W * s.step[k]);
+        auto a = L::madd(L::load(kFmLaneIndex), L::set1(s.step[k]), L::set1(s.phase[k]));
+        // Repeat the first and last interior slopes at the endpoints.
+        double d[34];
+        std::copy_n(rows + path.driver * count, 32, d + 1);
+        d[0] = d[1] + d[2] - d[3];
+        d[33] = d[32] + d[31] - d[30];
+        for (int i = 0; i < 32; i += W)
+        {
+            const auto v = L::abs(L::madd(rate, L::sub(L::load(d + i + 2), L::load(d + i)), base));
+            const auto r = L::sub(v, L::set1(2.0));
+            typename L::V w;
+            if constexpr (W == 1) w = std::clamp(r, 0.0, 1.0);
+            else w = L::minNum(one, L::maxNum(zero, r));
+            const auto mean = shared ? L::mul(L::load(rows + count + i), ratio) : fmScaledTurn<W>(a, c);
+            const auto change = L::sub(mean, L::load(x + i));
+            L::store(heard + i, L::madd(w, change, L::load(heard + i)));
+            a = L::add(a, inc);
         }
     }
-    const double* carriers[6] = {};
-    int n = 0;
-    for (int k = s.ops - 1; k >= 0; --k)
-        if (((s.carriers >> k) & 1) != 0) carriers[n++] = rows + k * count;
-    fmSumRows<W>(carriers, n, count, heard);
 }
 
 /// fmStretchLanes() at this copy's widest vector.
 inline void fmStretchKernel(const ::dspark::detail::FmStretch& s, double* rows, double* heard) noexcept
 {
-#if defined(__APPLE__) && defined(__aarch64__)
-    // A High FM voice uses 32 samples. A known trip count shortens
-    // the operator loops here. Other lengths use the general kernel.
+    // The synthesizer uses 32 samples. Longer stretches use the
+    // general kernel.
     if (s.count == 32)
         return fmStretchLanes<kVecWidth<double>, 32>(s, rows, heard);
-#endif
     fmStretchLanes<kVecWidth<double>>(s, rows, heard);
 }
 
@@ -342,7 +418,7 @@ inline void fmStretchKernel(const ::dspark::detail::FmStretch& s, double* rows, 
  * up to x[(outputs - 1) rate + length - 1].
  */
 template <int W>
-inline void fmDecimateLanes(const double* x, const double* taps, int length, int rate, int outputs,
+DSPARK_FM_INLINE void fmDecimateLanes(const double* x, const double* taps, int length, int rate, int outputs,
                             double* out) noexcept
 {
     using L = Vec<double, W>;
@@ -369,6 +445,8 @@ inline void fmDecimateLanes(const double* x, const double* taps, int length, int
 inline void fmDecimateKernel(const double* x, const double* taps, int length, int rate, int outputs,
                              double* out) noexcept
 {
+    if (length == 68 && rate == 8 && outputs == 4)
+        return fmDecimateLanes<kVecWidth<double>>(x, taps, 68, 8, 4, out);
     fmDecimateLanes<kVecWidth<double>>(x, taps, length, rate, outputs, out);
 }
 
@@ -392,10 +470,9 @@ inline constexpr double kFmTurnSine[8] = { 6.283185306819422,  -41.3417021710062
 
 /// The polynomial of kFmTurnSine at u (without the factor u), by Estrin's
 /// scheme: its longest chain is four products deep after u^2.
-template <int W>
-DSPARK_FM_INLINE typename Vec<double, W>::V fmTurnPoly(typename Vec<double, W>::V u) noexcept
+template <int W, class L = Vec<double, W>>
+DSPARK_FM_INLINE typename L::V fmTurnPoly(typename L::V u) noexcept
 {
-    using L = Vec<double, W>;
     using V = typename L::V;
     const V z = L::mul(u, u);
     const V z2 = L::mul(z, z);
@@ -529,9 +606,9 @@ inline void fmRunCycle(const ::dspark::detail::FmRun& s, double* rows, const dou
  * fmRunTurn(). A silent operator's row is neither written nor read. The
  * members of s.cycle (empty when the feedback is off or its target silent)
  * run sample by sample (fmRunChain(), fmRunCycle()); every other operator W
- * samples at a time. Groups of four samples go one after the other, the
- * operators of a group from the last to the first, so that every modulator's
- * row is written before it is read and the loop's chain and the rest overlap.
+ * samples at a time. Process each complete row before the next, from
+ * the last operator to the first, so that every modulator's row is
+ * written before it is read.
  * `heard` receives s.gain times the sum of the carriers' rows, from the last
  * carrier to the first. s.fb1 and s.fb2 then hold the feedback source's last
  * two outputs.
@@ -561,53 +638,50 @@ inline void fmRunLanes(::dspark::detail::FmRun& s, double* rows, double* heard) 
     const V gain = L::set1(s.gain), index = L::set1(s.index);
     double y1 = s.fb1, y2 = s.fb2;
     const bool folded = s.folded && y1 <= 1.0 && y1 >= -1.0 && y2 <= 1.0 && y2 >= -1.0;
-    for (int g = 0; g < padded; g += 4)
+    for (int k = s.ops - 1; k >= 0; --k)
     {
-        for (int k = s.ops - 1; k >= 0; --k)
+        if ((live >> k & 1u) == 0) continue;
+        if ((loop >> k & 1u) != 0)
         {
-            if ((live >> k & 1u) == 0) continue;
-            if ((loop >> k & 1u) != 0)
-            {
-                // The loop's members, at its target (the highest of them).
-                if (k != s.to) continue;
+            // The loop's members, at its target (the highest of them).
+            if (k != s.to) continue;
+            for (int q = s.to; q >= s.from; --q)
+                if ((loop >> q & 1u) != 0)
+                    for (int i = 0; i < padded; i += W) L::store(rows + q * kRow + i, fmRunTurn<W>(s, q, i));
+            const int end = count;
+            if (s.from == s.to && folded)
+                fmRunChain<true>(s, rows + s.to * kRow, 0, end, y1, y2);
+            else if (s.from == s.to)
+                fmRunChain<false>(s, rows + s.to * kRow, 0, end, y1, y2);
+            else
+                fmRunCycle(s, rows, mods, modCount, 0, end, y1, y2);
+            for (int i = end; i < padded; ++i)
                 for (int q = s.to; q >= s.from; --q)
-                    if ((loop >> q & 1u) != 0)
-                        for (int i = g; i < g + 4; i += W) L::store(rows + q * kRow + i, fmRunTurn<W>(s, q, i));
-                const int end = count < g + 4 ? count : g + 4;
-                if (s.from == s.to && folded)
-                    fmRunChain<true>(s, rows + s.to * kRow, g, end, y1, y2);
-                else if (s.from == s.to)
-                    fmRunChain<false>(s, rows + s.to * kRow, g, end, y1, y2);
-                else
-                    fmRunCycle(s, rows, mods, modCount, g, end, y1, y2);
-                for (int i = end; i < g + 4; ++i)
-                    for (int q = s.to; q >= s.from; --q)
-                        if ((loop >> q & 1u) != 0) rows[q * kRow + i] = 0.0;
-                continue;
-            }
-            double* out = rows + k * kRow;
-            const double* amp = s.amp + k * kRow;
-            const double* const* m = mods + k * 6;
-            const int n = modCount[k];
-            for (int i = g; i < g + 4; i += W)
-            {
-                V u = fmRunTurn<W>(s, k, i);
-                if (n > 0)
-                {
-                    V sum = L::load(m[0] + i);
-                    for (int q = 1; q < n; ++q) sum = L::add(sum, L::load(m[q] + i));
-                    const V x = L::madd(sum, index, u);
-                    u = L::sub(x, fmNearest<W>(x));
-                }
-                L::store(out + i, L::mul(L::mul(L::load(amp + i), u), fmTurnPoly<W>(u)));
-            }
+                    if ((loop >> q & 1u) != 0) rows[q * kRow + i] = 0.0;
+            continue;
         }
-        for (int i = g; i < g + 4; i += W)
+        double* out = rows + k * kRow;
+        const double* amp = s.amp + k * kRow;
+        const double* const* m = mods + k * 6;
+        const int n = modCount[k];
+        for (int i = 0; i < padded; i += W)
         {
-            V sum = L::set1(0.0);
-            for (int q = 0; q < carrierCount; ++q) sum = L::add(sum, L::load(carriers[q] + i));
-            L::store(heard + i, L::mul(sum, gain));
+            V u = fmRunTurn<W>(s, k, i);
+            if (n > 0)
+            {
+                V sum = L::load(m[0] + i);
+                for (int q = 1; q < n; ++q) sum = L::add(sum, L::load(m[q] + i));
+                const V x = L::madd(sum, index, u);
+                u = L::sub(x, fmNearest<W>(x));
+            }
+            L::store(out + i, L::mul(L::mul(L::load(amp + i), u), fmTurnPoly<W>(u)));
         }
+    }
+    for (int i = 0; i < padded; i += W)
+    {
+        V sum = L::set1(0.0);
+        for (int q = 0; q < carrierCount; ++q) sum = L::add(sum, L::load(carriers[q] + i));
+        L::store(heard + i, L::mul(sum, gain));
     }
     if (loop != 0)
     {
@@ -651,10 +725,105 @@ inline void fmRunPair(::dspark::detail::FmRun& s, double* heard) noexcept
     if constexpr (W == 4) DSPARK_SIMD_AVX2_LEAVE();
 }
 
+/// One operator along a stack at a shared phase, in turns.
+template <int W>
+DSPARK_FM_INLINE typename Vec<double, W>::V fmFollow(typename Vec<double, W>::V x, typename Vec<double, W>::V index,
+                                                     typename Vec<double, W>::V phase, double amp) noexcept
+{
+    using L = Vec<double, W>;
+    const auto a = L::madd(index, x, phase);
+    const auto b = L::sub(a, fmNearest<W>(a));
+    return L::mul(L::mul(L::set1(amp), b), fmTurnPoly<W>(b));
+}
+
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+// Use a scalar register for the serial part. Its contractions must agree
+// with the vector path even when automatic contraction is disabled.
+struct FmFeedbackScalar : Vec<double, 1>
+{
+    static double madd(double a, double b, double c) noexcept { return std::fma(a, b, c); }
+};
+#endif
+
+/// Held 2 -> 1, alone or with 6 -> 5 -> 4 -> 3 and feedback on 6.
+/// Same operations as fmRunPair and the folded single-operator loop.
+/// The caller supplies one level per operator and one feedback depth.
+/// Only used at factors 2 and 4, so the count is even.
+template <int W, bool Stacks>
+inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
+{
+    using L = Vec<double, W>;
+    using V = typename L::V;
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+    constexpr int N = 1;
+    using C = FmFeedbackScalar;
+#else
+    constexpr int N = kVecNarrowWidth<double>;
+    using C = Vec<double, N>;
+#endif
+    const V gain = L::set1(s.gain);
+    const V index = L::set1(s.index);
+    const int padded = (s.count + W - 1) & ~(W - 1);
+    auto last = C::set1(s.fb1);
+    auto before = C::set1(s.fb2);
+    const auto depth = C::set1(*s.depth);
+    const auto fbLevel = C::set1(s.amp[5]);
+    const V step = L::set1(s.step[0]);
+    const V start = L::set1(s.phase[0]);
+    for (int i = 0; i < padded; i += W)
+    {
+        const auto full = L::madd(step, L::load(kFmRunTime.data() + i), start);
+        const auto u = L::sub(full, fmNearest<W>(full));
+        const V v2 = L::mul(L::mul(L::set1(s.amp[1]), u), fmTurnPoly<W>(u));
+        V v1 = fmFollow<W>(v2, index, u, s.amp[0]);
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+        // Round both carriers before adding them, just as when the
+        // full graph stores the rows before it reads the sum.
+        __asm__ ("" : "+w"(v1));
+#endif
+        V head = L::set1(0.0);
+        if constexpr (Stacks)
+        {
+            alignas(32) double p[W];
+            L::store(p, u);
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 2
+#endif
+            for (int j = 0; j < W; ++j)
+            {
+                // Padded lanes must never advance the feedback.
+                if constexpr (W > 2)
+                    if (i + j >= s.count) break;
+                const auto a = C::madd(depth, before, C::set1(p[j]));
+                const auto x = C::madd(depth, last, a);
+                const auto y = C::sub(C::set1(0.5), C::abs(x));
+                before = last;
+                last = C::mul(C::mul(C::flipSignBy(fbLevel, x), y), fmTurnPoly<N, C>(y));
+                p[j] = fmLane0<N>(last);
+            }
+            const V v5 = fmFollow<W>(L::load(p), index, u, s.amp[4]);
+            const V v4 = fmFollow<W>(v5, index, u, s.amp[3]);
+            head = L::add(head, fmFollow<W>(v4, index, u, s.amp[2]));
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+            __asm__ ("" : "+w"(head));
+#endif
+        }
+        L::store(heard + i, L::mul(L::add(head, v1), gain));
+    }
+    s.fb2 = Stacks ? fmLane0<N>(before) : 0.0;
+    s.fb1 = Stacks ? fmLane0<N>(last) : 0.0;
+    if constexpr (W == 4) DSPARK_SIMD_AVX2_LEAVE();
+}
+
 /// fmRunLanes() at this copy's widest vector.
 inline void fmRunKernel(::dspark::detail::FmRun& s, double* rows, double* heard) noexcept
 {
-    if (s.live == 3 && (s.carriers & 3u) == 1 && (s.modulators[0] & 2u) != 0 && s.from >= 2)
+    if (rows == nullptr)
+    {
+        if (s.live == 3) fmSharedPhase<kVecWidth<double>, false>(s, heard);
+        else fmSharedPhase<kVecWidth<double>, true>(s, heard);
+    }
+    else if (s.live == 3 && (s.carriers & 3u) == 1 && (s.modulators[0] & 2u) != 0 && s.from >= 2)
         fmRunPair<kVecWidth<double>>(s, heard);
     else
         fmRunLanes<kVecWidth<double>>(s, rows, heard);

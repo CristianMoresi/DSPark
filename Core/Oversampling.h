@@ -489,6 +489,28 @@ public:
      */
     void downsample(AudioBufferView<T> output) noexcept
     {
+        downsampleBlock<false>(output);
+    }
+
+private:
+    template <FloatType> friend class Synthesizer;
+
+    // Mono engine voices already run inside the synthesizer's denormal
+    // guard. They write straight to channel zero of a 2x or 4x IIR stage.
+    [[nodiscard]] T* monoBuffer() noexcept { return upBuffer_.getChannel(0); }
+
+    void monoDown(T* out, int n) noexcept
+    {
+        assert(mode_ == Mode::PolyphaseIir && (factor_ == 2 || factor_ == 4));
+        assert(n > 0 && n <= baseSpec_.maxBlockSize);
+        T* src = monoBuffer();
+        if (factor_ == 4) iir_[1].downsampleChannel(src, src, 0, n * 4);
+        iir_[0].downsampleChannel(src, out, 0, n * 2);
+    }
+
+    template <bool Symmetric>
+    void downsampleBlock(AudioBufferView<T> output) noexcept
+    {
         const int nCh = std::min(output.getNumChannels(), upBuffer_.getNumChannels());
         const int nS  = std::min(output.getNumSamples(), baseSpec_.maxBlockSize);
 
@@ -518,12 +540,12 @@ public:
 
         for (int stage = numStages_ - 1; stage > 0; --stage)
         {
-            filters_[static_cast<size_t>(stage)].processDownsampleInPlace(upBuffer_.toView(), nCh, currentLen);
+            filters_[static_cast<size_t>(stage)].template processDownsampleInPlace<Symmetric>(upBuffer_.toView(), nCh, currentLen);
             currentLen /= 2;
         }
 
         // Stage 0: Write directly to final output
-        filters_[0].processDownsample(upBuffer_.toView(), output, nCh, currentLen);
+        filters_[0].template processDownsample<Symmetric>(upBuffer_.toView(), output, nCh, currentLen);
 
         // Level transparency note: no gain compensation is applied (or needed).
         // An impulse round-trip peaks slightly below 1.0 only because the
@@ -532,7 +554,6 @@ public:
         // than 0.01 dB across all quality presets).
     }
 
-private:
     static constexpr int kMaxStages = 4;
 
     // ========================================================================
@@ -665,6 +686,7 @@ private:
          *        the non-zero taps over the even samples plus the centre tap
          *        on the odd ones. dst may be src itself.
          */
+        template <bool Symmetric>
         void downsampleChannel(const T* src, T* dst, ChannelState& state, int len) noexcept
         {
             constexpr int W = simd::kVecWidth<T>;
@@ -689,7 +711,10 @@ private:
                 odd[halfOrder + m] = src[2 * m + 1];
             }
 
-            simd::firCorrelate(even, evenTaps.data(), numTaps, dst, outLen, T(1));
+            if constexpr (Symmetric)
+                simd::firSymmetricEven(even, evenTaps.data(), numTaps, dst, outLen, T(1));
+            else
+                simd::firCorrelate(even, evenTaps.data(), numTaps, dst, outLen, T(1));
 
             // The centre tap meets x[2k + halfOrder] = odd[k + (halfOrder - 1) / 2].
             const T* centre = odd + (halfOrder - 1) / 2;
@@ -723,17 +748,19 @@ private:
                                 upChannels[static_cast<std::size_t>(ch)], currentLen);
         }
 
+        template <bool Symmetric>
         void processDownsample(AudioBufferView<const T> input, AudioBufferView<T> output, int nCh, int currentLen) noexcept
         {
             for (int ch = 0; ch < nCh; ++ch)
-                downsampleChannel(input.getChannel(ch), output.getChannel(ch),
+                downsampleChannel<Symmetric>(input.getChannel(ch), output.getChannel(ch),
                                   downChannels[static_cast<std::size_t>(ch)], currentLen);
         }
 
+        template <bool Symmetric>
         void processDownsampleInPlace(AudioBufferView<T> buffer, int nCh, int currentLen) noexcept
         {
             for (int ch = 0; ch < nCh; ++ch)
-                downsampleChannel(buffer.getChannel(ch), buffer.getChannel(ch),
+                downsampleChannel<Symmetric>(buffer.getChannel(ch), buffer.getChannel(ch),
                                   downChannels[static_cast<std::size_t>(ch)], currentLen);
         }
     };
@@ -910,8 +937,13 @@ private:
         {
             using V = typename Pair::V;
             V prev = Pair::load(st.s.data());
+            // GCC at -O2 on arm64 otherwise walks both arrays on the
+            // stack for each sample of the three-section decimator.
             V y1[P];
             V c[P];
+#if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
+#pragma GCC unroll 8
+#endif
             for (int k = 0; k < P; ++k)
             {
                 y1[k] = Pair::load(st.s.data() + 2 * (k + 1));
@@ -927,10 +959,18 @@ private:
                 }
                 else
                 {
-                    in = Pair::set(static_cast<double>(src[2 * i + 1]), static_cast<double>(src[2 * i]));
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__)
+                    if constexpr (std::is_same_v<T, float>)
+                        in = vcvt_f64_f32(vrev64_f32(vld1_f32(src + 2 * i)));
+                    else
+#endif
+                        in = Pair::set(static_cast<double>(src[2 * i + 1]), static_cast<double>(src[2 * i]));
                 }
                 V xPrev = prev;
                 prev = in;
+#if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
+#pragma GCC unroll 8
+#endif
                 for (int k = 0; k < P; ++k)
                 {
                     const V yOld = y1[k];
@@ -951,6 +991,9 @@ private:
             }
             Pair::store(st.s.data(), prev);
             double sum = Pair::first(prev) + Pair::second(prev);
+#if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
+#pragma GCC unroll 8
+#endif
             for (int k = 0; k < P; ++k)
             {
                 Pair::store(st.s.data() + 2 * (k + 1), y1[k]);

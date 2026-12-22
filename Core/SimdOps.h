@@ -1528,6 +1528,22 @@ void firCorrelate(const T* x, const T* h, int taps, T* DSPARK_RESTRICT y, int n,
     firCorrelateKernel(x, h, taps, y, n, gain);
 }
 
+/// Correlate with an even number of symmetric taps, smallest weights
+/// first for a half-band decimator. The caller supplies both halves.
+template <typename T>
+void firSymmetricEven(const T* x, const T* h, int taps, T* DSPARK_RESTRICT y, int n, T gain) noexcept
+{
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>, "SimdOps: only float and double are supported");
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+    if (isRuntimeDispatchActive())
+    {
+        avx2::firCorrelateKernel<T, true>(x, h, taps, y, n, gain);
+        return;
+    }
+#endif
+    firCorrelateKernel<T, true>(x, h, taps, y, n, gain);
+}
+
 /**
  * @brief A bank of block FIRs sharing one input, as valid correlations:
  *        y[k][i] = sum_j h[j * Banks + k] * x[i + j] for i in [0, n) and each

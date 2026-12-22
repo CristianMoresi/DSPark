@@ -3433,15 +3433,15 @@ DSPARK_TEST(Synth_fm_rate_high_keeps_the_feedback_in_time)
 // operator at level 1, on six operators and on four (sidebands out to some
 // 12 MHz on C5), and one operator at ratio 11 alone, fed back onto itself at
 // full. At 32 times the engines' rate the stack keeps what lies between the
-// note's harmonics some 42 dB under it (32 dB at sixteen times), and the lone
+// note's harmonics over 50 dB under it without feedback, and the lone
 // operator's feedback renders whole (34 dB at sixteen times).
 DSPARK_TEST(Synth_fm_rate_high_folds_back_less_at_full_depth)
 {
     using E = synthesizer::Engine;
-    auto offHarmonics = [](E engine, int oversampling) {
+    auto offHarmonics = [](E engine, int oversampling, float feedback = 0.0f) {
         Synth s;
         heldFmVoice(s, engine, 1, oversampling);
-        s.setParameter(P::FmFeedback, 0.0f);
+        s.setParameter(P::FmFeedback, feedback);
         s.setParameter(P::FmAlgorithm, 0.0f);
         s.setParameter(P::Fm6Algorithm, 0.0f);
         const double six[6] = { 1, 3, 2, 5, 7, 11 };
@@ -3467,6 +3467,7 @@ DSPARK_TEST(Synth_fm_rate_high_folds_back_less_at_full_depth)
         s.prepare({ kFs, 256, 2 }, 2);
         return offHarmonicsDb(playNote(s, 72, 60000), 11.0 * 523.2511306011972);
     };
+    const double loop = offHarmonics(E::Fm6, 0, 1.0f);
     const double six1x = offHarmonics(E::Fm6, 0);
     const double six4x = offHarmonics(E::Fm6, 2);
     const double four1x = offHarmonics(E::Fm, 0);
@@ -3476,6 +3477,8 @@ DSPARK_TEST(Synth_fm_rate_high_folds_back_less_at_full_depth)
               << "  six operators " << six1x << " dB at 1x and " << six4x << " dB at 4x, four operators " << four1x
               << " dB at 1x; one operator fed back at full " << alone1x << " dB at 1x and " << alone4x
               << " dB at 4x\n";
+    std::cout << "  six operators under full feedback " << loop << " dB at 1x\n";
+    EXPECT_LT(loop, -34.0);
     EXPECT_LT(six1x, -38.0);
     EXPECT_LT(six4x, -38.0);
     EXPECT_LT(four1x, -26.0);
@@ -3537,12 +3540,11 @@ std::vector<double> fmKernelReference(double depth = kFmKernelDepth)
     const unsigned modulators[6] = { 2, 0, 8, 16, 32, 64 };
     for (int i = 0; i < kCount; ++i)
     {
-        // The source's outputs from 2 count to count samples back, the two
-        // ends halved.
-        double window = 0.0;
-        for (int t = i; t <= i + kCount; ++t) window += fed[static_cast<size_t>(t)];
-        window -= 0.5 * (fed[static_cast<size_t>(i)] + fed[static_cast<size_t>(i + kCount)]);
-        rows[static_cast<size_t>(6 * kCount + i)] = depth * window;
+        // Integrate the whole interval directly, including both endpoints.
+        double window = fed[static_cast<size_t>(i)] + fed[static_cast<size_t>(i + kCount)];
+        for (int t = 1; t < kCount; ++t)
+            window += (t % 2 == 0 ? 2.0 : 4.0) * fed[static_cast<size_t>(i + t)];
+        rows[static_cast<size_t>(6 * kCount + i)] = depth * (window / 3.0);
         double heard = 0.0;
         for (int k = 5; k >= 0; --k)
         {
@@ -3809,6 +3811,47 @@ DSPARK_TEST(Synth_two_active_fm_operators_match_the_full_graph)
     }
 }
 
+// At a common phase the held path must give the same samples and leave
+// both feedback delays as the block with a separate row for each operator.
+DSPARK_TEST(Synth_held_fm_stacks_match_their_time_varying_kernel)
+{
+    const auto& c = kFmRunCases[0];
+    const auto run = [&](void (*kernel)(detail::FmRun&, double*, double*), int count, bool pair, bool held) {
+        auto in = fmRunInputs(c);
+        detail::FmRun s;
+        fmRunSetup(s, c, in);
+        s.count = count;
+        s.live = pair ? 3 : 63;
+        std::fill(in.depth.begin(), in.depth.end(), 0.125);
+        const double levels[6] = { 1.0, 0.375, 0.4, 0.6, 0.7, 0.9 };
+        for (int k = 0; k < 6; ++k)
+        {
+            s.phase[k] = fmRunGrid(0.43);
+            s.step[k] = fmRunGrid(0.019);
+            s.slope[k] = 0.0;
+            std::fill_n(in.amp.data() + k * kFmRunRow, kFmRunRow, levels[k]);
+        }
+        if (held) s.amp = levels;
+        std::array<double, 6 * kFmRunRow> rows {};
+        std::array<double, kFmRunRow> out {};
+        kernel(s, held ? nullptr : rows.data(), out.data());
+        std::vector<double> samples(out.begin(), out.begin() + count);
+        samples.push_back(s.fb1);
+        samples.push_back(s.fb2);
+        return samples;
+    };
+    for (int n : { 2, 4, 14, 16, 62, 64 })
+        for (bool pair : { true, false })
+        {
+            EXPECT_TRUE(run(&simd::fmRunKernel, n, pair, true) == run(&simd::fmRunKernel, n, pair, false));
+#if defined(DSPARK_SIMD_DISPATCH_AVX2)
+            if (simd::runtimeDispatchSupported())
+                EXPECT_TRUE(run(&simd::avx2::fmRunKernel, n, pair, true)
+                            == run(&simd::avx2::fmRunKernel, n, pair, false));
+#endif
+        }
+}
+
 // fm.rate Standard's kernel against its definition evaluated with std::sin,
 // with one operator fed back by itself and with a loop through three: on each
 // kernel set the build carries, its vector form and its scalar form stay
@@ -4067,6 +4110,60 @@ DSPARK_TEST(Synth_granular_engine_plays_grains_of_the_sample)
     EXPECT_TRUE(grains(62, true) == root);
     const auto none = grains(62, false);
     EXPECT_EQ(rms(none, 0, none.size()), 0.0);
+}
+
+// A bin-centred sine through the driven four-pole ladder. The third
+// harmonic is about 30 dB below the fundamental. Sum every bin between
+// the harmonics, including the noise from rounding the feedback state.
+DSPARK_TEST(Synth_float_ladder_keeps_its_noise_floor_at_four_times_the_rate)
+{
+    constexpr int n = 65536;
+    constexpr int bin = 2053;
+    constexpr int start = 24000;
+    constexpr int length = n + start;
+    const double hz = bin * kFs / n;
+    Synthesizer<float> s;
+    s.setParameter(P::Env1Attack, 0.0f);
+    s.setParameter(P::Env1Decay, 0.0f);
+    s.setParameter(P::Env1Sustain, 1.0f);
+    s.setParameter(P::AmpVelocity, 0.0f);
+    s.setParameter(P::MasterVolume, 0.0f);
+    s.setParameter(P::Osc1Level, 0.0f);
+    s.setParameter(P::SampleLevel, 1.0f);
+    s.setParameter(P::SampleKeyTrack, 0.0f);
+    s.setParameter(P::FilterType, choiceOf(synthesizer::FilterType::LadderLp24));
+    s.setParameter(P::FilterCutoff, static_cast<float>(3.0 * hz));
+    s.setParameter(P::FilterResonance, 0.3f);
+    s.setParameter(P::FilterDrive, 4.0f);
+    s.setParameter(P::FilterSaturation, 1.0f);
+    s.setParameter(P::FilterLadderSelfOscillation, 1.0f);
+    s.setParameter(P::Oversampling, 2.0f);
+    s.prepare({ kFs, 512, 2 }, 8);
+    std::vector<float> sample(length + 2048), l(length), r(length);
+    for (size_t i = 0; i < sample.size(); ++i)
+        sample[i] = static_cast<float>(0.08857023 * std::sin(twoPi<double> * hz * static_cast<double>(i) / kFs));
+    const float* input[] = { sample.data() };
+    s.loadSample(AudioBufferView<const float>(input, 1, static_cast<int>(sample.size())), kFs, 60);
+    s.noteOn(60, 1.0f, 0);
+    for (int i = 0; i < length; i += 512)
+    {
+        float* output[] = { l.data() + i, r.data() + i };
+        s.processBlock(AudioBufferView<float>(output, 2, std::min(512, length - i)));
+    }
+    std::vector<double> x(l.begin() + start, l.end()), f(n + 2);
+    FFTReal<double> fft(n);
+    fft.forward(x.data(), f.data());
+    double off = 0.0, all = 0.0;
+    for (size_t k = 1; static_cast<double>(k) * kFs <= 20000.0 * n; ++k)
+    {
+        const double power = f[2 * k] * f[2 * k] + f[2 * k + 1] * f[2 * k + 1];
+        all += power;
+        if (k % bin != 0) off += power;
+    }
+    const double db = 10.0 * std::log10(std::max(off, 1e-300) / std::max(all, 1e-300));
+    std::cout << "  Ladder floor " << db << " dB\n";
+    EXPECT_GT(all, 0.0);
+    EXPECT_LT(db, -140.0);
 }
 
 // Every newer engine, filter and source, with notes on their own channels
@@ -4469,6 +4566,80 @@ DSPARK_TEST(Synth_voice_pairs_keep_both_filters_independent_of_block_size)
             EXPECT_TRUE(render(1) == reference);
             EXPECT_TRUE(render(7) == reference);
         }
+}
+
+// Exercise the mono decimator and the paired filters on a held chord.
+// One voice ends during another's bend. The block size changes which
+// samples hit the ends of the vector and which voices finish alone.
+DSPARK_TEST(Synth_held_sources_and_paired_filters_are_block_independent)
+{
+    using E = synthesizer::Engine;
+    using F = synthesizer::FilterType;
+    for (auto engine : { E::Fm6, E::String })
+        for (auto filter : { F::SvfBp, F::LadderLp24 })
+            for (float os : { 0.0f, 1.0f, 2.0f })
+            {
+                Synthesizer<float> s;
+                s.setParameter(P::Engine, choiceOf(engine));
+                s.setParameter(P::Oversampling, os);
+                s.setParameter(P::FilterType, choiceOf(filter));
+                s.setParameter(P::FilterResonance, 0.55f);
+                s.setParameter(P::FilterDrive, 2.0f);
+                s.setParameter(P::Env1Attack, 0.0f);
+                s.setParameter(P::Env1Decay, 0.0f);
+                s.setParameter(P::Env1Sustain, 1.0f);
+                s.setParameter(P::Env1Release, 3.0f);
+                s.setParameter(P::Fm6Algorithm, 0.0f);
+                s.setParameter(P::FmFeedback, 0.3f);
+                for (int k = 0; k < 6; ++k)
+                {
+                    s.setParameter(kOpAttacks[k], 0.0f);
+                    s.setParameter(kOpSustains[k], 1.0f);
+                    s.setParameter(kOpRatios[k], 1.0f);
+                    s.setParameter(kOpLevels[k], 0.5f);
+                }
+                s.prepare({ kFs, 256, 2 }, 4);
+                const auto play = [&](int block) {
+                    s.reset();
+                    return tunedRender<float>(s, 3584, block, [](auto& syn, int pos, int n) {
+                        at(0, pos, n, [&](int o) { syn.noteOn(48, 0.8f, o); syn.noteOn(60, 0.6f, o); });
+                        at(1519, pos, n, [&](int o) { syn.setPitchBend(0.7f, o); });
+                        at(1543, pos, n, [&](int o) { syn.noteOff(48, 0.0f, o); });
+                        at(2095, pos, n, [&](int o) { syn.setPitchBend(0.0f, o); });
+                    });
+                };
+                const auto reference = play(256);
+                EXPECT_GT(rms(reference, 200, 1500), 1e-6);
+                EXPECT_TRUE(play(7) == reference);
+                EXPECT_TRUE(play(1) == reference);
+            }
+}
+
+// Check the sine at both sides of each wrap, including a continuous
+// reversal of the increment and the next phase after a short block.
+DSPARK_TEST(Synth_sine_matches_the_full_phase_reduction_in_either_direction)
+{
+    using Z = detail::ThroughZeroOscillator<double>;
+    Z osc;
+    constexpr size_t n = 1024;
+    std::array<double, n> inc {}, whole {}, split {};
+    for (size_t j = 0; j < n; ++j)
+        inc[j] = 0.45 * std::cos(twoPi<double> * static_cast<double>(j) / 103.0);
+    for (double phase : { 0.0, 0.5, 0.9999999999999999 })
+    {
+        osc.start(Z::Wave::Sine, phase, inc[0], 0.5);
+        osc.run<Z::Wave::Sine>(whole.data(), static_cast<int>(n), inc.data(), nullptr);
+        const double next = osc.nextPhase(-0.45);
+        osc.start(Z::Wave::Sine, phase, inc[0], 0.5);
+        for (size_t j = 0; j < n; ++j)
+        {
+            osc.run<Z::Wave::Sine>(split.data() + j, 1, inc.data() + j, nullptr);
+            const double turn = static_cast<double>(j) / n;
+            EXPECT_TRUE(detail::sineOfTurn(turn) == fastSin(turn * twoPi<double>));
+        }
+        EXPECT_TRUE(whole == split);
+        EXPECT_TRUE(next == osc.nextPhase(-0.45));
+    }
 }
 
 // A silent oscillator keeps its phase. Changing its pitch, waveform and

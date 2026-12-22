@@ -46,14 +46,15 @@ template <FloatType T> struct LadderCoeffs
  * @param res Resonance; k = 4 res, so 1 is the self-oscillation boundary
  *            (k = 4) and a larger value oscillates.
  */
-template <FloatType T> [[nodiscard]] inline LadderCoeffs<T> makeLadderCoeffs(T g, T res) noexcept
+template <FloatType T, bool ReuseInverse = false>
+[[nodiscard]] inline LadderCoeffs<T> makeLadderCoeffs(T g, T res) noexcept
 {
     LadderCoeffs<T> c;
-    c.G   = g / (T(1) + g);
+    c.ig  = T(1) / (T(1) + g);
+    c.G   = ReuseInverse ? g * c.ig : g / (T(1) + g);
     c.G2  = c.G * c.G;
     c.G3  = c.G2 * c.G;
     c.G4  = c.G3 * c.G;
-    c.ig  = T(1) / (T(1) + g);
     c.k   = res * T(4);                         // k = 4 -> self-oscillation
     c.invFbDen = T(1) / (T(1) + c.k * c.G4);    // zero-delay loop denominator
     return c;
@@ -73,7 +74,7 @@ template <FloatType T> [[nodiscard]] inline LadderCoeffs<T> makeLadderCoeffs(T g
  *              feedback through a bounded tanh, at or below 1 it is linear
  *              (unless @p Bounded).
  */
-template <LadderTap Tap, bool Bounded = false, FloatType T>
+template <LadderTap Tap, bool Bounded = false, FloatType T, bool ScaleFeedback = false>
 [[nodiscard]] inline T ladderStep(T input, std::array<T, 4>& z, const LadderCoeffs<T>& c,
                                   T drive) noexcept
 {
@@ -86,17 +87,31 @@ template <LadderTap Tap, bool Bounded = false, FloatType T>
     // Saturate the estimated feedback (cheap ZDF nonlinearity: the state
     // contribution is shaped, the direct G4*u term stays linear).
     // fastTanh clamps its input, so the saturated loop stays bounded.
-    T fbSignal = Sest;
-    if constexpr (Bounded)
+    T feedback;
+    if constexpr (ScaleFeedback)
     {
-        const T d = std::max(drive, T(1));
-        fbSignal = fastTanh(fbSignal * d) / d;
+        if (Bounded || drive > T(1))
+        {
+            const T d = std::max(drive, T(1));
+            feedback = scaledTanh(Sest * d, c.k, d);
+        }
+        else feedback = c.k * Sest;
     }
-    else if (drive > T(1))
-        fbSignal = fastTanh(fbSignal * drive) / drive;
+    else
+    {
+        T fbSignal = Sest;
+        if constexpr (Bounded)
+        {
+            const T d = std::max(drive, T(1));
+            fbSignal = fastTanh(fbSignal * d) / d;
+        }
+        else if (drive > T(1))
+            fbSignal = fastTanh(fbSignal * drive) / drive;
+        feedback = c.k * fbSignal;
+    }
 
     // Resolve zero-delay loop (denominator precomputed with the coefficients)
-    const T u = (input - c.k * fbSignal) * c.invFbDen;
+    const T u = (input - feedback) * c.invFbDen;
 
     // Four cascaded TPT one-pole stages. Tap outputs carry no state
     // between samples, so they stay in registers ({} avoids a spurious

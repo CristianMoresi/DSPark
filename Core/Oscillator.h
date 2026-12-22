@@ -4839,7 +4839,7 @@ private:
             Phase next = ph + inc;
             if (next >= 1.0) [[unlikely]] next -= 1.0;
             ph = next;
-            out[i] = static_cast<T>(fastSin(now * twoPi<Phase>));
+            out[i] = static_cast<T>(detail::sineOfTurn(now));
         }
         phase_ = ph;
     }

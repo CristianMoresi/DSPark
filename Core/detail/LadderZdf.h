@@ -118,6 +118,11 @@ template <LadderTap Tap, bool Bounded = false, FloatType T, bool ScaleFeedback =
     // uninitialised-variable warning; the stores are dead after unroll).
     std::array<T, 4> y {};
     T x = u;
+#if defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
+    // At -O2 an indexed walk spills both the taps and the states in
+    // the two-voice loop. Keep the four stages in registers.
+#pragma GCC unroll 4
+#endif
     for (int i = 0; i < 4; ++i)
     {
         const T v = (x - z[i]) * c.G;

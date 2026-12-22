@@ -4677,20 +4677,51 @@ private:
                                           && lane.q[0] == static_cast<T>(v.svfK.start)))
                           && v.g.step == 0.0 && v.svfK.step == 0.0 && !v.filterFm.live();
             }
-            // The simple state-variable filters only need two ramps
-            // while amplitude and pan are settled for the whole run.
-            if (filtered && !extras && !byResonance && v.stealLeft < 0 && v.amp.isAtSustain()
-                && v.ampGain.step == 0.0 && v.panL.step == 0.0 && v.panR.step == 0.0)
+            // A settled voice can use the same gain and pan over the
+            // control interval. An envelope change ends this path.
+            if ((!filtered || (type != FilterType::Formant && type != FilterType::Sem && !v.filterFm.live()
+                               && lane.second == Filter2Type::Off))
+                && v.stealLeft < 0 && v.amp.isAtSustain() && v.ampGain.step == 0.0
+                && v.panL.step == 0.0 && v.panR.step == 0.0)
             {
                 const double a = v.amp.getCurrentValue() * v.ampGain.start;
-                for (int j = 0; j < m; ++j)
+                if (!filtered)
                 {
-                    const auto k = static_cast<size_t>(at + j);
-                    lane.g[k] = static_cast<T>(v.g.at(pos0 + j));
-                    lane.q[k] = static_cast<T>(v.svfK.at(pos0 + j));
-                    lane.gain[k] = a;
-                    lane.panL[k] = v.panL.start;
-                    lane.panR[k] = v.panR.start;
+                    for (int j = 0; j < m; ++j)
+                    {
+                        const double l = L[j], r = v.stereo ? R[j] : l;
+                        addPanned(outL[i + j], l * a, v.panL.start);
+                        addPanned(outR[i + j], r * a, v.panR.start);
+                    }
+                }
+                else if (type == FilterType::Comb)
+                {
+                    for (int j = 0; j < m; ++j)
+                    {
+                        const int pos = pos0 + j;
+                        const auto k = static_cast<size_t>(at + j);
+                        lane.q[k] = static_cast<T>(v.resonance.at(pos));
+                        lane.morph[k] = static_cast<T>(v.combOpen.at(pos));
+                        lane.aux[k] = static_cast<T>(std::clamp(v.combDelay.at(pos), 2.0,
+                                                               static_cast<double>(lineMask_ - 4)));
+                        lane.gain[k] = a;
+                        lane.panL[k] = v.panL.start;
+                        lane.panR[k] = v.panR.start;
+                    }
+                }
+                else
+                {
+                    const auto& q = byResonance ? v.resonance : v.svfK;
+                    for (int j = 0; j < m; ++j)
+                    {
+                        const auto k = static_cast<size_t>(at + j);
+                        lane.g[k] = static_cast<T>(v.g.at(pos0 + j));
+                        lane.q[k] = static_cast<T>(q.at(pos0 + j));
+                        if (driven) lane.drive[k] = static_cast<T>(v.drive.at(pos0 + j));
+                        lane.gain[k] = a;
+                        lane.panL[k] = v.panL.start;
+                        lane.panR[k] = v.panR.start;
+                    }
                 }
                 v.tickLeft -= m;
                 v.tickPos += m;

@@ -100,7 +100,7 @@ All notable user-facing changes to DSPark are documented here.
   to 1.14 of it at 110 Hz; one sample at a time, up to 1.57 of it below
   1760 Hz.
 - `Synthesizer`: `filter.ladderSelfOscillation` (Ladder Self Oscillation,
-  off by default). The ladder filters then take their loop gain to 1.1 times
+  on for new patches). The ladder filters then take their loop gain to 1.1 times
   the self-oscillation boundary at resonance 1 and always pass the feedback
   estimate through the saturation (with a drive of at least 1), so they
   oscillate by themselves from resonance 0.91 at a level the saturation sets,
@@ -229,6 +229,13 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- New `Synthesizer` patches use Random Unison for `voice.phase`. Detuned
+  copies start at independent phases while a single copy starts at zero.
+  Reset and Random retain values 0 and 1. Random Unison is choice 2.
+- New patches have Ladder Self Oscillation on. Version 1 states keep
+  their saved controls and use Reset and the original ladder response
+  for missing keys. DSParkLab uses self-oscillation for both ladder
+  arpeggios and sets `FX: the filter sings` to -8.4 dB.
 - DSParkLab starts the unison copies of `Pad: soft` at independent phases
   and sets the preset's volume to -12.6 dB.
 - `Synthesizer` prepares one High FM decimator per distinct engine rate

@@ -54,13 +54,16 @@
  *   multisample, velocity layers, loops).
  * - **Unison**: 1..8 copies of the engine's oscillators (and of the sample
  *   source) per note, detuned symmetrically and spread across the stereo
- *   field, normalised by 1/sqrt(count).
- * - **Filter per voice**: ladder (LP24, LP12, BP12, HP24; at resonance 1
- *   the loop sits on its boundary, k = 4, and rings at the level of what
- *   excites it; `filter.ladderSelfOscillation` takes the loop gain to 1.1
- *   times the boundary and always through the feedback's saturation, so
- *   that from resonance 0.91 it oscillates by itself at the cutoff, at a
- *   level the saturation sets), state
+ *   field, normalised by 1/sqrt(count). The default `voice.phase` mode
+ *   (Random Unison) gives each oscillator an independent starting phase
+ *   when a note uses more than one copy. A single copy starts at zero.
+ *   Reset starts every copy at zero and Random varies even a single copy.
+ * - **Filter per voice**: ladder (LP24, LP12, BP12, HP24). By default
+ *   `filter.ladderSelfOscillation` takes the loop gain to 1.1 times the
+ *   boundary at resonance 1. From resonance 0.91 the ladder sustains a tone
+ *   at the cutoff once excited. Feedback saturation sets its level. When
+ *   disabled, resonance 1 puts the loop on its boundary (k = 4) and the
+ *   excitation sets the level. Other filters include state
  *   variable (LP, HP, BP at unit peak gain, notch; Q 0.5..50), a diode
  *   ladder and a K35 low-pass and high-pass (each self-oscillates at the
  *   cutoff at resonance 1, at a bounded level), a two-pole filter of gentle
@@ -737,7 +740,7 @@ namespace synthesizer {
 enum class Engine { Analog, Fm, Wavetable, Fm6, String, Modal, Additive, Granular };
 enum class VoiceMode { Poly, Mono, Legato };
 enum class GlideMode { Always, Legato };
-enum class PhaseMode { Reset, Random };
+enum class PhaseMode { Reset, Random, RandomUnison };
 enum class OscWave { Sine, Triangle, Saw, Pulse };
 enum class TriangleShape { Analog, Linear };
 enum class SubWave { Square, Triangle, Sine };
@@ -894,7 +897,7 @@ inline constexpr const char* kEngineLabels[] = {
     "Analog", "FM", "Wavetable", "FM 6", "String", "Modal", "Additive", "Granular" };
 inline constexpr const char* kVoiceModeLabels[] = { "Poly", "Mono", "Legato" };
 inline constexpr const char* kGlideModeLabels[] = { "Always", "Legato" };
-inline constexpr const char* kPhaseLabels[] = { "Reset", "Random" };
+inline constexpr const char* kPhaseLabels[] = { "Reset", "Random", "Random Unison" };
 inline constexpr const char* kOversamplingLabels[] = { "1x", "2x", "4x" };
 inline constexpr const char* kOscWaveLabels[] = { "Sine", "Triangle", "Saw", "Pulse" };
 inline constexpr const char* kTriangleShapeLabels[] = { "Analog", "Linear" };
@@ -974,7 +977,7 @@ inline constexpr std::array<ParamInfo, kNumParams> kParams = {{
     table::cont(Param::UnisonSpread, "voice.unisonSpread", "Unison Spread", 0.0f, 1.0f, 0.5f, ""),
     table::cont(Param::Drift, "voice.drift", "Analog Drift", 0.0f, 1.0f, 0.0f, ""),
     table::integer(Param::Seed, "voice.seed", "Seed", 0, 65535, 0, ""),
-    table::choice(Param::PhaseMode, "voice.phase", "Oscillator Phase", kPhaseLabels, 0),
+    table::choice(Param::PhaseMode, "voice.phase", "Oscillator Phase", kPhaseLabels, 2),
     table::cont(Param::MasterVolume, "master.volume", "Volume", -60.0f, 12.0f, -12.0f, "dB"),
     table::cont(Param::MasterTune, "master.tune", "Tune", -100.0f, 100.0f, 0.0f, "cents"),
     table::choice(Param::Oversampling, "quality.oversampling", "Oversampling", kOversamplingLabels, 0),
@@ -1338,7 +1341,7 @@ inline constexpr std::array<ParamInfo, kNumParams> kParams = {{
     table::cont(Param::GrainPosition, "grain.position", "Grain Position", 0.0f, 1.0f, 0.0f, ""),
     table::cont(Param::GrainSpray, "grain.spray", "Grain Spray", 0.0f, 1.0f, 0.1f, ""),
     table::choice(Param::FmRate, "fm.rate", "FM Rate", kFmRateLabels, 0),
-    table::toggle(Param::FilterLadderSelfOscillation, "filter.ladderSelfOscillation", "Ladder Self Oscillation", false),
+    table::toggle(Param::FilterLadderSelfOscillation, "filter.ladderSelfOscillation", "Ladder Self Oscillation", true),
 }};
 
 /** @brief True when the table is in Param order, ids are unique and every
@@ -2478,20 +2481,25 @@ public:
      *  user wavetable are data, not parameters: they are not included. */
     [[nodiscard]] std::vector<uint8_t> getState() const
     {
-        StateWriter w(stateId("SYNT"), 1);
+        StateWriter w(stateId("SYNT"), 2);
         for (int i = 0; i < kNumParams; ++i)
             w.write(info(i).id, values_[static_cast<size_t>(i)].load(std::memory_order_relaxed));
         return w.blob();
     }
 
-    /** @brief Restores parameters from a blob (tolerant: missing ids keep
-     *  their defaults, unknown ids are ignored; rejects foreign blobs). */
+    /** @brief Restores parameters by id. Missing keys take the defaults of
+     *  the saved version. Unknown keys are ignored and foreign blobs rejected. */
     bool setState(const uint8_t* data, size_t size)
     {
         StateReader r(data, size);
         if (!r.isValid() || r.processorId() != stateId("SYNT")) return false;
         for (int i = 0; i < kNumParams; ++i)
-            setParameter(static_cast<Param>(i), r.read(info(i).id, info(i).defValue));
+        {
+            const auto param = static_cast<Param>(i);
+            const bool oldDefault = r.processorVersion() < 2
+                                 && (param == Param::PhaseMode || param == Param::FilterLadderSelfOscillation);
+            setParameter(param, r.read(info(i).id, oldDefault ? 0.0f : info(i).defValue));
+        }
         return true;
     }
 
@@ -3526,7 +3534,8 @@ private:
         // The first control tick sets every frequency and snaps every ramp;
         // the oscillators are phased after it, at their real frequencies.
         controlTick(v);
-        const bool randomPhase = static_cast<PhaseMode>(ip(Param::PhaseMode)) == PhaseMode::Random;
+        const auto phaseMode = static_cast<PhaseMode>(ip(Param::PhaseMode));
+        const bool randomPhase = phaseMode == PhaseMode::Random || (phaseMode == PhaseMode::RandomUnison && U > 1);
         for (int u = 0; u < U; ++u)
         {
             auto& uv = v.uni[static_cast<size_t>(u)];

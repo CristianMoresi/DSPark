@@ -62,11 +62,12 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("Bass: ladder", "A saw over a square sub through the ladder low-pass, which its envelope closes on every note. Move Cutoff, Resonance, Env Amount and Drive: the sound a subtractive synthesizer is judged by.",
         { { "Volume", -2.8f }, { "Pattern", 1 }, { "Root Note", 36 }, { "Chord", 2 }, { "Tempo", 110 }, { "Note Length", 0.6f },
           { "Voice Mode", 1 }, { "Sub Level", 0.6f }, { "Cutoff", 220 }, { "Resonance", 0.35f }, { "Env Amount", 3.5f },
-          { "Env 2 Decay", 220 }, { "Env 2 Sustain", 0.1f }, { "Drive", 2 }, { "Env 1 Release", 60 } });
+          { "Env 2 Decay", 220 }, { "Env 2 Sustain", 0.1f }, { "Drive", 2 }, { "Env 1 Release", 60 },
+          { "Ladder Self Oscillation", 0 } });
     s.addPreset("Bass: two saws", "Two saws a quarter of a semitone apart, beating slowly under a low-pass, over a sine sub. The beating must be even, with no steps in it.",
         { { "Volume", -6.4f }, { "Pattern", 2 }, { "Root Note", 33 }, { "Tempo", 70 }, { "Note Length", 0.95f }, { "Voice Mode", 1 },
           { "Osc 2 Level", 1 }, { "Osc 1 Fine", -14 }, { "Osc 2 Fine", 14 }, { "Oscillator Phase", 1 }, { "Cutoff", 450 },
-          { "Resonance", 0.15f }, { "Sub Level", 0.4f }, { "Sub Wave", 2 } });
+          { "Resonance", 0.15f }, { "Sub Level", 0.4f }, { "Sub Wave", 2 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Bass: FM", "Two operators: the modulator falls fast, so each note starts bright and settles round. Op 2 Level is the brightness, Op 2 Ratio the color.",
         { { "Volume", 2 }, { "Engine", 1 }, { "FM Algorithm", 4 }, { "Op 2 Level", 0.3f }, { "Op 2 Decay", 160 },
           { "Op 2 Sustain", 0.1f }, { "Op 1 Decay", 700 }, { "Op 1 Sustain", 0.5f }, { "Filter Type", 0 }, { "Pattern", 1 },
@@ -75,14 +76,14 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", -5 }, { "Osc 1 Wave", 3 }, { "LFO 1 Rate", 0.7f }, { "LFO 1 Mode", 0 }, { "Mod 1 Source", 9 },
           { "Mod 1 Destination", 11 }, { "Mod 1 Amount", 0.35f }, { "Cutoff", 900 }, { "Resonance", 0.2f }, { "Env Amount", 2 },
           { "Env 2 Decay", 300 }, { "Pattern", 1 }, { "Root Note", 36 }, { "Chord", 2 }, { "Tempo", 100 }, { "Voice Mode", 1 },
-          { "Note Length", 0.7f } });
+          { "Note Length", 0.7f }, { "Ladder Self Oscillation", 0 } });
 
     // --- Leads ----------------------------------------------------------------------
     s.addPreset("Lead: saw with glide", "One legato voice sliding from note to note, two saws a little apart, a vibrato that fades in. The slide must be smooth and the notes must join with no click.",
         { { "Volume", -4.4f }, { "Pattern", 1 }, { "Root Note", 60 }, { "Tempo", 100 }, { "Note Length", 1 }, { "Voice Mode", 2 },
           { "Glide", 70 }, { "Osc 2 Level", 0.8f }, { "Osc 2 Fine", 8 }, { "Cutoff", 3200 }, { "Resonance", 0.2f },
           { "LFO 1 Rate", 5.5f }, { "LFO 1 Delay", 200 }, { "LFO 1 Fade In", 400 }, { "Mod 1 Source", 9 },
-          { "Mod 1 Destination", 1 }, { "Mod 1 Amount", 0.2f } });
+          { "Mod 1 Destination", 1 }, { "Mod 1 Amount", 0.2f }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Lead: hard sync", "Oscillator 1 restarts with every period of the note while envelope 2 sweeps its own pitch down from two and a half octaves above: the tearing sweep of a synced oscillator. A tone that moves against the sweep would be aliasing.",
         { { "Volume", -6.1f }, { "Osc 1 Sync", 1 }, { "Mod 1 Source", 12 }, { "Mod 1 Destination", 2 }, { "Mod 1 Amount", 30 },
           { "Env 2 Attack", 5 }, { "Env 2 Decay", 1200 }, { "Env 2 Sustain", 0.15f }, { "Filter Type", 0 }, { "Pattern", 2 },
@@ -91,7 +92,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", -8 }, { "Osc 1 Wave", 3 }, { "Cutoff", 2600 }, { "Resonance", 0.1f }, { "LFO 1 Rate", 5 },
           { "LFO 1 Delay", 250 }, { "LFO 1 Fade In", 300 }, { "Mod 1 Source", 9 }, { "Mod 1 Destination", 1 },
           { "Mod 1 Amount", 0.15f }, { "Pattern", 1 }, { "Root Note", 60 }, { "Chord", 1 }, { "Tempo", 110 }, { "Voice Mode", 1 },
-          { "Glide", 25 }, { "Note Length", 0.8f } });
+          { "Glide", 25 }, { "Note Length", 0.8f }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Lead: seven saws", "Seven detuned saws to a note, spread across the stereo field, as a chord: 28 saws. It must sound wide and even. Set Oscillator Phase to Reset to hear the copies start together instead.",
         { { "Volume", -16 }, { "Unison", 7 }, { "Unison Detune", 35 }, { "Unison Spread", 0.9f }, { "Oscillator Phase", 1 },
           { "Filter Type", 5 }, { "Cutoff", 7000 }, { "Resonance", 0.1f }, { "Env 1 Release", 500 }, { "Note Length", 0.9f } });
@@ -100,12 +101,12 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("Pad: soft", "Two saws a few cents apart, three in unison with independent starting phases, through a low-pass, with a slow attack and a long release.",
         { { "Volume", -12.6f }, { "Osc 1 Wave", 2 }, { "Osc 2 Level", 0.7f }, { "Osc 2 Fine", 9 }, { "Cutoff", 1400 },
           { "Resonance", 0.15f }, { "Env 1 Attack", 600 }, { "Env 1 Release", 1800 }, { "Unison", 3 }, { "Unison Detune", 14 },
-          { "Oscillator Phase", 1 } });
+          { "Oscillator Phase", 1 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Pad: strings", "Three saws, two voices of each, drifting like an ensemble, with a high-pass after the ladder (Filter 2) to clear the bottom. Slow attack, long release.",
         { { "Volume", -16.1f }, { "Osc 2 Level", 0.9f }, { "Osc 2 Fine", 11 }, { "Osc 3 Level", 0.6f }, { "Osc 3 Octave", 1 },
           { "Osc 3 Fine", -7 }, { "Unison", 2 }, { "Unison Detune", 16 }, { "Oscillator Phase", 1 }, { "Analog Drift", 0.3f },
           { "Cutoff", 2400 }, { "Resonance", 0.1f }, { "Filter 2 Type", 2 }, { "Filter 2 Cutoff", 160 }, { "Env 1 Attack", 350 },
-          { "Env 1 Release", 1200 }, { "Chord", 1 }, { "Note Length", 0.9f } });
+          { "Env 1 Release", 1200 }, { "Chord", 1 }, { "Note Length", 0.9f }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Pad: wavetable motion", "Two wavetables, harmonic and formant, whose position LFO 3 walks from end to end every twelve seconds. The tone must change with no step from one frame to the next.",
         { { "Volume", -15.8f }, { "Engine", 2 }, { "WT 1 Bank", 1 }, { "WT 1 Position", 0.5f }, { "WT 2 Bank", 2 }, { "WT 2 Level", 0.7f },
           { "WT 2 Position", 0.5f }, { "WT 2 Fine", 9 }, { "LFO 3 Rate", 0.08f }, { "LFO 3 Shape", 1 }, { "LFO 3 Mode", 0 },
@@ -129,11 +130,11 @@ inline void addSynthesizerPresets(EffectSlot& s)
         { { "Volume", 0.7f }, { "Osc 2 Level", 0.7f }, { "Osc 2 Wave", 3 }, { "Osc 2 Octave", 1 }, { "Cutoff", 350 },
           { "Resonance", 0.25f }, { "Env Amount", 4.5f }, { "Env 2 Decay", 170 }, { "Env 2 Sustain", 0 }, { "Env 1 Decay", 600 },
           { "Env 1 Sustain", 0 }, { "Key Track", 0.5f }, { "Pattern", 1 }, { "Root Note", 60 }, { "Tempo", 130 },
-          { "Note Length", 0.5f } });
+          { "Note Length", 0.5f }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Keys: funk pulse", "A narrow pulse through the ladder's band-pass, short and nasal, like a struck string keyboard.",
         { { "Volume", -2.2f }, { "Osc 1 Wave", 3 }, { "Osc 1 Pulse Width", 0.15f }, { "Filter Type", 3 }, { "Cutoff", 1100 },
           { "Resonance", 0.3f }, { "Env Amount", 2 }, { "Env 2 Decay", 120 }, { "Env 1 Decay", 350 }, { "Env 1 Sustain", 0 },
-          { "Env 1 Release", 80 }, { "Pattern", 1 }, { "Tempo", 110 }, { "Note Length", 0.4f } });
+          { "Env 1 Release", 80 }, { "Pattern", 1 }, { "Tempo", 110 }, { "Note Length", 0.4f }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Keys: FM electric piano", "Three pairs of operators (algorithm 5): a body, a bell struck by a short modulator, and a soft upper pair.",
         { { "Volume", 1.9f }, { "Engine", 3 }, { "FM 6 Algorithm", 4 }, { "Op 1 Level", 1 }, { "Op 2 Level", 0.25f }, { "Op 2 Decay", 900 },
           { "Op 2 Sustain", 0.2f }, { "Op 3 Level", 0.5f }, { "Op 4 Level", 0.35f }, { "Op 4 Ratio", 14 }, { "Op 4 Decay", 120 },
@@ -178,16 +179,17 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("FX: sample and hold", "A random value every sixteenth note moves the cutoff of a held chord. Each step must land with no click.",
         { { "Volume", -9.3f }, { "Osc 1 Wave", 3 }, { "Cutoff", 700 }, { "Resonance", 0.6f }, { "LFO 1 Shape", 5 },
           { "LFO 1 Tempo Sync", 1 }, { "LFO 1 Division", 14 }, { "LFO 1 Mode", 0 }, { "Mod 1 Source", 9 }, { "Mod 1 Destination", 20 },
-          { "Mod 1 Amount", 2.5f }, { "Chord", 2 }, { "Note Length", 1 } });
+          { "Mod 1 Amount", 2.5f }, { "Chord", 2 }, { "Note Length", 1 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("FX: noise sweep", "Noise through a resonant band-pass that envelope 2 raises six octaves in seven seconds: a riser. The sweep must be smooth all the way.",
         { { "Volume", -14.2f }, { "Osc 1 Level", 0 }, { "Noise Level", 1 }, { "Filter Type", 3 }, { "Cutoff", 150 }, { "Resonance", 0.75f },
           { "Env Amount", 6.5f }, { "Env 2 Attack", 7000 }, { "Env 2 Sustain", 1 }, { "Env 1 Attack", 2000 }, { "Env 1 Release", 600 },
-          { "Chord", 3 }, { "Tempo", 60 }, { "Note Length", 0.9f } });
-    s.addPreset("FX: the filter sings", "The ladder at Resonance 1 with only noise going in: it rings at the cutoff with nothing to damp it, and Key Track at 1 makes that the note. It must play the arpeggio in tune, as a whistle would. How loud it rings follows the noise: Noise Level is its volume.",
-        { { "Volume", -0.7f }, { "Osc 1 Level", 0 }, { "Noise Level", 1 }, { "Resonance", 1 }, { "Key Track", 1 }, { "Cutoff", 261.6f },
+          { "Chord", 3 }, { "Tempo", 60 }, { "Note Length", 0.9f }, { "Ladder Self Oscillation", 0 } });
+    s.addPreset("FX: the filter sings", "Noise starts the ladder oscillating at the cutoff. Key Track at 1 tunes the whistle to the arpeggio. Turn Ladder Self Oscillation off to hear how the ring follows the noise.",
+        { { "Volume", -8.4f }, { "Osc 1 Level", 0 }, { "Noise Level", 1 }, { "Resonance", 1 }, { "Ladder Self Oscillation", 1 },
+          { "Key Track", 1 }, { "Cutoff", 261.6f },
           { "Env 1 Attack", 10 }, { "Env 1 Release", 250 }, { "Pattern", 1 }, { "Root Note", 60 }, { "Chord", 1 }, { "Tempo", 100 },
           { "Note Length", 0.8f }, { "Velocity", 1 } });
-    s.addPreset("FX: the ladder oscillates", "The same arpeggio with Ladder Self Oscillation on and a hundred times less noise: past resonance 0.91 the ladder oscillates by itself, at a level its saturation sets, so the whistle is as loud with Noise Level near 0 as near 1. Turn the option off to hear it fall back to the level of the noise.",
+    s.addPreset("FX: the ladder oscillates", "The same arpeggio with a hundred times less noise. Above resonance 0.91 the ladder sustains the whistle at a level set by its saturation. Turn Ladder Self Oscillation off to hear it fall back to the level of the noise.",
         { { "Volume", -6.8f }, { "Osc 1 Level", 0 }, { "Noise Level", 0.01f }, { "Resonance", 1 }, { "Ladder Self Oscillation", 1 },
           { "Key Track", 1 }, { "Cutoff", 261.6f }, { "Env 1 Attack", 10 }, { "Env 1 Release", 250 }, { "Pattern", 1 },
           { "Root Note", 60 }, { "Chord", 1 }, { "Tempo", 100 }, { "Note Length", 0.8f }, { "Velocity", 1 } });
@@ -211,20 +213,20 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("Stress: resonance and drive", "The ladder at Resonance 1 and Drive 10 after the saturator at full, then a second low-pass at Resonance 0.7 that rings at 2400 Hz. It must scream and stay bounded. Step Filter Type through every model: none may blow up.",
         { { "Volume", 2.7f }, { "Resonance", 1 }, { "Drive", 10 }, { "Cutoff", 600 }, { "Env Amount", 5 }, { "Env 2 Decay", 500 },
           { "Filter Saturation", 1 }, { "Filter 2 Type", 1 }, { "Filter 2 Cutoff", 2400 }, { "Filter 2 Resonance", 0.7f },
-          { "Pattern", 1 }, { "Root Note", 36 } });
+          { "Pattern", 1 }, { "Root Note", 36 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Stress: modulation at 100 Hz", "The cutoff moved two octaves at 100 Hz, the pitch a semitone at 73 Hz and the pan from side to side at 37 Hz by a square. It must sound rough but continuous: side tones, never a buzz of steps.",
         { { "Volume", -9.9f }, { "LFO 1 Rate", 100 }, { "LFO 1 Mode", 0 }, { "Mod 1 Source", 9 }, { "Mod 1 Destination", 20 },
           { "Mod 1 Amount", 2 }, { "LFO 2 Rate", 73 }, { "LFO 2 Shape", 1 }, { "LFO 2 Mode", 0 }, { "Mod 2 Source", 10 },
           { "Mod 2 Destination", 1 }, { "Mod 2 Amount", 1 }, { "LFO 3 Rate", 37 }, { "LFO 3 Shape", 4 }, { "LFO 3 Mode", 0 },
           { "Mod 3 Source", 15 }, { "Mod 3 Destination", 23 }, { "Mod 3 Amount", 1 }, { "Cutoff", 1500 }, { "Resonance", 0.5f },
-          { "Chord", 2 } });
+          { "Chord", 2 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Stress: voice stealing", "Two voices for an arpeggio whose notes ring three seconds: every note takes a voice that still sounds. On a sine any click shows: the fade of the stolen voice must not be heard.",
         { { "Volume", -10.1f }, { "Polyphony", 2 }, { "Osc 1 Wave", 0 }, { "Filter Type", 0 }, { "Env 1 Release", 3000 }, { "Pattern", 1 },
           { "Tempo", 160 }, { "Chord", 1 }, { "Root Note", 60 }, { "Note Length", 0.3f } });
     s.addPreset("Stress: glide over two octaves", "One voice sliding up and down two octaves, half a second each move, the filter following the key. The pitch must move in one line: no steps, and no tone that moves the other way as it rises.",
         { { "Volume", 2.7f }, { "Voice Mode", 1 }, { "Glide", 500 }, { "Pattern", 1 }, { "Chord", 3 }, { "Root Note", 36 }, { "Tempo", 70 },
           { "Note Length", 1 }, { "Key Track", 1 }, { "Cutoff", 1200 }, { "Resonance", 0.3f }, { "Osc 2 Level", 0.8f },
-          { "Osc 2 Wave", 3 } });
+          { "Osc 2 Wave", 3 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Stress: everything at once", "Three oscillators with FM and ring, the sub, noise and the sample, four in unison with drift, the saturator, both filters side by side with filter FM, four LFOs, the sequencer and a pitch envelope, on every note of the arpeggio. Nothing may click, stick or drop out.",
         { { "Volume", 3.5f }, { "Osc 2 Level", 0.7f }, { "Osc 2 Wave", 3 }, { "Osc 2 Semitone", 7 }, { "Osc 3 Level", 0.5f },
           { "Osc 3 Wave", 1 }, { "Osc 3 Octave", 1 }, { "Sub Level", 0.5f }, { "Noise Level", 0.1f }, { "Sample Level", 0.5f },
@@ -237,11 +239,12 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Mod 4 Source", 16 }, { "Mod 4 Destination", 34 }, { "Mod 4 Amount", 1.5f }, { "Sequencer Step 1", 1 },
           { "Sequencer Step 3", -1 }, { "Sequencer Step 5", 0.5f }, { "Sequencer Step 7", -0.5f }, { "Mod 5 Source", 19 },
           { "Mod 5 Destination", 21 }, { "Mod 5 Amount", 0.3f }, { "Pitch Env Amount", 2 }, { "Pitch Env Decay", 80 },
-          { "Env 1 Release", 1500 }, { "Pattern", 1 } });
+          { "Env 1 Release", 1500 }, { "Pattern", 1 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Stress: oversampling 4x", "A hard-synced sine swept high through the driven ladder, rendered at four times the rate. Set Oversampling to 1x on the same note: the tones that appear under the sweep are what 4x removes.",
         { { "Volume", -3.1f }, { "Oversampling", 2 }, { "Osc 1 Wave", 0 }, { "Osc 1 Sync", 1 }, { "Mod 1 Source", 12 },
           { "Mod 1 Destination", 2 }, { "Mod 1 Amount", 30 }, { "Env 2 Decay", 1500 }, { "Env 2 Sustain", 0.2f }, { "Resonance", 0.7f },
-          { "Drive", 6 }, { "Cutoff", 3000 }, { "Root Note", 72 }, { "Pattern", 2 }, { "Tempo", 60 }, { "Note Length", 0.9f } });
+          { "Drive", 6 }, { "Cutoff", 3000 }, { "Root Note", 72 }, { "Pattern", 2 }, { "Tempo", 60 }, { "Note Length", 0.9f },
+          { "Ladder Self Oscillation", 0 } });
 
     // --- One preset for each part: filters -------------------------------------------
     s.addPreset("Diode ladder acid", "The diode ladder near self-oscillation, opened by its envelope on every note of the arpeggio. Move Resonance to 1: it sings at the cutoff.",
@@ -265,7 +268,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Pattern", 2 }, { "Root Note", 36 } });
     s.addPreset("Two filters, saturated", "A saturated saw through the ladder and a band-pass side by side. Filter Routing to Serial puts one after the other.",
         { { "Volume", 1.3f }, { "Filter Saturation", 0.6f }, { "Cutoff", 600 }, { "Resonance", 0.4f }, { "Filter 2 Type", 3 }, { "Filter 2 Cutoff", 2400 },
-          { "Filter 2 Resonance", 0.7f }, { "Filter Routing", 1 } });
+          { "Filter 2 Resonance", 0.7f }, { "Filter Routing", 1 }, { "Ladder Self Oscillation", 0 } });
 
     // --- Oscillators and wavetables ---------------------------------------------------
     s.addPreset("Through-zero bell", "Oscillator 2, a sine a fifth above, moves the frequency of oscillator 1 through zero: the pitch stays, the tone turns to metal.",
@@ -276,7 +279,8 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "Ring Level", 1 }, { "Filter Type", 0 } });
     s.addPreset("Triangle: curve or line", "A triangle over a triangle sub an octave down, low, through the saturated ladder. Triangle Shape Analog (the default) draws two exponential arcs a cycle, up to 12.5 percent off a straight line; Linear draws straight segments. Their harmonics agree within 0.1 dB, so what differs is the shape: listen to what the saturation makes of each.",
         { { "Volume", -0.8f }, { "Osc 1 Wave", 1 }, { "Sub Level", 0.6f }, { "Sub Wave", 1 }, { "Cutoff", 2000 }, { "Resonance", 0.2f },
-          { "Filter Saturation", 0.6f }, { "Pattern", 2 }, { "Root Note", 36 }, { "Tempo", 70 }, { "Note Length", 0.95f } });
+          { "Filter Saturation", 0.6f }, { "Pattern", 2 }, { "Root Note", 36 }, { "Tempo", 70 }, { "Note Length", 0.95f },
+          { "Ladder Self Oscillation", 0 } });
     s.addPreset("Warp: bend", "The wavetable's phase bent to one side, the amount moved by LFO 3. Try the other WT 1 Warp modes on the same note.",
         { { "Volume", -16.2f }, { "Engine", 2 }, { "WT 1 Warp", 1 }, { "WT 1 Warp Amount", 0.5f }, { "LFO 3 Rate", 0.3f }, { "Mod 1 Source", 15 },
           { "Mod 1 Destination", 32 }, { "Mod 1 Amount", 0.5f }, { "Filter Type", 0 } });
@@ -315,12 +319,12 @@ inline void addSynthesizerPresets(EffectSlot& s)
           { "MSEG 1 Loop End", 4 }, { "MSEG 1 Time 1", 60 }, { "MSEG 1 Level 1", 1 }, { "MSEG 1 Time 2", 200 },
           { "MSEG 1 Level 2", 0.3f }, { "MSEG 1 Time 3", 300 }, { "MSEG 1 Level 3", 0.8f }, { "MSEG 1 Curve 3", 0.5f },
           { "MSEG 1 Time 4", 500 }, { "MSEG 1 Level 4", 0 }, { "Mod 1 Source", 17 }, { "Mod 1 Destination", 20 },
-          { "Mod 1 Amount", 4 } });
+          { "Mod 1 Amount", 4 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Step sequencer", "Eight steps at the tempo move the cutoff of a held chord; Sequencer Glide slides from one step to the next.",
         { { "Volume", -6.8f }, { "Cutoff", 400 }, { "Resonance", 0.5f }, { "Sequencer Steps", 8 }, { "Sequencer Tempo Sync", 1 }, { "Sequencer Division", 11 },
           { "Sequencer Step 1", 1 }, { "Sequencer Step 2", 0.2f }, { "Sequencer Step 3", 0.6f }, { "Sequencer Step 4", -0.2f },
           { "Sequencer Step 5", 0.8f }, { "Sequencer Step 6", 0 }, { "Sequencer Step 7", 0.5f }, { "Sequencer Step 8", -0.5f },
-          { "Mod 1 Source", 19 }, { "Mod 1 Destination", 20 }, { "Mod 1 Amount", 3 } });
+          { "Mod 1 Source", 19 }, { "Mod 1 Destination", 20 }, { "Mod 1 Amount", 3 }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Four LFOs", "LFO 3 pans, LFO 4 bends the wavetable position, beside the two there were: sixteen routes are free in the Matrix tab.",
         { { "Volume", -14.4f }, { "Engine", 2 }, { "WT 1 Position", 0.3f }, { "LFO 3 Rate", 0.4f }, { "LFO 4 Rate", 0.11f }, { "LFO 4 Shape", 1 },
           { "Mod 1 Source", 15 }, { "Mod 1 Destination", 23 }, { "Mod 1 Amount", 0.8f }, { "Mod 9 Source", 16 },
@@ -330,7 +334,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("One note bends", "Move Root Bend, Root Pressure and Root Timbre in the Play tab: only the chord's root follows. Pressure opens its filter, Timbre moves its pulse width.",
         { { "Volume", -11.1f }, { "Osc 1 Wave", 3 }, { "Cutoff", 900 }, { "Resonance", 0.3f }, { "Note Bend Range", 12 }, { "Root Bend", 0.1667f },
           { "Mod 1 Source", 5 }, { "Mod 1 Destination", 20 }, { "Mod 1 Amount", 3 }, { "Mod 2 Source", 20 },
-          { "Mod 2 Destination", 11 }, { "Mod 2 Amount", 0.4f } });
+          { "Mod 2 Destination", 11 }, { "Mod 2 Amount", 0.4f }, { "Ladder Self Oscillation", 0 } });
     s.addPreset("Just intonation", "A major seventh chord with Tuning on Just: the thirds stop beating. Switch Tuning to Equal to compare, or to 19 Equal Steps.",
         { { "Volume", -12.4f }, { "Tuning", 1 }, { "Chord", 1 }, { "Root Note", 48 }, { "Osc 1 Wave", 2 }, { "Cutoff", 2500 } });
 

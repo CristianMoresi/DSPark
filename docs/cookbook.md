@@ -898,6 +898,16 @@ synth.setController(1, wheel, offsetInBlock);   // MIDI CC 1
 synth.processBlock(output);                     // overwrites the block
 ```
 
+The default `voice.phase` setting, Random Unison (2), starts a single copy
+at zero and spreads the starting phases when `voice.unison` exceeds one.
+Use Reset (0) for aligned attacks or Random (1) to vary single copies too.
+A given seed and sequence of notes reproduce the same starting phases.
+
+New patches enable `filter.ladderSelfOscillation`. With a ladder filter,
+raise resonance past 0.91 and feed it a little noise to hear a sustained
+tone at the cutoff. Turn the option off to let the excitation set the
+level at full resonance. Version 1 patches retain their original settings.
+
 Other engines and sources:
 
 - **FM** (`engine` 1): four operators; `fm.algorithm` picks one of the eight

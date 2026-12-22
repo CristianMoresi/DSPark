@@ -467,6 +467,35 @@ DSPARK_TEST(Synth_sustain_pedal_holds_released_keys)
     EXPECT_LT(rms(x, 26400, 48000), 1e-4);   // released with it
 }
 
+// A note with a single oscillator copy keeps its repeatable attack. With
+// unison, the default reproduces Random for every copy, also on a retrigger.
+DSPARK_TEST(Synth_default_phase_spreads_only_unison)
+{
+    auto play = [](float copies, int mode, int block) {
+        Synth s;
+        s.setParameter(P::Unison, copies);
+        s.setParameter(P::UnisonDetune, 35.0f);
+        s.setParameter(P::UnisonSpread, 0.9f);
+        s.setParameter(P::FilterType, 0.0f);
+        if (mode >= 0) s.setParameter(P::PhaseMode, static_cast<float>(mode));
+        s.prepare({ kFs, 256, 2 }, 2);
+        return renderStereo(s, 4096, block, [](Synth& sy, int pos, int n) {
+            at(33, pos, n, [&](int o) { sy.noteOn(57, 1.0, o); });
+            at(1301, pos, n, [&](int o) { sy.noteOff(57, 0.0, o); });
+            at(2057, pos, n, [&](int o) { sy.noteOn(57, 1.0, o); });
+        });
+    };
+    for (int copies = 1; copies <= Synth::kMaxUnison; ++copies)
+    {
+        const float count = static_cast<float>(copies);
+        const auto initial = play(count, -1, 127);
+        const auto reset = play(count, 0, 256);
+        const auto random = play(count, 1, 256);
+        EXPECT_TRUE(reset != random);
+        EXPECT_TRUE(initial == (copies == 1 ? reset : random));
+    }
+}
+
 DSPARK_TEST(Synth_unison_detunes_spreads_and_keeps_its_level)
 {
     auto run = [](int unison, double spread) {
@@ -873,6 +902,42 @@ DSPARK_TEST(Synth_oversampling_reports_its_latency_exactly)
     EXPECT_EQ(l4, 68);
     EXPECT_NEAR(c2 - c1, l2, 1.0);
     EXPECT_NEAR(c4 - c1, l4, 1.0);
+}
+
+DSPARK_TEST(Synth_new_and_saved_patches_keep_their_phase_and_ladder_choices)
+{
+    Synth s;
+    EXPECT_EQ(s.getParameter(P::PhaseMode), 2.0f);
+    EXPECT_EQ(s.getParameter(P::FilterLadderSelfOscillation), 1.0f);
+    const auto fresh = s.getState();
+
+    // Patches saved before either control was written used Reset and
+    // stopped at the self-oscillation boundary.
+    StateWriter legacy(stateId("SYNT"), 1);
+    legacy.write("voice.unison", 7.0f);
+    const auto old = legacy.blob();
+    EXPECT_TRUE(s.setState(old.data(), old.size()));
+    EXPECT_EQ(s.getParameter(P::Unison), 7.0f);
+    EXPECT_EQ(s.getParameter(P::PhaseMode), 0.0f);
+    EXPECT_EQ(s.getParameter(P::FilterLadderSelfOscillation), 0.0f);
+
+    StateWriter selected(stateId("SYNT"), 1);
+    selected.write("voice.phase", 1.0f);
+    selected.write("filter.ladderSelfOscillation", 1.0f);
+    const auto chosen = selected.blob();
+    EXPECT_TRUE(s.setState(chosen.data(), chosen.size()));
+    EXPECT_EQ(s.getParameter(P::PhaseMode), 1.0f);
+    EXPECT_EQ(s.getParameter(P::FilterLadderSelfOscillation), 1.0f);
+
+    s.setParameter(P::PhaseMode, 0.0f);
+    s.setParameter(P::FilterLadderSelfOscillation, 0.0f);
+    const auto disabled = s.getState();
+    EXPECT_TRUE(s.setState(fresh.data(), fresh.size()));
+    EXPECT_EQ(s.getParameter(P::PhaseMode), 2.0f);
+    EXPECT_EQ(s.getParameter(P::FilterLadderSelfOscillation), 1.0f);
+    EXPECT_TRUE(s.setState(disabled.data(), disabled.size()));
+    EXPECT_EQ(s.getParameter(P::PhaseMode), 0.0f);
+    EXPECT_EQ(s.getParameter(P::FilterLadderSelfOscillation), 0.0f);
 }
 
 DSPARK_TEST(Synth_state_round_trips_every_parameter)

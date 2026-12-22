@@ -4773,4 +4773,48 @@ DSPARK_TEST(Synth_high_fm_voice_stretch_matches_the_general_kernel)
         EXPECT_TRUE(voice == general);
         EXPECT_LT(largestDifference(voice, scalar), 1e-9);
     }
+
+    // Exercise the mean carrier at zero and at the upper frequency
+    // limit, including a half-turn crossing. Check it against a direct
+    // sine using the actual modulator rows, independently of their error.
+    const auto fed = fmKernelFed();
+    for (double step : { 0.0, 0.0001, 0.499 / count })
+    {
+        detail::FmStretch s;
+        s.count = count;
+        s.ops = 6;
+        s.live = 63;
+        s.carriers = 5;
+        s.index = 2.0;
+        s.before = fed.data();
+        s.last = fed.data() + count;
+        for (int k = 0; k < 6; ++k)
+        {
+            s.modulators[k] = static_cast<unsigned char>(k == 1 ? 0 : (2 << k));
+            s.amp[k] = 1.0;
+        }
+        s.step[5] = 0.49 / count;
+        s.phase[2] = 0.498;
+        s.step[2] = step;
+        s.paths[0] = { 2, 3, 4, 4.0 * pi<double>, 0.25 };
+        s.pathCount = 1;
+        double rows[8 * count] {};
+        double* const heard = rows + 7 * count;
+        detail::fmStretch(s, rows, heard);
+        const double* const driver = rows + 4 * count;
+        double maxWeight = 0.0;
+        for (int i = 0; i < count; ++i)
+        {
+            const int j = std::clamp(i, 1, count - 2);
+            const double change = driver[j + 1] - driver[j - 1];
+            const double slope = 4.0 * pi<double> * pi<double> * std::abs(change);
+            const double w = std::clamp(slope - 2.0, 0.0, 1.0);
+            maxWeight = std::max(maxWeight, w);
+            const double mean = 0.25 * std::sin(twoPi<double> * (s.phase[2] + i * step));
+            const double carrier = rows[2 * count + i];
+            const double direct = rows[i] + carrier + w * (mean - carrier);
+            EXPECT_LT(std::abs(heard[i] - direct), 1e-9);
+        }
+        EXPECT_GT(maxWeight, 0.9);
+    }
 }

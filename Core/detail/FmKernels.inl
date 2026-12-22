@@ -43,6 +43,33 @@ DSPARK_FM_INLINE typename Vec<double, W>::V fmNearest(typename Vec<double, W>::V
     return L::sub(L::add(x, shift), shift);
 }
 
+/**
+ * The coefficients of sin(2 pi u) ~ u (c0 + c1 u^2 + ... + c7 u^14) on
+ * u in [-1/2, 1/2]: a minimax fit of the absolute error, 1.06e-11 at most
+ * (fastSin() leaves 3.73e-9), never past 1 in size.
+ */
+inline constexpr double kFmTurnSine[8] = { 6.283185306819422,  -41.34170217100622,  81.60524537527378,
+                                           -76.705761236863,   42.05737285881898,  -15.084569373135265,
+                                           3.7759965132113162, -0.6151015249811047 };
+
+/// The polynomial of kFmTurnSine at u (without the factor u), by Estrin's
+/// scheme: its longest chain is four products deep after u^2.
+template <int W, class L = Vec<double, W>>
+DSPARK_FM_INLINE typename L::V fmTurnPoly(typename L::V u) noexcept
+{
+    using V = typename L::V;
+    const V z = L::mul(u, u);
+    const V z2 = L::mul(z, z);
+    const V z4 = L::mul(z2, z2);
+    const V p01 = L::madd(L::set1(kFmTurnSine[1]), z, L::set1(kFmTurnSine[0]));
+    const V p23 = L::madd(L::set1(kFmTurnSine[3]), z, L::set1(kFmTurnSine[2]));
+    const V p45 = L::madd(L::set1(kFmTurnSine[5]), z, L::set1(kFmTurnSine[4]));
+    const V p67 = L::madd(L::set1(kFmTurnSine[7]), z, L::set1(kFmTurnSine[6]));
+    const V q0 = L::madd(p23, z2, p01);
+    const V q1 = L::madd(p67, z2, p45);
+    return L::madd(q1, z4, q0);
+}
+
 // -- fm.rate High -------------------------------------------------------------------------
 
 /**
@@ -262,7 +289,17 @@ inline void fmFeedbackRow(const double* before, const double* last, double depth
         const auto scale = V::set1(depth / 3.0);
         const auto four = V::set1(4.0);
         auto sum = V::set1(0.0);
-        for (int i = 0; i < count; i += 2) sum = V::add(sum, V::load(before + i));
+        // Start two independent sums. Each vector holds an even
+        // and an odd sample of the integration window.
+        auto first = sum, second = sum;
+        int j = 0;
+        for (; j + 4 <= count; j += 4)
+        {
+            first = V::add(first, V::load(before + j));
+            second = V::add(second, V::load(before + j + 2));
+        }
+        sum = V::add(first, second);
+        if (j < count) sum = V::add(sum, V::load(before + j));
         for (int i = 0; i < count; i += 2)
         {
             const auto delta = V::sub(V::load(last + i), V::load(before + i));
@@ -273,24 +310,50 @@ inline void fmFeedbackRow(const double* before, const double* last, double depth
             V::store(out + i, V::mul(scale, V::add(pair, delta)));
             sum = next;
         }
-        return;
     }
-    double even = 0.0, odd = 0.0;
-    for (int i = 0; i < count; i += 2)
+    else
     {
-        even += before[i];
-        odd += before[i + 1];
+        double even = 0.0, odd = 0.0;
+        for (int i = 0; i < count; i += 2)
+        {
+            even += before[i];
+            odd += before[i + 1];
+        }
+        const double factor = depth / 3.0;
+        for (int i = 0; i < count; i += 2)
+        {
+            const double a = last[i] - before[i];
+            const double b = last[i + 1] - before[i + 1];
+            out[i] = factor * (2.0 * even + 4.0 * odd + a);
+            even += a;
+            out[i + 1] = factor * (2.0 * odd + 4.0 * even + b);
+            odd += b;
+        }
     }
-    const double factor = depth / 3.0;
-    for (int i = 0; i < count; i += 2)
-    {
-        const double a = last[i] - before[i];
-        const double b = last[i + 1] - before[i + 1];
-        out[i] = factor * (2.0 * even + 4.0 * odd + a);
-        even += a;
-        out[i + 1] = factor * (2.0 * odd + 4.0 * even + b);
-        odd += b;
-    }
+}
+
+/// Correct just the audible sum. The carrier may still feed a modulator.
+template <int W>
+DSPARK_FM_INLINE void fmBlendMean(int i, typename Vec<double, W>::V mean, const double* d,
+                                   typename Vec<double, W>::V rate, typename Vec<double, W>::V base,
+                                   const double* x, double* heard) noexcept
+{
+    using L = Vec<double, W>;
+    const auto v = L::abs(L::madd(rate, L::sub(L::load(d + i + 2), L::load(d + i)), base));
+    const auto r = L::sub(v, L::set1(2.0));
+    typename L::V w;
+    if constexpr (W == 1) w = std::clamp(r, 0.0, 1.0);
+    else w = L::minNum(L::set1(1.0), L::maxNum(L::set1(0.0), r));
+    const auto change = L::sub(mean, L::load(x + i));
+    L::store(heard + i, L::madd(w, change, L::load(heard + i)));
+}
+
+template <int W>
+DSPARK_FM_INLINE typename Vec<double, W>::V fmMeanSeed(typename Vec<double, W>::V phase, double gain) noexcept
+{
+    using L = Vec<double, W>;
+    const auto u = L::sub(phase, fmNearest<W>(phase));
+    return L::mul(L::mul(L::set1(gain), u), fmTurnPoly<W>(u));
 }
 
 /**
@@ -321,7 +384,8 @@ inline void fmStretchLanes(const ::dspark::detail::FmStretch& s, double* rows, d
         {
             double* out = rows + k * 32;
             const double* mod = out + 32;
-            if (k == 1) fmOperatorRow<W, 0>(&mod, 0, s.phase[k], s.step[k], s.amp[k], s.index, 32, out);
+            if (k == 1 || (k == 5 && s.depth == 0.0))
+                fmOperatorRow<W, 0>(&mod, 0, s.phase[k], s.step[k], s.amp[k], s.index, 32, out);
             else fmOperatorRow<W, 1>(&mod, 1, s.phase[k], s.step[k], s.amp[k], s.index, 32, out);
         }
         for (int i = 0; i < 32; ++i) heard[i] = rows[2 * 32 + i] + rows[i];
@@ -372,31 +436,39 @@ inline void fmStretchLanes(const ::dspark::detail::FmStretch& s, double* rows, d
         const double scale = ::dspark::pi<double> * path.index;
         const auto rate = L::set1(scale * 0.5 * s.index);
         const auto base = L::set1(scale * s.step[path.middle]);
-        const auto zero = L::set1(0.0), one = L::set1(1.0);
-        const auto c = fmScaledSine<W>(s.amp[k] * path.mean);
-        // In the two parallel chains operator 2 is a free sine. Reuse
-        // it if it plays the carrier phase. Leave a silent row alone.
-        const bool shared = s.modulators[1] == 0 && s.step[k] == s.step[1] && s.phase[k] == s.phase[1]
-                         && s.amp[1] > 0.0 && (s.live & 2u) != 0;
-        const auto ratio = L::set1(shared ? s.amp[k] * path.mean / s.amp[1] : 0.0);
-        const auto inc = L::set1(W * s.step[k]);
-        auto a = L::madd(L::load(kFmLaneIndex), L::set1(s.step[k]), L::set1(s.phase[k]));
         // Repeat the first and last interior slopes at the endpoints.
         double d[34];
         std::copy_n(rows + path.driver * count, 32, d + 1);
         d[0] = d[1] + d[2] - d[3];
         d[33] = d[32] + d[31] - d[30];
+        // In the two parallel chains operator 2 is a free sine. Reuse
+        // it if it plays the carrier phase. Leave a silent row alone.
+        const double gain = s.amp[k] * path.mean;
+        if (s.modulators[1] == 0 && s.step[k] == s.step[1] && s.phase[k] == s.phase[1]
+            && s.amp[1] > 0.0 && (s.live & 2u) != 0)
+        {
+            const auto ratio = L::set1(gain / s.amp[1]);
+            for (int i = 0; i < 32; i += W)
+                fmBlendMean<W>(i, L::mul(L::load(rows + count + i), ratio), d, rate, base, x, heard);
+            continue;
+        }
+        // An unmodulated sine over this stretch: one short recurrence
+        // per lane. Seed both ends of a step with the more accurate
+        // polynomial. The step spans at most W/64 turns (pi/8 radians
+        // at W = 4). The next term of twice the cosine is below 6e-14.
+        const auto a = L::madd(L::load(kFmLaneIndex), L::set1(s.step[k]), L::set1(s.phase[k]));
+        auto y = fmMeanSeed<W>(a, gain);
+        auto prev = fmMeanSeed<W>(L::sub(a, L::set1(W * s.step[k])), gain);
+        const double omega = W * s.step[k] * ::dspark::twoPi<double>;
+        const double z = omega * omega;
+        const double c = 1.0 / 360.0 - z * (1.0 / 20160.0 - z / 1814400.0);
+        const auto step = L::set1(2.0 - z * (1.0 - z * (1.0 / 12.0 - z * c)));
         for (int i = 0; i < 32; i += W)
         {
-            const auto v = L::abs(L::madd(rate, L::sub(L::load(d + i + 2), L::load(d + i)), base));
-            const auto r = L::sub(v, L::set1(2.0));
-            typename L::V w;
-            if constexpr (W == 1) w = std::clamp(r, 0.0, 1.0);
-            else w = L::minNum(one, L::maxNum(zero, r));
-            const auto mean = shared ? L::mul(L::load(rows + count + i), ratio) : fmScaledTurn<W>(a, c);
-            const auto change = L::sub(mean, L::load(x + i));
-            L::store(heard + i, L::madd(w, change, L::load(heard + i)));
-            a = L::add(a, inc);
+            fmBlendMean<W>(i, y, d, rate, base, x, heard);
+            const auto next = L::sub(L::mul(y, step), prev);
+            prev = y;
+            y = next;
         }
     }
 }
@@ -428,6 +500,9 @@ DSPARK_FM_INLINE void fmDecimateLanes(const double* x, const double* taps, int l
         const double* x0 = x + q * rate;
         V a0 = L::set1(0.0);
         V a1 = a0, a2 = a0, a3 = a0;
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 34
+#endif
         for (int t = 0; t < length; t += W)
         {
             const V h = L::load(taps + t);
@@ -458,33 +533,6 @@ inline constexpr auto kFmRunTime = [] {
     for (int i = 0; i < ::dspark::detail::kFmRunLength; ++i) t[static_cast<size_t>(i)] = static_cast<double>(i);
     return t;
 }();
-
-/**
- * The coefficients of sin(2 pi u) ~ u (c0 + c1 u^2 + ... + c7 u^14) on
- * u in [-1/2, 1/2]: a minimax fit of the absolute error, 1.06e-11 at most
- * (fastSin() leaves 3.73e-9), never past 1 in size.
- */
-inline constexpr double kFmTurnSine[8] = { 6.283185306819422,  -41.34170217100622,  81.60524537527378,
-                                           -76.705761236863,   42.05737285881898,  -15.084569373135265,
-                                           3.7759965132113162, -0.6151015249811047 };
-
-/// The polynomial of kFmTurnSine at u (without the factor u), by Estrin's
-/// scheme: its longest chain is four products deep after u^2.
-template <int W, class L = Vec<double, W>>
-DSPARK_FM_INLINE typename L::V fmTurnPoly(typename L::V u) noexcept
-{
-    using V = typename L::V;
-    const V z = L::mul(u, u);
-    const V z2 = L::mul(z, z);
-    const V z4 = L::mul(z2, z2);
-    const V p01 = L::madd(L::set1(kFmTurnSine[1]), z, L::set1(kFmTurnSine[0]));
-    const V p23 = L::madd(L::set1(kFmTurnSine[3]), z, L::set1(kFmTurnSine[2]));
-    const V p45 = L::madd(L::set1(kFmTurnSine[5]), z, L::set1(kFmTurnSine[4]));
-    const V p67 = L::madd(L::set1(kFmTurnSine[7]), z, L::set1(kFmTurnSine[6]));
-    const V q0 = L::madd(p23, z2, p01);
-    const V q1 = L::madd(p67, z2, p45);
-    return L::madd(q1, z4, q0);
-}
 
 /// Lane 0 of a vector of the chain's width.
 template <int N>
@@ -770,12 +818,19 @@ inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
     const auto fbLevel = C::set1(s.amp[5]);
     const V step = L::set1(s.step[0]);
     const V start = L::set1(s.phase[0]);
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+    // Keep the five feed-forward levels in registers across both vectors.
+    const double level[5] = { s.amp[0], s.amp[1], s.amp[2], s.amp[3], s.amp[4] };
+#pragma GCC unroll 2
+#else
+    const auto* level = s.amp;
+#endif
     for (int i = 0; i < padded; i += W)
     {
         const auto full = L::madd(step, L::load(kFmRunTime.data() + i), start);
         const auto u = L::sub(full, fmNearest<W>(full));
-        const V v2 = L::mul(L::mul(L::set1(s.amp[1]), u), fmTurnPoly<W>(u));
-        V v1 = fmFollow<W>(v2, index, u, s.amp[0]);
+        const V v2 = L::mul(L::mul(L::set1(level[1]), u), fmTurnPoly<W>(u));
+        V v1 = fmFollow<W>(v2, index, u, level[0]);
 #if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
         // Round both carriers before adding them, just as when the
         // full graph stores the rows before it reads the sum.
@@ -801,9 +856,9 @@ inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
                 last = C::mul(C::mul(C::flipSignBy(fbLevel, x), y), fmTurnPoly<N, C>(y));
                 p[j] = fmLane0<N>(last);
             }
-            const V v5 = fmFollow<W>(L::load(p), index, u, s.amp[4]);
-            const V v4 = fmFollow<W>(v5, index, u, s.amp[3]);
-            head = L::add(head, fmFollow<W>(v4, index, u, s.amp[2]));
+            const V v5 = fmFollow<W>(L::load(p), index, u, level[4]);
+            const V v4 = fmFollow<W>(v5, index, u, level[3]);
+            head = L::add(head, fmFollow<W>(v4, index, u, level[2]));
 #if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
             __asm__ ("" : "+w"(head));
 #endif

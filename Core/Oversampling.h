@@ -53,6 +53,7 @@
 #include "AudioBuffer.h"
 #include "AudioSpec.h"
 #include "DenormalGuard.h"
+#include "DspMath.h"
 #include "FIRFilter.h"
 #include "SimdOps.h"
 

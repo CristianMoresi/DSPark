@@ -4575,7 +4575,7 @@ DSPARK_TEST(Synth_held_sources_and_paired_filters_are_block_independent)
 {
     using E = synthesizer::Engine;
     using F = synthesizer::FilterType;
-    for (auto engine : { E::Fm6, E::String })
+    for (auto engine : { E::Fm6, E::String, E::Analog })
         for (auto filter : { F::SvfBp, F::LadderLp24 })
             for (float os : { 0.0f, 1.0f, 2.0f })
             {
@@ -4589,6 +4589,15 @@ DSPARK_TEST(Synth_held_sources_and_paired_filters_are_block_independent)
                 s.setParameter(P::Env1Decay, 0.0f);
                 s.setParameter(P::Env1Sustain, 1.0f);
                 s.setParameter(P::Env1Release, 3.0f);
+                if (engine == E::Analog)
+                {
+                    // The delayed release leaves a single voice. The
+                    // filter follows the bend out of a held interval.
+                    s.setParameter(P::FilterKeyTrack, 1.0f);
+                    s.setParameter(P::Osc1Wave, 0.0f);
+                    s.setParameter(P::Osc2Wave, 0.0f);
+                    s.setParameter(P::OscFm, 2.0f);
+                }
                 s.setParameter(P::Fm6Algorithm, 0.0f);
                 s.setParameter(P::FmFeedback, 0.3f);
                 for (int k = 0; k < 6; ++k)

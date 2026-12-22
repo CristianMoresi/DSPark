@@ -816,18 +816,27 @@ inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
     auto before = C::set1(s.fb2);
     const auto depth = C::set1(*s.depth);
     const auto fbLevel = C::set1(s.amp[5]);
-    const V step = L::set1(s.step[0]);
-    const V start = L::set1(s.phase[0]);
 #if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+    // Every sum on the phase grid is exact. Advance two lanes together
+    // without reloading the sample offsets for each pair.
+    const V step = L::set1(s.step[0] * 2.0);
+    V phase = vsetq_lane_f64(s.phase[0] + s.step[0], L::set1(s.phase[0]), 1);
     // Keep the five feed-forward levels in registers across both vectors.
     const double level[5] = { s.amp[0], s.amp[1], s.amp[2], s.amp[3], s.amp[4] };
 #pragma GCC unroll 2
 #else
+    const V step = L::set1(s.step[0]);
+    const V start = L::set1(s.phase[0]);
     const auto* level = s.amp;
 #endif
     for (int i = 0; i < padded; i += W)
     {
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+        const auto full = phase;
+        phase = L::add(phase, step);
+#else
         const auto full = L::madd(step, L::load(kFmRunTime.data() + i), start);
+#endif
         const auto u = L::sub(full, fmNearest<W>(full));
         const V v2 = L::mul(L::mul(L::set1(level[1]), u), fmTurnPoly<W>(u));
         V v1 = fmFollow<W>(v2, index, u, level[0]);

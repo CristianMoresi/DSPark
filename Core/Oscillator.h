@@ -290,6 +290,34 @@
 namespace dspark {
 namespace detail {
 
+#if defined(DSPARK_OSC_NEON_LIMITS)
+/// sineOfTurn() at two successive phases. Evaluate in the same precision
+/// and order as the scalar form, including the split turn reduction.
+template <class T>
+inline void writeSinePair(T* out, float64x2_t phase) noexcept
+{
+    const auto x0 = vmulq_n_f64(phase, twoPi<double>);
+    const auto turn = x0 * invTwoPi<double> + vdupq_n_f64(0.5);
+    const auto mask = vcgeq_f64(turn, vdupq_n_f64(1.0));
+    auto x = vsubq_f64(x0, vbslq_f64(mask, vdupq_n_f64(6.28125), vdupq_n_f64(0.0)));
+    x = vsubq_f64(x, vbslq_f64(mask, vdupq_n_f64(0.0019353071795864769253), vdupq_n_f64(0.0)));
+    x = vminq_f64(x, vsubq_f64(vdupq_n_f64(pi<double>), x));
+    x = vmaxq_f64(x, vsubq_f64(vdupq_n_f64(-pi<double>), x));
+    const auto z = vmulq_f64(x, x);
+    constexpr auto c = fastSinPolynomial<double>;
+    const auto y = vdupq_n_f64(c[0]) + z * (vdupq_n_f64(c[1]) + z * (vdupq_n_f64(c[2])
+                   + z * (vdupq_n_f64(c[3]) + z * c[4])));
+    const auto value = vmulq_f64(x, y);
+    if constexpr (std::is_same_v<T, float>) vst1_f32(out, vcvt_f32_f64(value));
+    else if constexpr (std::is_same_v<T, double>) vst1q_f64(out, value);
+    else
+    {
+        out[0] = static_cast<T>(vgetq_lane_f64(value, 0));
+        out[1] = static_cast<T>(vgetq_lane_f64(value, 1));
+    }
+}
+#endif
+
 /// A safe input to the grid conversion, unchanged for a pitch in range.
 /// The caller still checks the original minimum and maximum. Even a rejected
 /// lane must be safe if the compiler converts before selecting a fallback.
@@ -4833,7 +4861,20 @@ private:
     {
         Phase ph = phase_;
         const Phase inc = phaseInc_;
-        for (size_t i = 0; i < n; ++i)
+        size_t i = 0;
+#if defined(DSPARK_OSC_NEON_LIMITS)
+        for (; i + 1 < n; i += 2)
+        {
+            const Phase first = ph;
+            ph += inc;
+            if (ph >= 1.0) [[unlikely]] ph -= 1.0;
+            const auto pair = vsetq_lane_f64(ph, vdupq_n_f64(first), 1);
+            ph += inc;
+            if (ph >= 1.0) [[unlikely]] ph -= 1.0;
+            detail::writeSinePair(out + i, pair);
+        }
+#endif
+        for (; i < n; ++i)
         {
             const Phase now = ph;
             Phase next = ph + inc;

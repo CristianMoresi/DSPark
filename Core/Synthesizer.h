@@ -477,7 +477,32 @@ private:
         {
             double turns[64];
             const int n = std::min(m - j, 64);
-            for (int k = 0; k < n; ++k)
+            int h = 0;
+#if defined(DSPARK_SIMD_NEON) && defined(__GNUC__) && defined(__aarch64__) && !defined(__clang__)
+            // Compute adjacent increments together. The phase still
+            // wraps after each sample in its original order.
+            auto prevs = vsetq_lane_f64(prev, vdupq_n_f64(older), 1);
+            for (; h + 1 < n; h += 2)
+            {
+                const auto next = vld1q_f64(inc + j + h);
+                const auto mid = vextq_f64(prevs, next, 1);
+                const auto b = vmulq_n_f64(vsubq_f64(next, prevs), 0.5);
+                const auto c = vmulq_n_f64(vaddq_f64(vfmsq_n_f64(next, mid, 2.0), prevs), 0.5);
+                const auto step = vaddq_f64(vfmaq_n_f64(mid, b, 0.5), vdivq_f64(c, vdupq_n_f64(3.0)));
+                ph += vgetq_lane_f64(step, 0);
+                if (ph >= 1.0) ph -= 1.0;
+                else if (ph < 0.0) ph += 1.0;
+                turns[h] = ph;
+                ph += vgetq_lane_f64(step, 1);
+                if (ph >= 1.0) ph -= 1.0;
+                else if (ph < 0.0) ph += 1.0;
+                turns[h + 1] = ph;
+                prevs = next;
+            }
+            older = vgetq_lane_f64(prevs, 0);
+            prev = vgetq_lane_f64(prevs, 1);
+#endif
+            for (int k = h; k < n; ++k)
             {
                 const double i = inc[j + k];
                 const double b = 0.5 * (i - older);
@@ -491,7 +516,12 @@ private:
                 else if (ph < 0.0) ph += 1.0;
                 turns[k] = ph;
             }
-            for (int k = 0; k < n; ++k) out[j + k] = static_cast<T>(sineOfTurn(turns[k]));
+            int k = 0;
+#if defined(DSPARK_SIMD_NEON) && defined(__GNUC__) && defined(__aarch64__) && !defined(__clang__)
+            for (; k + 1 < n; k += 2)
+                writeSinePair(out + j + k, vld1q_f64(turns + k));
+#endif
+            for (; k < n; ++k) out[j + k] = static_cast<T>(sineOfTurn(turns[k]));
             j += n;
         }
         phase_ = ph;
@@ -2801,7 +2831,20 @@ private:
         std::array<T, kChunk> g2 {}, k2 {}, morph {}, aux {}, aux2 {};   ///< Second filter; morph (comb: its loop's opening); comb delay.
         Filter2Type second = Filter2Type::Off;
         bool parallel = false;
+        // Constant SVF controls occupy just the first entry until a
+        // ramp starts, a value changes or a general mixer needs them.
         bool fixed = false;
+
+        void expandControls(int n) noexcept
+        {
+            if (!fixed) return;
+            fixed = false;
+            std::fill_n(g.data(), n, g[0]);
+            std::fill_n(q.data(), n, q[0]);
+            std::fill_n(gain.data(), n, gain[0]);
+            std::fill_n(panL.data(), n, panL[0]);
+            std::fill_n(panR.data(), n, panR[0]);
+        }
     };
 
     /// The most voices whose filters run interleaved, sample by sample. A filter
@@ -4671,18 +4714,38 @@ private:
             // What only the newer filters, the second one and the filter FM read.
             const bool extras = filtered && (newer || lane.second != Filter2Type::Off || v.filterFm.live());
             if (filtered && v.saturation.live()) saturateSources(v, L, R, m, pos0);
-            if (type >= FilterType::SvfLp && type <= FilterType::SvfNotch)
+            // Reuse a settled volume and pan across this control interval.
+            const bool steady = (!filtered || (type != FilterType::Formant && type != FilterType::Sem
+                                               && !v.filterFm.live() && lane.second == Filter2Type::Off))
+                             && v.stealLeft < 0 && v.amp.isAtSustain() && v.ampGain.step == 0.0
+                             && v.panL.step == 0.0 && v.panR.step == 0.0;
+            if (at == 0) lane.fixed = false;
+            if (steady && type >= FilterType::SvfLp && type <= FilterType::SvfNotch
+                && v.g.step == 0.0 && v.svfK.step == 0.0)
             {
-                lane.fixed = (at == 0 || (lane.fixed && lane.g[0] == static_cast<T>(v.g.start)
-                                          && lane.q[0] == static_cast<T>(v.svfK.start)))
-                          && v.g.step == 0.0 && v.svfK.step == 0.0 && !v.filterFm.live();
+                const T g = static_cast<T>(v.g.start), q = static_cast<T>(v.svfK.start);
+                const double a = v.amp.getCurrentValue() * v.ampGain.start;
+                if (at == 0)
+                {
+                    lane.fixed = true;
+                    lane.g[0] = g;
+                    lane.q[0] = q;
+                    lane.gain[0] = a;
+                    lane.panL[0] = v.panL.start;
+                    lane.panR[0] = v.panR.start;
+                }
+                if (lane.fixed && lane.g[0] == g && lane.q[0] == q && lane.gain[0] == a
+                    && lane.panL[0] == v.panL.start && lane.panR[0] == v.panR.start)
+                {
+                    v.tickLeft -= m;
+                    v.tickPos += m;
+                    v.ageHi += m;
+                    i += m;
+                    continue;
+                }
             }
-            // A settled voice can use the same gain and pan over the
-            // control interval. An envelope change ends this path.
-            if ((!filtered || (type != FilterType::Formant && type != FilterType::Sem && !v.filterFm.live()
-                               && lane.second == Filter2Type::Off))
-                && v.stealLeft < 0 && v.amp.isAtSustain() && v.ampGain.step == 0.0
-                && v.panL.step == 0.0 && v.panR.step == 0.0)
+            if (lane.fixed) lane.expandControls(at);
+            if (steady)
             {
                 const double a = v.amp.getCurrentValue() * v.ampGain.start;
                 if (!filtered)
@@ -4866,7 +4929,14 @@ private:
             if constexpr (Type >= FilterType::LadderLp24 && Type <= FilterType::LadderHp24)
                 if (lanes == 2 && mixLadderPair<Kernel>(outL, outR)) return;
             if constexpr (Type >= FilterType::SvfLp && Type <= FilterType::SvfNotch)
+            {
                 if (lanes == 2 && mixMonoPair<Kernel>(outL, outR)) return;
+                for (int l = 0; l < lanes; ++l)
+                {
+                    auto& row = lanes_[static_cast<size_t>(l)];
+                    row.expandControls(row.count);
+                }
+            }
             mixWith<Kernel, flightOf(Type)>(outL, outR, lanes);
         }
         if constexpr (stages != 0)
@@ -4950,17 +5020,19 @@ private:
                 for (int j = 0; j < a.count; ++j)
                 {
                     const auto i = static_cast<size_t>(j);
-                    const double u = Kernel::step(static_cast<T>(a.l[i]), x, aa, ab, ga * ab, ka) * a.gain[i];
-                    const double v = Kernel::step(static_cast<T>(b.l[i]), y, ba, bb, gb * bb, kb) * b.gain[i];
-                    addPanned(outL[a.start + j], u, a.panL[i]);
-                    addPanned(outR[a.start + j], u, a.panR[i]);
-                    addPanned(outL[a.start + j], v, b.panL[i]);
-                    addPanned(outR[a.start + j], v, b.panR[i]);
+                    const double u = Kernel::step(static_cast<T>(a.l[i]), x, aa, ab, ga * ab, ka) * a.gain[0];
+                    const double v = Kernel::step(static_cast<T>(b.l[i]), y, ba, bb, gb * bb, kb) * b.gain[0];
+                    addPanned(outL[a.start + j], u, a.panL[0]);
+                    addPanned(outR[a.start + j], u, a.panR[0]);
+                    addPanned(outL[a.start + j], v, b.panL[0]);
+                    addPanned(outR[a.start + j], v, b.panR[0]);
                 }
                 a.voice->svf[0] = x;
                 b.voice->svf[0] = y;
                 return true;
             }
+            a.expandControls(a.count);
+            b.expandControls(b.count);
             const auto run = [](const Lane& lane, size_t i, auto& state) {
                 const T g = lane.g[i], k = lane.q[i];
                 const T a1 = T(1) / (T(1) + g * (g + k));
@@ -6340,6 +6412,15 @@ private:
         }
     }
 
+#if defined(DSPARK_SIMD_NEON) && defined(__GNUC__) && defined(__aarch64__) && !defined(__clang__)
+    static float64x2_t readWavePair(const T* wave) noexcept
+    {
+        if constexpr (std::is_same_v<T, float>) return vcvt_f64_f32(vld1_f32(wave));
+        else if constexpr (std::is_same_v<T, double>) return vld1q_f64(wave);
+        else return vsetq_lane_f64(static_cast<double>(wave[1]), vdupq_n_f64(static_cast<double>(wave[0])), 1);
+    }
+#endif
+
     /** The analog engine while osc.fm or osc.ring is up. Oscillator 2 is
      *  rendered first: its wave moves oscillator 1's frequency sample by
      *  sample, f (1 + depth wave), through zero (oscillator 1 then runs
@@ -6390,10 +6471,21 @@ private:
                     std::array<double, kSourceBlock> inc, width;
                     if (fr.step == 0.0 && v.oscFm.step == 0.0)
                     {
-                        for (int j = 0; j < m; ++j)
+                        int t = 0;
+#if defined(DSPARK_SIMD_NEON) && defined(__GNUC__) && defined(__aarch64__) && !defined(__clang__)
+                        for (; t + 1 < m; t += 2)
                         {
-                            const double swing = 1.0 + v.oscFm.start * static_cast<double>(wave2[static_cast<size_t>(j)]);
-                            inc[static_cast<size_t>(j)] = std::clamp(fr.start * swing, -top, top) * perHz;
+                            const auto mod = readWavePair(wave2.data() + t);
+                            const auto swing = vdupq_n_f64(1.0) + mod * v.oscFm.start;
+                            const auto hz = vmulq_n_f64(swing, fr.start);
+                            const auto bound = vminq_f64(vmaxq_f64(hz, vdupq_n_f64(-top)), vdupq_n_f64(top));
+                            vst1q_f64(inc.data() + t, vmulq_n_f64(bound, perHz));
+                        }
+#endif
+                        for (; t < m; ++t)
+                        {
+                            const double swing = 1.0 + v.oscFm.start * static_cast<double>(wave2[static_cast<size_t>(t)]);
+                            inc[static_cast<size_t>(t)] = std::clamp(fr.start * swing, -top, top) * perHz;
                         }
                     }
                     else
@@ -6441,7 +6533,20 @@ private:
             // A silent modulator still moves the phase and the ring input.
             if (!three && one && !v.ring.live() && !v.oscLevel[1].live())
             {
-                for (int j = 0; j < m; ++j)
+                int t = 0;
+#if defined(DSPARK_SIMD_NEON) && defined(__GNUC__) && defined(__aarch64__) && !defined(__clang__)
+                if (v.oscLevel[0].step == 0.0)
+                {
+                    for (; t + 1 < m; t += 2)
+                    {
+                        const auto wave = readWavePair(wave1.data() + t);
+                        const auto a = vmulq_n_f64(wave, v.oscLevel[0].start);
+                        vst1q_f64(L + t, vld1q_f64(L + t) + a * uv.gainL);
+                        vst1q_f64(R + t, vld1q_f64(R + t) + a * uv.gainR);
+                    }
+                }
+#endif
+                for (int j = t; j < m; ++j)
                 {
                     const double a = static_cast<double>(wave1[static_cast<size_t>(j)]) * v.oscLevel[0].at(pos0 + j);
                     L[j] += a * uv.gainL;

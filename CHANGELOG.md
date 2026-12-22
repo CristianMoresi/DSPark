@@ -246,6 +246,8 @@ All notable user-facing changes to DSPark are documented here.
   the wavetable engine reuses the phase increment at a held pitch.
   High FM keeps operator phases in place between stretches of each
   unison voice on these targets and on Apple arm64.
+- On Apple arm64 the High FM kernel specializes its operator loops
+  for the voice's 32-sample stretch.
 - `Synthesizer` skips the feedback sum at zero depth in High FM on
   Linux arm64 (GCC and Clang) and baseline x64 (GCC and MSVC).
   Feedback automation still uses the full operator history.

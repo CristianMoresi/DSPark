@@ -289,10 +289,11 @@ inline void fmFeedbackRow(const double* before, const double* last, double depth
  * zeros. `heard` receives the sum of the carriers' rows, from the last carrier
  * to the first.
  */
-template <int W>
+template <int W, int FixedCount = 0>
 inline void fmStretchLanes(const ::dspark::detail::FmStretch& s, double* rows, double* heard) noexcept
 {
-    const int count = s.count;
+    static_assert(FixedCount == 0 || (FixedCount > 0 && FixedCount % 8 == 0));
+    const int count = FixedCount != 0 ? FixedCount : s.count;
     fmFeedbackRow(s.before, s.last, s.depth, count, rows + kFmFeedbackRow * count);
     for (int k = s.ops - 1; k >= 0; --k)
     {
@@ -325,6 +326,12 @@ inline void fmStretchLanes(const ::dspark::detail::FmStretch& s, double* rows, d
 /// fmStretchLanes() at this copy's widest vector.
 inline void fmStretchKernel(const ::dspark::detail::FmStretch& s, double* rows, double* heard) noexcept
 {
+#if defined(__APPLE__) && defined(__aarch64__)
+    // A High FM voice uses 32 samples. A known trip count shortens
+    // the operator loops here. Other lengths use the general kernel.
+    if (s.count == 32)
+        return fmStretchLanes<kVecWidth<double>, 32>(s, rows, heard);
+#endif
     fmStretchLanes<kVecWidth<double>>(s, rows, heard);
 }
 

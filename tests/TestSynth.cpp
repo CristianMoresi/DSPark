@@ -3435,17 +3435,16 @@ std::vector<double> fmKernelFed()
  *  arrangement with the feedback into operator 6, every operator sounding.
  *  Returns the rows, the feedback's among them, and after them the sum heard. */
 std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*, double*),
-                                double depth = kFmKernelDepth)
+                                double depth = kFmKernelDepth, int count = kFmKernelCount)
 {
-    constexpr int kCount = kFmKernelCount;
     const auto fed = fmKernelFed();
     detail::FmStretch s;
     s.ops = 6;
-    s.count = kCount;
+    s.count = count;
     s.index = 2.0;   // turns: 4 pi radians
     s.depth = depth;
     s.before = fed.data();
-    s.last = fed.data() + kCount;
+    s.last = fed.data() + count;
     const unsigned char modulators[6] = { 2, 0, 8, 16, 32, 64 };
     for (int k = 0; k < 6; ++k)
     {
@@ -3457,8 +3456,8 @@ std::vector<double> fmKernelRun(void (*kernel)(const detail::FmStretch&, double*
     s.live = 63;
     s.carriers = 5;
     // A previous stretch may have left nonzero feedback in the scratch row.
-    std::vector<double> rows(static_cast<size_t>(8 * kCount), 1.0);
-    kernel(s, rows.data(), rows.data() + 7 * kCount);
+    std::vector<double> rows(static_cast<size_t>(8 * count), 1.0);
+    kernel(s, rows.data(), rows.data() + 7 * count);
     return rows;
 }
 
@@ -4521,5 +4520,21 @@ DSPARK_TEST(Synth_phases_survive_block_edges_on_held_and_bent_notes)
         EXPECT_GT(rms(reference, 512, reference.size()), 1e-4);
         EXPECT_TRUE(play(7) == reference);
         EXPECT_TRUE(play(1) == reference);
+    }
+}
+
+// A High FM voice renders 32 samples at a time. Compare all six rows,
+// the feedback history's contribution and the sum of the carriers.
+DSPARK_TEST(Synth_high_fm_voice_stretch_matches_the_general_kernel)
+{
+    constexpr int count = 32;
+    constexpr int width = simd::kVecWidth<double>;
+    for (double depth : { 0.0, kFmKernelDepth })
+    {
+        const auto voice = fmKernelRun(&simd::fmStretchKernel, depth, count);
+        const auto general = fmKernelRun(&simd::fmStretchLanes<width>, depth, count);
+        const auto scalar = fmKernelRun(&simd::fmStretchLanes<1>, depth, count);
+        EXPECT_TRUE(voice == general);
+        EXPECT_LT(largestDifference(voice, scalar), 1e-9);
     }
 }

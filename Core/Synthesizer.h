@@ -5022,6 +5022,12 @@ private:
                     const auto i = static_cast<size_t>(j);
                     const double u = Kernel::step(static_cast<T>(a.l[i]), x, aa, ab, ga * ab, ka) * a.gain[0];
                     const double v = Kernel::step(static_cast<T>(b.l[i]), y, ba, bb, gb * bb, kb) * b.gain[0];
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+                    // Packing the two states of one filter costs a shuffle on
+                    // every iteration. Keep the two recurrences independent.
+                    if constexpr (std::is_same_v<T, float>)
+                        __asm__ ("" : "+x"(x.ic1eq), "+x"(y.ic1eq));
+#endif
                     addPanned(outL[a.start + j], u, a.panL[0]);
                     addPanned(outR[a.start + j], u, a.panR[0]);
                     addPanned(outL[a.start + j], v, b.panL[0]);

@@ -4568,6 +4568,36 @@ DSPARK_TEST(Synth_voice_pairs_keep_both_filters_independent_of_block_size)
         }
 }
 
+// Two notes with identical phases and controls on distinct channels
+// must give the sum of two independent copies of the single-voice path.
+DSPARK_TEST(Synth_fixed_filter_pair_matches_separate_voices)
+{
+    using F = synthesizer::FilterType;
+    for (auto filter : { F::SvfLp, F::SvfHp, F::SvfBp, F::SvfNotch })
+    {
+        Synthesizer<float> s;
+        s.setParameter(P::FilterType, choiceOf(filter));
+        s.setParameter(P::FilterCutoff, 1700.0f);
+        s.setParameter(P::FilterResonance, 0.62f);
+        s.setParameter(P::Env1Attack, 0.0f);
+        s.setParameter(P::Env1Decay, 0.0f);
+        s.setParameter(P::Env1Sustain, 1.0f);
+        s.prepare({ kFs, 256, 2 }, 2);
+        const auto play = [&](bool pair) {
+            s.reset();
+            return tunedRender<float>(s, 2059, 127, [pair](auto& syn, int pos, int) {
+                if (pos != 0) return;
+                syn.noteOnChannel(2, 61, 0.4f);
+                if (pair) syn.noteOnChannel(3, 61, 0.4f);
+            });
+        };
+        auto single = play(false);
+        EXPECT_GT(rms(single, 512, 2048), 1e-6);
+        for (auto& sample : single) sample *= 2.0;
+        EXPECT_TRUE(play(true) == single);
+    }
+}
+
 // Exercise the mono decimator and the paired filters on a held chord.
 // One voice ends during another's bend. The block size changes which
 // samples hit the ends of the vector and which voices finish alone.

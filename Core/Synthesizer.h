@@ -284,6 +284,9 @@ struct FmRun
 // engine (detail/AdditiveKernels.inl), once per copy of the vector
 // abstraction: the build's own and, in x86-64 builds that select kernels at
 // run time, the AVX2+FMA one.
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && (defined(__APPLE__) || (defined(__GNUC__) && !defined(__clang__)))
+  #define DSPARK_FM_PERIOD
+#endif
 #if defined(_MSC_VER)
   #define DSPARK_FM_INLINE __forceinline
 #elif defined(__GNUC__) || defined(__clang__)
@@ -2807,7 +2810,7 @@ private:
         // engineDown; what each unison copy keeps in highState.
         bool fmHigh = false;
         std::array<Oversampling<T, 2>, 3> engineHigh;
-#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#if defined(DSPARK_FM_PERIOD)
         static_assert(sizeof(simd::FmPeriod) <= sizeof(std::array<HighState, kMaxUnison>));
         union
         {
@@ -3624,7 +3627,7 @@ private:
             v.engineHigh[highSlot()].reset();
             std::construct_at(&v.highState);
         }
-#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#if defined(DSPARK_FM_PERIOD)
         else if (v.engine == Engine::Fm || v.engine == Engine::Fm6)
             std::construct_at(&v.fmPeriod);
 #endif
@@ -6238,7 +6241,7 @@ private:
                 s.fb1 = uv.fb1;
                 s.fb2 = uv.fb2;
                 alignas(64) std::array<double, kRow> out;
-#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#if defined(DSPARK_FM_PERIOD)
                 const std::span<T> line(v.stringLine);
                 if (pair) v.fmPeriod.template run<false>(s, line, out.data(), pos0);
                 else if (s.step[0] <= 1.0 / 640)
@@ -6255,7 +6258,7 @@ private:
                     dst[t] = static_cast<T>(0.0 + out[static_cast<size_t>(t)] * uv.gainL);
                 return;
             }
-#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#if defined(DSPARK_FM_PERIOD)
             v.fmPeriod.step = 0.0;
 #endif
         }
@@ -7092,3 +7095,5 @@ private:
 };
 
 } // namespace dspark
+
+#undef DSPARK_FM_PERIOD

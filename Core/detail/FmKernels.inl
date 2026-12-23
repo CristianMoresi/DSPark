@@ -908,8 +908,8 @@ inline void fmRunKernel(::dspark::detail::FmRun& s, double* rows, double* heard)
         fmRunLanes<kVecWidth<double>>(s, rows, heard);
 }
 
-#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
-// On this target the serial feedback loop dominates a held stack. For
+#if defined(DSPARK_FM_PERIOD)
+// On these targets the feedback loop dominates a held stack. For
 // constant levels and one common phase its solution approaches a periodic
 // function of that phase. Record one turn of operators 1, 5 and 6 on the
 // actual sample grid. A later turn differs by a constant fractional delay.

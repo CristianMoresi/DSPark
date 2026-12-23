@@ -214,9 +214,9 @@ All notable user-facing changes to DSPark are documented here.
   block from the nearest three samples. In the C5 example the power
   between harmonics falls by 21.2 dB at full levels without feedback
   and by 1.6 dB with full feedback. The rate and latency are unchanged.
-- On 64-bit Arm with GCC, Standard FM reuses a period of held operators
-  when their pitch and phase agree and the feedback settles. This shares
-  memory with the idle string and High FM engines.
+- On Apple silicon and 64-bit Arm with GCC, Standard FM reuses a period
+  of held operators when their pitch and phase agree and the feedback
+  settles. This shares memory with the idle string and High FM engines.
 - `Synthesizer` keeps the ladder integrators in double precision for
   float output. Its half-band filters sum equal taps in pairs to reduce
   rounding noise. The mono FM and string engines write straight into

@@ -53,21 +53,30 @@ inline constexpr double kFmTurnSine[8] = { 6.283185306819422,  -41.3417021710062
                                            3.7759965132113162, -0.6151015249811047 };
 
 /// The polynomial of kFmTurnSine at u (without the factor u), by Estrin's
-/// scheme: its longest chain is four products deep after u^2.
-template <int W, class L = Vec<double, W>>
+/// scheme. The regular kernel has four products in series after u^2.
+template <int W, class L = Vec<double, W>, bool Seed = false>
 DSPARK_FM_INLINE typename L::V fmTurnPoly(typename L::V u) noexcept
 {
+    // The period retained for later turns is interpolated, so use a
+    // closer fit there. Interpolate sin(2 pi u) at the 19 roots of
+    // T19(2 u). Odd symmetry leaves terms through degree 17.
+    static constexpr double seed[8] = { 6.283185307176612, -41.341702239685596, 81.6052492257494,
+                                        -76.70585814000931, 42.05866591441837, -15.094356065300259,
+                                        3.818178542061625, -0.7115650886950196 };
+    constexpr const double* c = Seed ? seed : kFmTurnSine;
     using V = typename L::V;
     const V z = L::mul(u, u);
     const V z2 = L::mul(z, z);
     const V z4 = L::mul(z2, z2);
-    const V p01 = L::madd(L::set1(kFmTurnSine[1]), z, L::set1(kFmTurnSine[0]));
-    const V p23 = L::madd(L::set1(kFmTurnSine[3]), z, L::set1(kFmTurnSine[2]));
-    const V p45 = L::madd(L::set1(kFmTurnSine[5]), z, L::set1(kFmTurnSine[4]));
-    const V p67 = L::madd(L::set1(kFmTurnSine[7]), z, L::set1(kFmTurnSine[6]));
+    const V p01 = L::madd(L::set1(c[1]), z, L::set1(c[0]));
+    const V p23 = L::madd(L::set1(c[3]), z, L::set1(c[2]));
+    const V p45 = L::madd(L::set1(c[5]), z, L::set1(c[4]));
+    const V p67 = L::madd(L::set1(c[7]), z, L::set1(c[6]));
     const V q0 = L::madd(p23, z2, p01);
     const V q1 = L::madd(p67, z2, p45);
-    return L::madd(q1, z4, q0);
+    const V value = L::madd(q1, z4, q0);
+    if constexpr (Seed) return L::madd(L::set1(0.0908283622463694), L::mul(z4, z4), value);
+    return value;
 }
 
 // -- fm.rate High -------------------------------------------------------------------------
@@ -436,11 +445,13 @@ inline void fmStretchLanes(const ::dspark::detail::FmStretch& s, double* rows, d
         const double scale = ::dspark::pi<double> * path.index;
         const auto rate = L::set1(scale * 0.5 * s.index);
         const auto base = L::set1(scale * s.step[path.middle]);
-        // Repeat the first and last interior slopes at the endpoints.
+        // At either end use the derivative of the parabola through the
+        // three nearest samples. Supply the value that makes the centred
+        // difference equal that derivative. No look-ahead or extra delay.
         double d[34];
         std::copy_n(rows + path.driver * count, 32, d + 1);
-        d[0] = d[1] + d[2] - d[3];
-        d[33] = d[32] + d[31] - d[30];
+        d[0] = 3.0 * (d[1] - d[2]) + d[3];
+        d[33] = 3.0 * (d[32] - d[31]) + d[30];
         // In the two parallel chains operator 2 is a free sine. Reuse
         // it if it plays the carrier phase. Leave a silent row alone.
         const double gain = s.amp[k] * path.mean;
@@ -774,14 +785,14 @@ inline void fmRunPair(::dspark::detail::FmRun& s, double* heard) noexcept
 }
 
 /// One operator along a stack at a shared phase, in turns.
-template <int W>
+template <int W, bool Seed = false>
 DSPARK_FM_INLINE typename Vec<double, W>::V fmFollow(typename Vec<double, W>::V x, typename Vec<double, W>::V index,
                                                      typename Vec<double, W>::V phase, double amp) noexcept
 {
     using L = Vec<double, W>;
     const auto a = L::madd(index, x, phase);
     const auto b = L::sub(a, fmNearest<W>(a));
-    return L::mul(L::mul(L::set1(amp), b), fmTurnPoly<W>(b));
+    return L::mul(L::mul(L::set1(amp), b), fmTurnPoly<W, L, Seed>(b));
 }
 
 #if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -794,11 +805,12 @@ struct FmFeedbackScalar : Vec<double, 1>
 #endif
 
 /// Held 2 -> 1, alone or with 6 -> 5 -> 4 -> 3 and feedback on 6.
-/// Same operations as fmRunPair and the folded single-operator loop.
+/// Same operations as fmRunPair and the folded single-operator loop
+/// unless saving a period, which uses the closer fit for the saved rows.
 /// The caller supplies one level per operator and one feedback depth.
 /// Only used at factors 2 and 4, so the count is even.
-template <int W, bool Stacks>
-inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
+template <int W, bool Stacks, class Save = std::nullptr_t>
+inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard, Save save = nullptr) noexcept
 {
     using L = Vec<double, W>;
     using V = typename L::V;
@@ -815,6 +827,7 @@ inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
     auto last = C::set1(s.fb1);
     auto before = C::set1(s.fb2);
     const auto depth = C::set1(*s.depth);
+    constexpr bool seed = !std::is_same_v<Save, std::nullptr_t>;
     const auto fbLevel = C::set1(s.amp[5]);
 #if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
     // Every sum on the phase grid is exact. Advance two lanes together
@@ -838,8 +851,8 @@ inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
         const auto full = L::madd(step, L::load(kFmRunTime.data() + i), start);
 #endif
         const auto u = L::sub(full, fmNearest<W>(full));
-        const V v2 = L::mul(L::mul(L::set1(level[1]), u), fmTurnPoly<W>(u));
-        V v1 = fmFollow<W>(v2, index, u, level[0]);
+        const V v2 = L::mul(L::mul(L::set1(level[1]), u), fmTurnPoly<W, L, seed>(u));
+        V v1 = fmFollow<W, seed>(v2, index, u, level[0]);
 #if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
         // Round both carriers before adding them, just as when the
         // full graph stores the rows before it reads the sum.
@@ -862,16 +875,18 @@ inline void fmSharedPhase(::dspark::detail::FmRun& s, double* heard) noexcept
                 const auto x = C::madd(depth, last, a);
                 const auto y = C::sub(C::set1(0.5), C::abs(x));
                 before = last;
-                last = C::mul(C::mul(C::flipSignBy(fbLevel, x), y), fmTurnPoly<N, C>(y));
+                last = C::mul(C::mul(C::flipSignBy(fbLevel, x), y), fmTurnPoly<N, C, seed>(y));
                 p[j] = fmLane0<N>(last);
             }
-            const V v5 = fmFollow<W>(L::load(p), index, u, level[4]);
+            const V v5 = fmFollow<W, seed>(L::load(p), index, u, level[4]);
+            if constexpr (seed) save(i, v1, v5, L::load(p));
             const V v4 = fmFollow<W>(v5, index, u, level[3]);
             head = L::add(head, fmFollow<W>(v4, index, u, level[2]));
 #if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
             __asm__ ("" : "+w"(head));
 #endif
         }
+        else if constexpr (seed) save(i, v1, head, head);
         L::store(heard + i, L::mul(L::add(head, v1), gain));
     }
     s.fb2 = Stacks ? fmLane0<N>(before) : 0.0;
@@ -892,3 +907,186 @@ inline void fmRunKernel(::dspark::detail::FmRun& s, double* rows, double* heard)
     else
         fmRunLanes<kVecWidth<double>>(s, rows, heard);
 }
+
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+// On this target the serial feedback loop dominates a held stack. For
+// constant levels and one common phase its solution approaches a periodic
+// function of that phase. Record one turn of operators 1, 5 and 6 on the
+// actual sample grid. A later turn differs by a constant fractional delay.
+// Never interpolate a previously interpolated turn. The two steepest
+// stages, 4 and 3, still run at every sample.
+//
+// The string delay is idle during FM. Use it as byte storage for doubles,
+// including on a float bus. The last part of the feedback row shares the
+// inactive High history. Overlap the two pieces by one interpolation width
+// so the last two feedback samples always come from a contiguous window.
+struct FmPeriod
+{
+    static constexpr int kTick = ::dspark::detail::kFmRunLength;
+    static_assert(kTick == 64); // At most 64 engine samples per control period.
+    static constexpr int kOverlap = 16;
+    static constexpr int kSplit = 12 * kTick;
+    static constexpr int kLimit = 25 * kTick;
+
+    double step, carrier, modulator, fifth, source, depth;
+    int filled, length, offset;
+    bool stacked;
+    double position;
+    double a[kOverlap], b[kOverlap], tail[kLimit - kSplit + kOverlap];
+
+    // Lagrange basis at the fractional position between the middle
+    // two nodes. Prefix and suffix products also work at a node.
+    template <int N>
+    static void weights(double* dst, double t) noexcept
+    {
+        static constexpr auto reciprocal = [] {
+            std::array<double, N> r {};
+            for (int j = 0; j < N; ++j) r[static_cast<size_t>(j)] = 1.0 / (j + 1);
+            return r;
+        }();
+        double left = 1.0, right = 1.0;
+        for (int i = 0; i < N; ++i)
+        {
+            dst[i] = left;
+            left *= (t + (N / 2 - 1 - i)) * reciprocal[static_cast<size_t>(i)];
+        }
+        for (int i = N - 1; i >= 0; --i)
+        {
+            dst[i] *= right;
+            right *= ((i + 1 - N / 2) - t) * reciprocal[static_cast<size_t>(N - 1 - i)];
+        }
+    }
+
+    template <int N, class T>
+    static DSPARK_FM_INLINE float64x2_t read(const T* ptr, const double* w) noexcept
+    {
+        static_assert(N % 2 == 0 && N <= kOverlap);
+        const auto get = [ptr](int i) {
+            float64x2_t v;
+            std::memcpy(&v, ptr + i * (sizeof(double) / sizeof(T)), sizeof(v));
+            return v;
+        };
+        auto even = vmulq_n_f64(get(0), w[0]);
+        auto odd = vmulq_n_f64(get(1), w[1]);
+#pragma GCC unroll 16
+        for (int j = 2; j < N; j += 2)
+        {
+            even = vfmaq_n_f64(even, get(j), w[j]);
+            odd = vfmaq_n_f64(odd, get(j + 1), w[j + 1]);
+        }
+        return vaddq_f64(even, odd);
+    }
+
+    template <bool Stacks, class T>
+    void record(::dspark::detail::FmRun& s, T* line, double* out) noexcept
+    {
+        // The first turn uses the normal vector kernel as well. Each
+        // pair starts at an even index, including at the storage split.
+        fmSharedPhase<2, Stacks>(s, out, [&](int i, float64x2_t sum, float64x2_t x, float64x2_t y) {
+            constexpr int per = sizeof(double) / sizeof(T);
+            const int j = filled + i;
+            T* ptr = line + j * per;
+            std::memcpy(ptr, &sum, sizeof(sum));
+            if constexpr (Stacks)
+            {
+                std::memcpy(ptr + length * per, &x, sizeof(x));
+                if (j < kSplit) std::memcpy(ptr + 2 * length * per, &y, sizeof(y));
+                if (j >= kSplit - kOverlap) vst1q_f64(tail + (j - (kSplit - kOverlap)), y);
+            }
+        });
+        filled += s.count;
+    }
+
+    template <bool Stacks, bool Upper = false, class T>
+    void run(::dspark::detail::FmRun& s, std::span<T> line, double* out, int pos) noexcept
+    {
+        constexpr int per = sizeof(double) / sizeof(T);
+        constexpr int X = Upper ? 10 : 8;
+        constexpr int Y = Upper ? 14 : 10;
+        constexpr int lead = (Stacks ? Y : X) / 2 - 1;
+        const double* level = s.amp;
+        const int n = s.count;
+        if (step == 0.0 || step != s.step[0] || stacked != Stacks || modulator != level[1]
+            || carrier != level[0] || fifth != level[4] || source != level[5] || depth != *s.depth)
+        {
+            step = 0.0;
+            // Keep the sampled functions smooth enough for these orders.
+            // Feedback has Lipschitz constant 4 pi * depth * source.
+            // Below 1/2, 128 samples suppress the initial state by at
+            // least 64 halvings, as each step uses two previous outputs.
+            if (pos != 0 || s.step[0] <= 0.0 || s.step[0] > 1.0 / 384
+                || s.step[0] * static_cast<double>(line.size()) < 1.0
+                || level[1] > (Stacks ? 0.5 : 0.25)
+                || (Stacks && (level[5] > 0.5 || *s.depth * level[5] > 0.125 / ::dspark::pi<double>)))
+                return fmSharedPhase<2, Stacks>(s, out);
+            // Start and finish on a control boundary. The extra tick
+            // lets one set of weights span a turn boundary as well.
+            const int period = static_cast<int>(1.0 / s.step[0]);
+            length = (period + kOverlap + 2 * kTick) & ~(kTick - 1);
+            const int room = Stacks ? 2 * length + kSplit : length;
+            if ((Stacks && length > kLimit) || static_cast<size_t>(room * per) > line.size())
+                return fmSharedPhase<2, Stacks>(s, out);
+            step = s.step[0];
+            stacked = Stacks;
+            carrier = level[0];
+            modulator = level[1];
+            fifth = level[4];
+            source = level[5];
+            depth = *s.depth;
+            filled = Stacks ? -128 : 0;
+        }
+        if (filled < 0)
+        {
+            filled += n;
+            return fmSharedPhase<2, Stacks>(s, out);
+        }
+        if (filled < length)
+        {
+            record<Stacks>(s, line.data(), out);
+            if (filled == length) position = (length - lead) * step;
+            return;
+        }
+        // The step and position are exact multiples of 2^-44 turns.
+        if (pos == 0 && position >= 1.0)
+        {
+            position -= 1.0;
+            const double start = position / step;
+            const int at = static_cast<int>(start);
+            offset = lead + at;
+            weights<X>(a, start - at);
+            if constexpr (Stacks) weights<Y>(b, start - at);
+        }
+        const T* first = line.data() + (offset + 1 - X / 2) * per;
+        const T* second = Stacks ? line.data() + (length + offset + 1 - Y / 2) * per : nullptr;
+        const auto delta = vdupq_n_f64(2 * step);
+        const auto index = vdupq_n_f64(s.index);
+        auto phase = vsetq_lane_f64(s.phase[0] + step, vdupq_n_f64(s.phase[0]), 1);
+#pragma GCC unroll 2
+        for (int i = 0; i < n; i += 2)
+        {
+            auto sum = read<X>(first + i * per, a);
+            if constexpr (Stacks)
+            {
+                const auto v5 = read<Y>(second + i * per, b);
+                const auto u = vsubq_f64(phase, vrndnq_f64(phase));
+                phase = vaddq_f64(phase, delta);
+                const auto v4 = fmFollow<2>(v5, index, u, level[3]);
+                sum = vaddq_f64(sum, fmFollow<2>(v4, index, u, level[2]));
+            }
+            vst1q_f64(out + i, vmulq_n_f64(sum, s.gain));
+        }
+        offset += n;
+        position += n * step;
+        if constexpr (Stacks)
+        {
+            const int j = offset - 2 - lead;
+            constexpr int split = kSplit - kOverlap;
+            const auto last = j < split ? read<Y>(line.data() + (2 * length + j) * per, b)
+                                        : read<Y>(tail + (j - split), b);
+            s.fb2 = vgetq_lane_f64(last, 0);
+            s.fb1 = vgetq_lane_f64(last, 1);
+        }
+        else s.fb2 = s.fb1 = 0.0;
+    }
+};
+#endif

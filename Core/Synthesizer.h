@@ -150,7 +150,7 @@
  *
  * A voice takes the setting when it starts. In the six-operator C5
  * example in the cookbook, full levels and full feedback leave the
- * power between harmonics 40 dB below the note at High and 7 dB below
+ * power between harmonics 42 dB below the note at High and 7 dB below
  * it at Standard. High still has residual aliasing at large indices.
  * Memory: prepare() reserves, besides the voices and their sample readers,
  * three delay lines per voice for the string engine and the comb filter,
@@ -209,7 +209,9 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -2805,7 +2807,16 @@ private:
         // engineDown; what each unison copy keeps in highState.
         bool fmHigh = false;
         std::array<Oversampling<T, 2>, 3> engineHigh;
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+        static_assert(sizeof(simd::FmPeriod) <= sizeof(std::array<HighState, kMaxUnison>));
+        union
+        {
+            std::array<HighState, kMaxUnison> highState {};
+            simd::FmPeriod fmPeriod;
+        };
+#else
         std::array<HighState, kMaxUnison> highState {};
+#endif
         // The control tick's pitch ratios (2^(st / 12) of each oscillator and
         // table, 2^(cents / 1200) of each operator) and each operator's key
         // scaling (10^(dB / 20)), recomputed only when their inputs move.
@@ -3611,8 +3622,12 @@ private:
         if (v.fmHigh)
         {
             v.engineHigh[highSlot()].reset();
-            for (auto& h : v.highState) h = {};
+            std::construct_at(&v.highState);
         }
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+        else if (v.engine == Engine::Fm || v.engine == Engine::Fm6)
+            std::construct_at(&v.fmPeriod);
+#endif
         v.modalHz = -1.0;
         v.addHz = -1.0;
         v.throughZero = false;
@@ -6223,7 +6238,15 @@ private:
                 s.fb1 = uv.fb1;
                 s.fb2 = uv.fb2;
                 alignas(64) std::array<double, kRow> out;
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+                const std::span<T> line(v.stringLine);
+                if (pair) v.fmPeriod.template run<false>(s, line, out.data(), pos0);
+                else if (s.step[0] <= 1.0 / 640)
+                    v.fmPeriod.template run<true>(s, line, out.data(), pos0);
+                else v.fmPeriod.template run<true, true>(s, line, out.data(), pos0);
+#else
                 detail::fmRun(s, nullptr, out.data());
+#endif
                 uv.fb1 = s.fb1;
                 uv.fb2 = s.fb2;
                 const double ph = s.phase[0] + static_cast<double>(n) * s.step[0];
@@ -6232,6 +6255,9 @@ private:
                     dst[t] = static_cast<T>(0.0 + out[static_cast<size_t>(t)] * uv.gainL);
                 return;
             }
+#if defined(DSPARK_SIMD_NEON) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+            v.fmPeriod.step = 0.0;
+#endif
         }
 
         // Operator amplitudes (level times envelope), shared by the unison

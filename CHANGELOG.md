@@ -65,7 +65,7 @@ All notable user-facing changes to DSPark are documented here.
   The output comes down by eight through a compensated moving-average
   filter and by four through elliptic decimators. On the six-operator
   C5 example in the cookbook with every level and feedback at maximum,
-  power between the harmonics is 39.9 dB below the note at High and
+  power between the harmonics is 41.6 dB below the note at High and
   7.4 dB below it at Standard. Standard remains the default.
 - `Oscillator`: `setSyncAntiAliasing()` selects the correction of hard sync
   apart from that of the free-running waveforms. MinBLEP, the default, keeps
@@ -210,6 +210,13 @@ All notable user-facing changes to DSPark are documented here.
 
 ### Changed
 
+- `Synthesizer` estimates phase excursion at both ends of each High FM
+  block from the nearest three samples. In the C5 example the power
+  between harmonics falls by 21.2 dB at full levels without feedback
+  and by 1.6 dB with full feedback. The rate and latency are unchanged.
+- On 64-bit Arm with GCC, Standard FM reuses a period of held operators
+  when their pitch and phase agree and the feedback settles. This shares
+  memory with the idle string and High FM engines.
 - `Synthesizer` keeps the ladder integrators in double precision for
   float output. Its half-band filters sum equal taps in pairs to reduce
   rounding noise. The mono FM and string engines write straight into

@@ -3478,9 +3478,9 @@ DSPARK_TEST(Synth_fm_rate_high_folds_back_less_at_full_depth)
               << " dB at 1x; one operator fed back at full " << alone1x << " dB at 1x and " << alone4x
               << " dB at 4x\n";
     std::cout << "  six operators under full feedback " << loop << " dB at 1x\n";
-    EXPECT_LT(loop, -34.0);
-    EXPECT_LT(six1x, -38.0);
-    EXPECT_LT(six4x, -38.0);
+    EXPECT_LT(loop, -40.0);
+    EXPECT_LT(six1x, -65.0);
+    EXPECT_LT(six4x, -65.0);
     EXPECT_LT(four1x, -26.0);
     EXPECT_LT(alone1x, -90.0);
     EXPECT_LT(alone4x, -90.0);
@@ -4798,6 +4798,52 @@ DSPARK_TEST(Synth_phases_survive_block_edges_on_held_and_bent_notes)
     }
 }
 
+// A silent stereo layer sends the same FM voice through the general
+// operator graph and both decimators. Check the held interval, leaving
+// it during a pitch bend and picking up the feedback history again.
+DSPARK_TEST(Synth_held_fm_voice_follows_the_full_graph_across_turns_and_bends)
+{
+    std::array<double, 128> silence {};
+    const double* both[] = { silence.data(), silence.data() };
+    SampleZoneSpec<double> zone;
+    zone.audio = AudioBufferView<const double>(both, 2, 128);
+    zone.sampleRate = kFs;
+    zone.rootKey = 60;
+    constexpr int keys[] = { 48, 62, 71 };
+    for (bool pair : { true, false })
+        for (int key : keys)
+        {
+            Synth s;
+            heldFmVoice(s, synthesizer::Engine::Fm6, 0, 0);
+            s.setParameter(P::SampleLevel, 0.0f);
+            s.setParameter(P::Fm6Algorithm, 0.0f);
+            s.setParameter(P::FmFeedback, pair ? 0.0f : 0.3f);
+            for (int k = 0; k < 6; ++k)
+            {
+                s.setParameter(kOpRatios[k], 1.0f);
+                s.setParameter(kOpLevels[k], pair ? (k == 0 ? 1.0f : k == 1 ? 0.2f : 0.0f) : 0.5f);
+            }
+            s.prepare({ kFs, 256, 2 }, 2);
+            const auto play = [&](int block) {
+                s.reset();
+                return renderStereo(s, 8192, block, [key](Synth& player, int pos, int n) {
+                    at(3, pos, n, [&](int o) { player.noteOn(key, 0.8, o); });
+                    at(3293, pos, n, [&](int o) { player.setPitchBend(0.8, o); });
+                    at(5117, pos, n, [&](int o) { player.setPitchBend(0.0, o); });
+                    at(7509, pos, n, [&](int o) { player.noteOff(key, 0.0, o); });
+                });
+            };
+            const auto held = play(256);
+            EXPECT_GT(rms(held, 1000, 6000), 1e-3);
+            EXPECT_TRUE(held == play(7));
+            s.reset();
+            EXPECT_TRUE(s.setSampleZones(std::span<const SampleZoneSpec<double>>(&zone, 1)));
+            const double error = largestDifference(held, play(137));
+            std::cout << "  held phase, " << (pair ? 2 : 6) << " operators, key " << key << ", error " << error << '\n';
+            EXPECT_LT(error, 1e-8);
+        }
+}
+
 // A High FM voice renders 32 samples at a time. Compare all six rows,
 // the feedback history's contribution and the sum of the carriers.
 DSPARK_TEST(Synth_high_fm_voice_stretch_matches_the_general_kernel)
@@ -4844,8 +4890,15 @@ DSPARK_TEST(Synth_high_fm_voice_stretch_matches_the_general_kernel)
         double maxWeight = 0.0;
         for (int i = 0; i < count; ++i)
         {
-            const int j = std::clamp(i, 1, count - 2);
-            const double change = driver[j + 1] - driver[j - 1];
+            double change;
+            if (i == 0 || i == count - 1)
+            {
+                const int dir = i == 0 ? 1 : -1;
+                const double a = driver[i + dir] - driver[i];
+                const double b = driver[i + 2 * dir] - driver[i + dir];
+                change = dir * (3.0 * a - b);
+            }
+            else change = driver[i + 1] - driver[i - 1];
             const double slope = 4.0 * pi<double> * pi<double> * std::abs(change);
             const double w = std::clamp(slope - 2.0, 0.0, 1.0);
             maxWeight = std::max(maxWeight, w);

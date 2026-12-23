@@ -205,7 +205,7 @@ inline void addSynthesizerPresets(EffectSlot& s)
     s.addPreset("Stress: bottom octave", "32.7 Hz with a sine two octaves under it, at 8 Hz, below hearing (a square there would be a train of clicks). Notes must start and end clean and the level must hold steady.",
         { { "Volume", -9 }, { "Root Note", 24 }, { "Pattern", 2 }, { "Tempo", 80 }, { "Note Length", 0.6f }, { "Sub Level", 1 },
           { "Sub Octave", 1 }, { "Sub Wave", 2 }, { "Cutoff", 400 }, { "Voice Mode", 1 } });
-    s.addPreset("Stress: FM at full depth", "Six operators at full level and feedback. On C5 the power between harmonics sits 40 dB below the note at FM Rate High and 7 dB below it at Standard. Switch FM Rate to hear the difference.",
+    s.addPreset("Stress: FM at full depth", "Six operators at full level and feedback. On C5 the power between harmonics sits 42 dB below the note at FM Rate High and 7 dB below it at Standard. Switch FM Rate to hear the difference.",
         { { "Volume", -2.6f }, { "Engine", 3 }, { "FM 6 Algorithm", 0 }, { "Op 2 Level", 1 }, { "Op 2 Ratio", 3 }, { "Op 3 Level", 1 },
           { "Op 3 Ratio", 2 }, { "Op 4 Level", 1 }, { "Op 4 Ratio", 5 }, { "Op 5 Level", 1 }, { "Op 5 Ratio", 7 }, { "Op 6 Level", 1 },
           { "Op 6 Ratio", 11 }, { "FM Feedback", 1 }, { "FM Rate", 1 }, { "Filter Type", 0 }, { "Pattern", 1 }, { "Root Note", 72 },
